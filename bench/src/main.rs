@@ -39,6 +39,9 @@ Thresholds on p95:
   filter result (100k)                          < 100 ms
   keypress-to-frame proxy (100k)                < 16 ms
 
+Directory open metrics time list_window(offset 0, limit 50); filter and proxy
+use one cached full core listing outside the timed region.
+
 The keypress-to-frame metric is a CPU-only proxy: a cached core listing,
 core sort options, and a simulated selection and visible-window mutation.
 No GPUI frame or UI event loop exists yet.
@@ -180,7 +183,6 @@ fn run(config: &Config) -> Report {
     let backend = LocalBackend::new();
 
     let open_10k = match measure::measure_open(
-        &backend,
         &fixtures.dir_10k,
         measure::DEFAULT_FIRST_ROWS,
         config.runs,
@@ -193,13 +195,12 @@ fn run(config: &Config) -> Report {
         }
     };
     let open_10k_detail = format!(
-        "first {} rows of {} entries; core list returns a full Vec",
-        open_10k.observed, open_10k.total
+        "list_window offset 0 limit {} returned {} rows; no full-list read",
+        open_10k.total, open_10k.observed
     );
     push_metric(&mut report, OPEN_10K, open_10k, open_10k_detail);
 
     let open_100k = match measure::measure_open(
-        &backend,
         &fixtures.dir_100k,
         measure::DEFAULT_FIRST_ROWS,
         config.runs,
@@ -212,8 +213,8 @@ fn run(config: &Config) -> Report {
         }
     };
     let open_100k_detail = format!(
-        "first {} rows of {} entries; core list returns a full Vec",
-        open_100k.observed, open_100k.total
+        "list_window offset 0 limit {} returned {} rows; no full-list read",
+        open_100k.total, open_100k.observed
     );
     push_metric(&mut report, OPEN_100K, open_100k, open_100k_detail);
 

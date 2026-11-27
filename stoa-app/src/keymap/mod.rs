@@ -15,6 +15,7 @@ use gpui::Keystroke;
 use gpui::OperatingSystem;
 use gpui::SharedString;
 use gpui::Unbind;
+use gpui::Window;
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -25,6 +26,45 @@ pub use service::RELOAD_POLL_INTERVAL;
 
 pub const DEFAULT_KEYMAP: &str = include_str!("defaults.toml");
 pub const UNBIND_ACTION: &str = "stoa::Unbind";
+
+pub fn canonical_action_name(name: &str) -> Option<SharedString> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bare = trimmed.rsplit("::").next().unwrap_or(trimmed);
+    if bare.eq_ignore_ascii_case("unbind") || bare.eq_ignore_ascii_case("noaction") {
+        return Some(SharedString::from(UNBIND_ACTION));
+    }
+    if let Some(canonical) = actions::canonical_name(bare) {
+        return Some(canonical);
+    }
+    if let Some(canonical) = actions::ACTION_NAMES.iter().copied().find(|name| {
+        let name = *name;
+        name.strip_prefix("stoa::")
+            .unwrap_or(name)
+            .eq_ignore_ascii_case(bare)
+    }) {
+        return Some(SharedString::from(canonical));
+    }
+    let alias = match bare.to_ascii_lowercase().as_str() {
+        "goparent" | "parent" => "GoToParent",
+        "goback" | "back" => "GoBack",
+        "goforward" | "forward" => "GoForward",
+        "openlocation" | "locationbar" => "OpenLocation",
+        "search" | "beginfilter" => "StartFilter",
+        "focusnext" => "MoveDown",
+        "focusprevious" => "MoveUp",
+        "newfolder" => "CreateFolder",
+        "delete" => "DeletePermanently",
+        "preview" => "TogglePreview",
+        "sortbykind" => "SortByType",
+        "confirmrename" => "Confirm",
+        "cancelrename" => "Cancel",
+        _ => return None,
+    };
+    actions::canonical_name(alias)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum KeymapContext {
@@ -82,14 +122,33 @@ pub struct BindingSpec {
 }
 
 impl BindingSpec {
+    pub fn new(context: KeymapContext, key: &str, action: &str) -> Result<Self, KeymapError> {
+        let key = normalize_key(key)?;
+        let action = canonical_action_name(action)
+            .ok_or_else(|| KeymapError::UnknownAction(action.to_owned()))?;
+        Ok(Self {
+            context,
+            key: SharedString::from(key),
+            action,
+        })
+    }
+
+    pub fn canonical_action(&self) -> SharedString {
+        canonical_action_name(self.action.as_ref()).unwrap_or_else(|| self.action.clone())
+    }
+
+    pub fn gpu_action(&self) -> Result<Box<dyn Action>, KeymapError> {
+        let action = self.canonical_action();
+        actions::action_by_name(action.as_ref())
+            .ok_or_else(|| KeymapError::UnknownAction(action.to_string()))
+    }
+
     pub fn gpu_binding(&self, cx: &App) -> Result<KeyBinding, KeymapError> {
-        let action = actions::action_by_name(self.action.as_ref())
-            .ok_or_else(|| KeymapError::UnknownAction(self.action.to_string()))?;
-        self.build_gpu_binding(action, cx)
+        self.build_gpu_binding(self.gpu_action()?, cx)
     }
 
     pub fn gpu_unbinding(&self, cx: &App) -> Result<KeyBinding, KeymapError> {
-        self.build_gpu_binding(Box::new(Unbind(self.action.clone())), cx)
+        self.build_gpu_binding(Box::new(Unbind(self.canonical_action())), cx)
     }
 
     fn build_gpu_binding(
@@ -150,13 +209,29 @@ impl Keymap {
 
     pub fn merged(defaults: &Self, user: &Self) -> Self {
         let mut bindings = defaults.bindings.clone();
+        for binding in &mut bindings {
+            binding.action = binding.canonical_action();
+        }
         for user_binding in &user.bindings {
+            let action = user_binding.canonical_action();
+            let user_is_global = user_binding.context == KeymapContext::Global;
             bindings.retain(|binding| {
-                !(binding.key == user_binding.key
-                    && contexts_overlap(binding.context, user_binding.context))
+                if binding.key.as_ref() != user_binding.key.as_ref() {
+                    return true;
+                }
+                if user_is_global {
+                    return false;
+                }
+                binding.context != user_binding.context
             });
-            if user_binding.action.as_ref() != UNBIND_ACTION {
-                bindings.push(user_binding.clone());
+            let shadowed_by_global = bindings.iter().any(|binding| {
+                binding.context == KeymapContext::Global
+                    && binding.key.as_ref() == user_binding.key.as_ref()
+            });
+            if !shadowed_by_global && action.as_ref() != UNBIND_ACTION {
+                let mut binding = user_binding.clone();
+                binding.action = action;
+                bindings.push(binding);
             }
         }
         Self { bindings }
@@ -166,26 +241,142 @@ impl Keymap {
         self.bindings.iter()
     }
 
-    pub fn gpu_bindings(&self, cx: &App) -> Result<Vec<KeyBinding>, KeymapError> {
+    pub fn binding_for_key(&self, key: &str, context: KeymapContext) -> Option<&BindingSpec> {
+        let key = normalize_key(key).ok()?;
         self.bindings
             .iter()
-            .filter(|binding| binding.action.as_ref() != UNBIND_ACTION)
+            .find(|binding| {
+                binding.key.as_ref() == key.as_str()
+                    && binding.context == KeymapContext::Global
+            })
+            .or_else(|| {
+                self.bindings.iter().find(|binding| {
+                    binding.key.as_ref() == key.as_str() && binding.context == context
+                })
+            })
+    }
+
+    pub fn binding_for_keystroke(
+        &self,
+        keystroke: &Keystroke,
+        context: KeymapContext,
+    ) -> Option<&BindingSpec> {
+        let key = keystroke.unparse(OperatingSystem::Linux).to_ascii_lowercase();
+        self.binding_for_key(&key, context)
+    }
+
+    pub fn action_for_key(&self, key: &str, context: KeymapContext) -> Option<SharedString> {
+        let action = self.binding_for_key(key, context)?.canonical_action();
+        (action.as_ref() != UNBIND_ACTION).then_some(action)
+    }
+
+    pub fn action_for_keystroke(
+        &self,
+        keystroke: &Keystroke,
+        context: KeymapContext,
+    ) -> Option<SharedString> {
+        let action = self.binding_for_keystroke(keystroke, context)?.canonical_action();
+        (action.as_ref() != UNBIND_ACTION).then_some(action)
+    }
+
+    pub fn dispatch_keystroke(
+        &self,
+        keystroke: &Keystroke,
+        context: KeymapContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let Some(binding) = self.binding_for_keystroke(keystroke, context) else {
+            return false;
+        };
+        window.prevent_default();
+        let action_name = binding.canonical_action();
+        if action_name.as_ref() != UNBIND_ACTION {
+            if let Some(action) = actions::action_by_name(action_name.as_ref()) {
+                window.dispatch_action(action, cx);
+            }
+        }
+        true
+    }
+
+    pub fn gpu_bindings(&self, cx: &App) -> Result<Vec<KeyBinding>, KeymapError> {
+        let active = |binding: &BindingSpec| binding.canonical_action().as_ref() != UNBIND_ACTION;
+        self.bindings
+            .iter()
+            .filter(|binding| binding.context != KeymapContext::Global && active(binding))
+            .chain(
+                self.bindings
+                    .iter()
+                    .filter(|binding| binding.context == KeymapContext::Global && active(binding)),
+            )
             .map(|binding| binding.gpu_binding(cx))
             .collect()
     }
 
+    pub fn gpu_unbindings_from(
+        &self,
+        previous: &Self,
+        cx: &App,
+    ) -> Result<Vec<KeyBinding>, KeymapError> {
+        previous
+            .bindings
+            .iter()
+            .filter(|old| {
+                !self.bindings.iter().any(|new| {
+                    new.key.as_ref() == old.key.as_ref()
+                        && new.context == old.context
+                        && new.canonical_action() == old.canonical_action()
+                })
+            })
+            .filter(|binding| binding.canonical_action().as_ref() != UNBIND_ACTION)
+            .map(|binding| binding.gpu_unbinding(cx))
+            .collect()
+    }
+
+    pub fn install_gpu_bindings(&self, cx: &mut App) -> Result<(), KeymapError> {
+        let bindings = self.gpu_bindings(cx)?;
+        cx.bind_keys(bindings);
+        Ok(())
+    }
+
+    pub fn replace_gpu_bindings(
+        &self,
+        previous: &Self,
+        cx: &mut App,
+    ) -> Result<(), KeymapError> {
+        let bindings = self.gpu_bindings(cx)?;
+        let unbindings = self.gpu_unbindings_from(previous, cx)?;
+        cx.bind_keys(unbindings);
+        cx.bind_keys(bindings);
+        cx.refresh_windows();
+        Ok(())
+    }
+
     pub fn shortcut_labels(&self, action_name: &str, context: KeymapContext) -> Vec<SharedString> {
-        let Some(canonical) = actions::canonical_name(action_name) else {
+        let Some(canonical) = canonical_action_name(action_name) else {
             return Vec::new();
         };
-        self.bindings
-            .iter()
-            .filter(|binding| {
-                binding.action == canonical
-                    && (binding.context == context || binding.context == KeymapContext::Global)
-            })
-            .map(|binding| key_label(binding.key.as_ref()))
-            .collect()
+        if canonical.as_ref() == UNBIND_ACTION {
+            return Vec::new();
+        }
+        let mut labels = Vec::new();
+        for binding in &self.bindings {
+            let shadowed_by_global = binding.context != KeymapContext::Global
+                && self.bindings.iter().any(|global| {
+                    global.context == KeymapContext::Global
+                        && global.key.as_ref() == binding.key.as_ref()
+                });
+            if !shadowed_by_global
+                && binding.canonical_action() == canonical
+                && (binding.context == context || binding.context == KeymapContext::Global)
+            {
+                let label = key_label(binding.key.as_ref());
+                if !labels.contains(&label) {
+                    labels.push(label);
+                }
+            }
+        }
+        labels
     }
 
     pub fn shortcut_label(
@@ -275,18 +466,7 @@ fn parse_bindings(source: &str) -> Result<Vec<BindingSpec>, KeymapError> {
     let mut bindings = Vec::new();
     for (context, table) in tables {
         for (key, action) in table {
-            let key = normalize_key(key)?;
-            let action = if action.eq_ignore_ascii_case("unbind") {
-                SharedString::from(UNBIND_ACTION)
-            } else {
-                actions::canonical_name(action)
-                    .ok_or_else(|| KeymapError::UnknownAction(action.clone()))?
-            };
-            bindings.push(BindingSpec {
-                context,
-                key: SharedString::from(key),
-                action,
-            });
+            bindings.push(BindingSpec::new(context, key, action)?);
         }
     }
     for (index, first) in bindings.iter().enumerate() {

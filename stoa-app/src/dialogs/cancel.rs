@@ -29,31 +29,85 @@ impl CancelOperation for NoopCancel {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    Requested,
+    Claimed,
+    Finished,
+}
+
+#[derive(Debug)]
+struct Registration {
+    handle: CancelHandle,
+    stage: Stage,
+}
+
 #[derive(Debug, Default)]
 pub struct CancelRegistry {
-    handles: Mutex<HashMap<OperationId, CancelHandle>>,
+    registrations: Mutex<HashMap<OperationId, Registration>>,
 }
 
 impl CancelRegistry {
     pub fn handle(&self, id: OperationId) -> CancelHandle {
-        self.handles
-            .lock()
-            .unwrap()
-            .entry(id)
-            .or_insert_with(|| Arc::new(AtomicBool::new(false)))
-            .clone()
+        let mut registrations = self.registrations.lock().unwrap();
+        let registration = registrations.entry(id).or_insert_with(|| Registration {
+            handle: Arc::new(AtomicBool::new(false)),
+            stage: Stage::Claimed,
+        });
+        if registration.stage == Stage::Finished {
+            registration.handle = Arc::new(AtomicBool::new(false));
+        }
+        registration.stage = Stage::Claimed;
+        registration.handle.clone()
     }
 
-    pub fn request(&self, id: OperationId) {
-        request_cancel(&self.handle(id));
+    pub fn request(&self, id: OperationId) -> bool {
+        let mut registrations = self.registrations.lock().unwrap();
+        let registration = registrations.entry(id).or_insert_with(|| Registration {
+            handle: Arc::new(AtomicBool::new(true)),
+            stage: Stage::Requested,
+        });
+        if registration.stage == Stage::Finished {
+            registration.handle = Arc::new(AtomicBool::new(true));
+            registration.stage = Stage::Requested;
+        }
+        request_cancel(&registration.handle);
+        true
     }
 
     pub fn is_requested(&self, id: OperationId) -> bool {
-        is_cancelled(&self.handle(id))
+        let registrations = self.registrations.lock().unwrap();
+        registrations
+            .get(&id)
+            .is_some_and(|registration| is_cancelled(&registration.handle))
     }
 
-    pub fn clear(&self, id: OperationId) {
-        self.handles.lock().unwrap().remove(&id);
+    pub fn finish(&self, id: OperationId) -> bool {
+        let mut registrations = self.registrations.lock().unwrap();
+        let Some(registration) = registrations.get_mut(&id) else {
+            return false;
+        };
+        if registration.stage == Stage::Finished {
+            return false;
+        }
+        registration.stage = Stage::Finished;
+        true
+    }
+
+    pub fn clear(&self, id: OperationId) -> bool {
+        let mut registrations = self.registrations.lock().unwrap();
+        let removable = match registrations.get(&id) {
+            Some(registration) => match registration.stage {
+                Stage::Finished => true,
+                Stage::Requested => false,
+                Stage::Claimed => Arc::strong_count(&registration.handle) == 1,
+            },
+            None => false,
+        };
+        if removable {
+            registrations.remove(&id);
+        }
+        removable
     }
 }
 

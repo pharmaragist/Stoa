@@ -38,6 +38,7 @@ The matugen template is `~/.config/matugen/templates/applications/stoa.toml` (tr
 - These are evidence that a real `stoa` window was opened on Niri. They are **not** evidence of KDE Plasma acceptance.
 - The earlier spike evidence recorded `WINDOW_STATE decorations=Ok(Server) rows=100000` with `/tmp/opencode/stoa-spike.png`; it remains spike evidence, not integrated-app acceptance.
 - A limited smoke run on a pre-inline-create build found fresh launch/no panic, startup listing, and new-folder creation PASS. Double-click open, keyboard matrix, and hot reload were UNVERIFIED. The current inline-create behavior has no live smoke result.
+- Live run at 14:07 UTC crashed when a delete dialog opened: `component window state is missing; call gpui_component::init before gpui_kit::open_window`. The cause was Stoa opening a plain GPUI root instead of a `gpui_component::Root`; the fix wraps `StoaApp` in `gpui_component::Root::new`. A fresh binary launched at 14:16 UTC has no startup panic. The delete dialog itself still needs an input-driven live check.
 - Malformed local font warnings garble OCR captures. Do not use OCR text from these screenshots as evidence of labels or shortcuts; record visual state from the window itself or fix the font source first.
 - Any future visual testing must use an explicitly invoked isolated Wayland harness and must not touch the user's workspaces. See `stoa-app/MONITOR.md` for the opt-in policy once that document is present. Agents must not launch it during normal development.
 

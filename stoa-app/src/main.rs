@@ -1075,7 +1075,8 @@ fn main() {
             ..Default::default()
         };
         cx.open_window(options, |window, cx| {
-            cx.new(|cx| StoaApp::new(path, window, cx))
+            let app = cx.new(|cx| StoaApp::new(path, window, cx));
+            cx.new(|cx| gpui_component::Root::new(app, window, cx))
         })
         .expect("open Stoa window");
     });

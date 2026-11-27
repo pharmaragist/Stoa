@@ -1,0 +1,18 @@
+[package]
+name = "stoa-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+stoa-core.workspace = true
+gpui-pre.workspace = true
+gpui-component.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+toml.workspace = true
+tokio.workspace = true
+notify.workspace = true
+rayon.workspace = true
+arboard.workspace = true
+tracing.workspace = true

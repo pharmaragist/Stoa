@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -14,8 +14,7 @@ fn id_for_path(path: &Path) -> EntryId {
     u64::from_le_bytes(bytes)
 }
 
-fn kind_for(metadata: &std::fs::Metadata) -> EntryKind {
-    let file_type = metadata.file_type();
+fn kind_from_file_type(file_type: std::fs::FileType) -> EntryKind {
     if file_type.is_symlink() {
         EntryKind::Symlink
     } else if file_type.is_dir() {
@@ -24,6 +23,29 @@ fn kind_for(metadata: &std::fs::Metadata) -> EntryKind {
         EntryKind::File
     } else {
         EntryKind::Other
+    }
+}
+
+fn kind_for(metadata: &std::fs::Metadata) -> EntryKind {
+    kind_from_file_type(metadata.file_type())
+}
+
+fn metadata_for(path: &Path) -> CoreResult<Option<std::fs::Metadata>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(crate::error::classify_io(path, error)),
+    }
+}
+
+fn make_entry(name: OsString, path: PathBuf, metadata: &std::fs::Metadata) -> Entry {
+    Entry {
+        id: id_for_path(&path),
+        name,
+        path,
+        kind: kind_for(metadata),
+        size: metadata.len(),
+        modified: modified_seconds(metadata),
     }
 }
 
@@ -41,19 +63,20 @@ fn folder_rank(kind: EntryKind) -> u8 {
     if kind == EntryKind::Directory { 0 } else { 1 }
 }
 
-fn compare_entries(a: &Entry, b: &Entry, options: &ListOptions) -> Ordering {
-    folder_rank(a.kind)
-        .cmp(&folder_rank(b.kind))
+struct NameKey<'a> {
+    folder: u8,
+    name: &'a OsStr,
+    path: &'a Path,
+}
+
+fn compare_name_parts(a: NameKey<'_>, b: NameKey<'_>, direction: SortDirection) -> Ordering {
+    a.folder
+        .cmp(&b.folder)
         .then_with(|| {
-            let key_order = match options.sort_key {
-                SortKey::Name => a.name.as_bytes().cmp(b.name.as_bytes()),
-                SortKey::Size => a.size.cmp(&b.size),
-                SortKey::Modified => a.modified.cmp(&b.modified),
-                SortKey::Kind => a.kind.cmp(&b.kind),
-            };
-            match options.sort_direction {
-                SortDirection::Ascending => key_order,
-                SortDirection::Descending => key_order.reverse(),
+            let order = a.name.as_bytes().cmp(b.name.as_bytes());
+            match direction {
+                SortDirection::Ascending => order,
+                SortDirection::Descending => order.reverse(),
             }
         })
         .then_with(|| a.name.as_bytes().cmp(b.name.as_bytes()))
@@ -63,6 +86,45 @@ fn compare_entries(a: &Entry, b: &Entry, options: &ListOptions) -> Ordering {
                 .as_bytes()
                 .cmp(b.path.as_os_str().as_bytes())
         })
+}
+
+fn compare_entries(a: &Entry, b: &Entry, options: &ListOptions) -> Ordering {
+    match options.sort_key {
+        SortKey::Name => compare_name_parts(
+            NameKey {
+                folder: folder_rank(a.kind),
+                name: &a.name,
+                path: &a.path,
+            },
+            NameKey {
+                folder: folder_rank(b.kind),
+                name: &b.name,
+                path: &b.path,
+            },
+            options.sort_direction,
+        ),
+        _ => folder_rank(a.kind)
+            .cmp(&folder_rank(b.kind))
+            .then_with(|| {
+                let key_order = match options.sort_key {
+                    SortKey::Name => unreachable!(),
+                    SortKey::Size => a.size.cmp(&b.size),
+                    SortKey::Modified => a.modified.cmp(&b.modified),
+                    SortKey::Kind => a.kind.cmp(&b.kind),
+                };
+                match options.sort_direction {
+                    SortDirection::Ascending => key_order,
+                    SortDirection::Descending => key_order.reverse(),
+                }
+            })
+            .then_with(|| a.name.as_bytes().cmp(b.name.as_bytes()))
+            .then_with(|| {
+                a.path
+                    .as_os_str()
+                    .as_bytes()
+                    .cmp(b.path.as_os_str().as_bytes())
+            }),
+    }
 }
 
 pub fn list(path: &Path, options: &ListOptions) -> CoreResult<Vec<Entry>> {
@@ -78,23 +140,86 @@ pub fn list(path: &Path, options: &ListOptions) -> CoreResult<Vec<Entry>> {
         }
 
         let entry_path: PathBuf = item.path();
-        let metadata = match std::fs::symlink_metadata(&entry_path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(crate::error::classify_io(&entry_path, error)),
+        let Some(metadata) = metadata_for(&entry_path)? else {
+            continue;
         };
-
-        entries.push(Entry {
-            id: id_for_path(&entry_path),
-            name,
-            path: entry_path,
-            kind: kind_for(&metadata),
-            size: metadata.len(),
-            modified: modified_seconds(&metadata),
-        });
+        entries.push(make_entry(name, entry_path, &metadata));
     }
 
     entries.sort_by(|a, b| compare_entries(a, b, options));
+    Ok(entries)
+}
+
+struct EntryKey {
+    name: OsString,
+    path: PathBuf,
+    kind: EntryKind,
+}
+
+fn compare_keys(a: &EntryKey, b: &EntryKey, direction: SortDirection) -> Ordering {
+    compare_name_parts(
+        NameKey {
+            folder: folder_rank(a.kind),
+            name: &a.name,
+            path: &a.path,
+        },
+        NameKey {
+            folder: folder_rank(b.kind),
+            name: &b.name,
+            path: &b.path,
+        },
+        direction,
+    )
+}
+
+pub fn list_window(
+    path: &Path,
+    options: &ListOptions,
+    offset: usize,
+    limit: usize,
+) -> CoreResult<Vec<Entry>> {
+    if options.sort_key != SortKey::Name {
+        let entries = list(path, options)?;
+        return Ok(entries.into_iter().skip(offset).take(limit).collect());
+    }
+
+    let directory =
+        std::fs::read_dir(path).map_err(|error| crate::error::classify_io(path, error))?;
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut keys = Vec::new();
+    for item in directory {
+        let item = item.map_err(|error| crate::error::classify_io(path, error))?;
+        let name: OsString = item.file_name();
+        if !options.show_hidden && name.as_bytes().first() == Some(&b'.') {
+            continue;
+        }
+
+        let entry_path: PathBuf = item.path();
+        let kind = match item.file_type() {
+            Ok(file_type) => kind_from_file_type(file_type),
+            Err(_) => match metadata_for(&entry_path)? {
+                Some(metadata) => kind_for(&metadata),
+                None => continue,
+            },
+        };
+        keys.push(EntryKey {
+            name,
+            path: entry_path,
+            kind,
+        });
+    }
+
+    keys.sort_by(|a, b| compare_keys(a, b, options.sort_direction));
+    let mut entries = Vec::new();
+    for key in keys.into_iter().skip(offset).take(limit) {
+        let Some(metadata) = metadata_for(&key.path)? else {
+            continue;
+        };
+        entries.push(make_entry(key.name, key.path, &metadata));
+    }
     Ok(entries)
 }
 
@@ -110,6 +235,17 @@ mod tests {
 
     fn options() -> ListOptions {
         ListOptions::default()
+    }
+
+    fn assert_window_matches(path: &Path, options: &ListOptions, offset: usize, limit: usize) {
+        let expected: Vec<Entry> = list(path, options)
+            .unwrap()
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .collect();
+        let actual = list_window(path, options, offset, limit).unwrap();
+        assert_eq!(actual, expected);
     }
 
     #[test]
@@ -266,6 +402,105 @@ mod tests {
         let missing = root.path().join("absent");
         assert!(matches!(
             list(&missing, &options()),
+            Err(CoreError::NotFound(path)) if path == missing
+        ));
+    }
+
+    #[test]
+    fn window_matches_list_slice_for_every_sort_key() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("folder_a")).unwrap();
+        fs::create_dir(root.path().join("folder_z")).unwrap();
+        fs::write(root.path().join("a.txt"), b"one").unwrap();
+        fs::write(root.path().join("b.txt"), b"longer content").unwrap();
+        fs::write(root.path().join(".hidden"), b"secret").unwrap();
+        std::os::unix::fs::symlink(root.path().join("a.txt"), root.path().join("link")).unwrap();
+        let socket_path = root.path().join("socket");
+        let _socket = UnixListener::bind(&socket_path).unwrap();
+        let raw_name = OsString::from_vec(vec![b'r', b'a', b'w', 0xff, b'!']);
+        fs::write(root.path().join(&raw_name), b"raw").unwrap();
+
+        let name_asc = options();
+        let name_desc = ListOptions {
+            sort_direction: SortDirection::Descending,
+            ..ListOptions::default()
+        };
+        let hidden_desc = ListOptions {
+            show_hidden: true,
+            sort_direction: SortDirection::Descending,
+            ..ListOptions::default()
+        };
+        let by_size = ListOptions {
+            sort_key: SortKey::Size,
+            sort_direction: SortDirection::Descending,
+            ..ListOptions::default()
+        };
+        let by_modified = ListOptions {
+            sort_key: SortKey::Modified,
+            ..ListOptions::default()
+        };
+        let by_kind = ListOptions {
+            sort_key: SortKey::Kind,
+            sort_direction: SortDirection::Descending,
+            ..ListOptions::default()
+        };
+
+        for (current, offset, limit) in [
+            (&name_asc, 0, 4),
+            (&name_asc, 2, 3),
+            (&name_asc, 99, 5),
+            (&name_asc, 0, 0),
+            (&name_desc, 1, 5),
+            (&hidden_desc, 0, 6),
+            (&by_size, 0, 5),
+            (&by_size, 3, 2),
+            (&by_modified, 1, 4),
+            (&by_kind, 0, 7),
+        ] {
+            assert_window_matches(root.path(), current, offset, limit);
+        }
+    }
+
+    #[test]
+    fn window_honors_folders_first_descending_names_and_hidden_filter() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("zdir")).unwrap();
+        fs::write(root.path().join("afile"), b"a").unwrap();
+        fs::write(root.path().join("bfile"), b"b").unwrap();
+        fs::write(root.path().join(".hidden"), b"hidden").unwrap();
+
+        let descending = ListOptions {
+            sort_direction: SortDirection::Descending,
+            ..ListOptions::default()
+        };
+        let window = list_window(root.path(), &descending, 0, 3).unwrap();
+        let names: Vec<_> = window
+            .iter()
+            .map(|entry| entry.name.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["zdir", "bfile", "afile"]);
+        assert!(window[0].kind == EntryKind::Directory);
+        assert!(
+            list_window(root.path(), &descending, 3, 3)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn window_preserves_non_utf8_names_and_typed_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let raw_name = OsString::from_vec(vec![b'r', b'a', b'w', 0xff, b'!']);
+        fs::write(root.path().join(&raw_name), b"x").unwrap();
+
+        let window = list_window(root.path(), &options(), 0, 1).unwrap();
+        assert_eq!(window.len(), 1);
+        assert_eq!(window[0].name, raw_name);
+        assert_eq!(window[0].path, root.path().join(&raw_name));
+
+        let missing = root.path().join("absent");
+        assert!(matches!(
+            list_window(&missing, &options(), 0, 1),
             Err(CoreError::NotFound(path)) if path == missing
         ));
     }

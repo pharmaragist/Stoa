@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use stoa_core::api::{CoreResult, Entry, EntryId, ListOptions};
 
-use super::{Debounce, filter_and_order};
+use super::{Debounce, filter_and_order, filter_entries, order_entries};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SelectionSnapshot {
@@ -38,6 +38,8 @@ pub struct FilterController {
     local: Vec<Entry>,
     remote: Option<Vec<Entry>>,
     selection: Option<SelectionSnapshot>,
+    revision: u64,
+    request_revision: u64,
 }
 
 impl FilterController {
@@ -52,6 +54,8 @@ impl FilterController {
             local: Vec::new(),
             remote: None,
             selection: None,
+            revision: 0,
+            request_revision: 0,
         }
     }
 
@@ -72,6 +76,9 @@ impl FilterController {
     }
 
     pub fn set_entries(&mut self, entries: Vec<Entry>) {
+        self.revision = self.revision.wrapping_add(1);
+        let mut entries = entries;
+        order_entries(&mut entries, &self.options);
         self.snapshot = entries;
         self.remote = None;
         self.rebuild_local();
@@ -79,8 +86,11 @@ impl FilterController {
 
     pub fn set_directory(&mut self, path: PathBuf, options: ListOptions, entries: Vec<Entry>) {
         self.debounce.cancel();
+        self.revision = self.revision.wrapping_add(1);
         self.path = path;
         self.options = options;
+        let mut entries = entries;
+        order_entries(&mut entries, &self.options);
         self.snapshot = entries;
         self.query.clear();
         self.active = false;
@@ -106,6 +116,7 @@ impl FilterController {
         self.query = query.clone();
         self.remote = None;
         self.rebuild_local();
+        self.request_revision = self.revision;
         let generation = self.debounce.schedule(query.clone(), now);
         Some(FilterRequest {
             generation,
@@ -125,7 +136,7 @@ impl FilterController {
         self.query.clear();
         self.remote = None;
         self.rebuild_local();
-        self.selection.take()
+        Some(self.selection.take().unwrap_or_default())
     }
 
     pub fn apply_remote(
@@ -134,7 +145,11 @@ impl FilterController {
         query: &str,
         result: CoreResult<Vec<Entry>>,
     ) -> bool {
-        if generation != self.generation() || query != self.query {
+        if !self.active
+            || generation != self.generation()
+            || query != self.query
+            || self.revision != self.request_revision
+        {
             return false;
         }
         let Ok(entries) = result else {
@@ -145,7 +160,7 @@ impl FilterController {
     }
 
     fn rebuild_local(&mut self) {
-        self.local = filter_and_order(&self.snapshot, &self.query, &self.options);
+        self.local = filter_entries(&self.snapshot, &self.query);
     }
 }
 
@@ -276,5 +291,38 @@ mod tests {
         assert_eq!(controller.query(), "");
         assert_eq!(controller.results()[0].name.to_string_lossy(), "beta");
         assert_eq!(controller.clear(), None);
+    }
+
+    #[test]
+    fn listing_refresh_invalidates_in_flight_remote_result() {
+        let mut controller = FilterController::new(
+            PathBuf::from("/home"),
+            ListOptions::default(),
+            Duration::from_millis(100),
+        );
+        controller.set_entries(vec![entry("alpha", 1, EntryKind::File)]);
+        let request = controller
+            .set_query("alpha".into(), Instant::now())
+            .expect("query schedules work");
+        controller.set_entries(vec![entry("alpha", 2, EntryKind::File)]);
+        assert!(!controller.apply_remote(
+            request.generation,
+            "alpha",
+            Ok(vec![entry("alpha", 1, EntryKind::File)])
+        ));
+        assert_eq!(controller.results()[0].id, 2);
+    }
+
+    #[test]
+    fn clear_returns_empty_snapshot_without_captured_selection() {
+        let mut controller = FilterController::new(
+            PathBuf::from("/home"),
+            ListOptions::default(),
+            Duration::from_millis(100),
+        );
+        controller.set_entries(vec![entry("alpha", 1, EntryKind::File)]);
+        controller.set_query("alpha".into(), Instant::now());
+        assert_eq!(controller.clear(), Some(SelectionSnapshot::default()));
+        assert!(!controller.is_active());
     }
 }

@@ -2,8 +2,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use crate::api::{
-    ApplyOptions, Backend, CoreResult, Entry, INVALID_UNDO_TOKEN, ListOptions, Operation, Plan,
-    ProgressSink, UndoToken, WatchSink,
+    ApplyOptions, Backend, CoreError, CoreResult, Entry, INVALID_UNDO_TOKEN, ListOptions,
+    Operation, Plan, ProgressSink, UndoToken, WatchSink,
 };
 use crate::ops::copy_move;
 use crate::ops::fs_basic;
@@ -83,6 +83,12 @@ impl Backend for LocalBackend {
         let noop: ProgressSink = Arc::new(|_| {});
         for step in steps.iter().rev() {
             let plan = self.plan(step)?;
+            if let Some(conflict) = plan.conflicts.first() {
+                return Err(CoreError::Conflict {
+                    path: conflict.path.clone(),
+                    reason: conflict.reason,
+                });
+            }
             self.run_plan(&plan, noop.clone(), &options)?;
         }
         self.undo.lock().unwrap().pop(token)?;

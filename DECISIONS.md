@@ -120,3 +120,14 @@ Still deferred with explicit risk ownership:
 - Every active subagent acknowledged the stop and reported no remaining `cargo`, `rustc`, or `clippy-driver` processes.
 - The temporary watchdog was stopped after the final acknowledgment. Current state: no compiler processes, load ~15 and falling, ~7.8 GiB free memory, ~839 MiB swap used, root filesystem 98% with ~3.2 GiB free.
 - Subagents remain paused. Resuming requires an explicit supervisor re-dispatch with `CARGO_BUILD_JOBS=1`, one shared target directory, and no parallel validation.
+
+## 2026-11-27 — Conservative resume and full merge-in
+
+- C7's `list_window` harness retarget (`8651182`) and C6's filesystem test matrix (`ffbe972`) merged cleanly.
+- App branches merged in dependency order: A2 theme (`ac99e8f`), A1 keymap/actions (`b3fc600`), A3 list view (`0483b67`), A4 nav/filter (`624104f`), A5 dialogs/progress (`4ae5bf0`), A6 chrome/status (`05aa636`).
+- All fetches came from isolated subagent clones into `main`; every merge touched only the owning paths and had no conflicts.
+- First serialized gate used `CARGO_BUILD_JOBS=1`, `CARGO_INCREMENTAL=0`, and shared `CARGO_TARGET_DIR=/dev/shm/stoa-shared-target`. `cargo fmt --all --check` passed.
+- `cargo test -p stoa-core` reached 76 passing tests then failed one C6 assertion: `conflict_reports_the_exact_non_utf8_path` expects `apply()` to error on an existing destination, but contract v2's default `Skip` resolution makes `apply()` succeed while leaving the destination unchanged. C6 was re-dispatched for a test-only correction; no agent-run builds.
+- C6 corrected the non-UTF-8 conflict expectation in `4ef643d` and merged cleanly.
+- The next serialized `stoa-core` run exposed a real implementation bug, not a test bug: `LocalBackend::undo` used default `Skip` resolution, so an external conflict was silently skipped, the undo token was popped, and retry became impossible. `LocalBackend::undo` now returns `CoreError::Conflict` from the first planned conflict before running any inverse and before popping the token. No API change.
+- Serialized `stoa-core` gate after both fixes: **96 tests passed, 0 failed** (56 unit, 4 cancellation, 11 conflicts, 2 cross-device, 3 listing, 4 non-UTF-8, 3 permissions, 4 symlinks, 9 undo, 1 watch). `cargo fmt --all --check` passed again.

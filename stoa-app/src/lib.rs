@@ -1,5 +1,6 @@
 pub mod actions;
 pub mod chrome;
+pub mod clipboard;
 pub mod dialogs;
 pub mod filter;
 pub mod keymap;

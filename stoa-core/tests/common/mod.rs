@@ -202,6 +202,7 @@ impl ReadOnlyDir {
         OpenOptions::new()
             .write(true)
             .create(true)
+            .truncate(false)
             .open(self.path.join("probe"))
             .is_ok()
     }

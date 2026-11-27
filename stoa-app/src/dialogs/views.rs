@@ -293,10 +293,12 @@ impl Render for ProgressPanel {
     }
 }
 
+type Validator = Rc<dyn Fn(&Path) -> Result<(), OperationFailure>>;
+
 pub struct InlineRenameView {
     state: InlineRenameState,
     input: Entity<InputState>,
-    validate: Rc<dyn Fn(&Path) -> Result<(), OperationFailure>>,
+    validate: Validator,
     on_commit: Rc<dyn Fn(PathBuf)>,
     on_cancel: Rc<dyn Fn()>,
 }

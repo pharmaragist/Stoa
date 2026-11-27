@@ -143,3 +143,5 @@ Still deferred with explicit risk ownership:
 - Serialized workspace test rerun first hit `/dev/shm` disk quota while linking `gpui-component`; the large debug target was removed and subsequent gates use `/tmp/opencode/stoa-shared-target` with `CARGO_PROFILE_DEV_DEBUG=0`, still `CARGO_BUILD_JOBS=1`.
 - Final serialized workspace test: **191 tests passed, 0 failed** (94 `stoa-app`, 56 `stoa-core` unit, 41 `stoa-core` integration, 0 bench). One last A1 failure was a stale arrow-key label expectation; fixed by mapping `up/down/left/right` to `Up/Down/Left/Right` in `key_label`, improving menu/shortcut display as well.
 - `cargo fmt --all --check` passed after all fixes.
+- Serialized workspace Clippy (`cargo clippy --workspace --all-targets -- -D warnings`) initially surfaced four `type_complexity` findings in A6/A5 callback fields and two C6 test hygiene findings. Fixed with local type aliases plus explicit `truncate(false)`/`OsString` comparison cleanup. Final Clippy gate passed with zero warnings.
+- Final serialized workspace test rerun after Clippy cleanup: **191 tests passed, 0 failed**.

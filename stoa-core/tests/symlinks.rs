@@ -1,4 +1,3 @@
-use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
@@ -48,7 +47,7 @@ fn copy_symlink_preserves_the_link() {
     };
     let entry = entries
         .iter()
-        .find(|entry| entry.name == OsString::from("link.txt"))
+        .find(|entry| entry.name == "link.txt")
         .unwrap();
     assert_eq!(entry.kind, EntryKind::Symlink);
     assert_eq!(entry.path, to);

@@ -141,16 +141,15 @@ pub enum MenuEntry {
     Separator,
 }
 
+type InvokeAction = Rc<dyn Fn(ChromeAction, &mut App)>;
+
 pub struct ContextMenuBindings {
     shortcuts: Rc<dyn ShortcutProvider>,
-    invoke: Rc<dyn Fn(ChromeAction, &mut App)>,
+    invoke: InvokeAction,
 }
 
 impl ContextMenuBindings {
-    pub fn new(
-        shortcuts: Rc<dyn ShortcutProvider>,
-        invoke: Rc<dyn Fn(ChromeAction, &mut App)>,
-    ) -> Self {
+    pub fn new(shortcuts: Rc<dyn ShortcutProvider>, invoke: InvokeAction) -> Self {
         Self { shortcuts, invoke }
     }
 }
@@ -206,7 +205,7 @@ fn append_action(
     action: ChromeAction,
     label: String,
     shortcut: Option<String>,
-    invoke: Rc<dyn Fn(ChromeAction, &mut App)>,
+    invoke: InvokeAction,
 ) -> PopupMenu {
     let label = SharedString::from(label);
     let shortcut = shortcut.map(SharedString::from);

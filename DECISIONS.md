@@ -114,3 +114,9 @@ Still deferred with explicit risk ownership:
 - S1's release build died from this external SIGTERM; its Wayland window, 100k virtual-list runtime, and frame-time p95 remain unverified. This is environmental, not a code diagnostic.
 - C7's `list_window` harness changes are uncommitted on `perf-harness`; no perf rerun is claimed.
 - No builds or gates will run until the supervisor explicitly lifts the halt and enforces a strict one-build-at-a-time policy with `CARGO_BUILD_JOBS=1` and a single shared target directory.
+
+### All-clear
+
+- Every active subagent acknowledged the stop and reported no remaining `cargo`, `rustc`, or `clippy-driver` processes.
+- The temporary watchdog was stopped after the final acknowledgment. Current state: no compiler processes, load ~15 and falling, ~7.8 GiB free memory, ~839 MiB swap used, root filesystem 98% with ~3.2 GiB free.
+- Subagents remain paused. Resuming requires an explicit supervisor re-dispatch with `CARGO_BUILD_JOBS=1`, one shared target directory, and no parallel validation.

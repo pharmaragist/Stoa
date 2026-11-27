@@ -4,16 +4,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use crate::api::{
-    ConflictReason, CoreError, CoreResult, Operation, OperationState, Plan, Progress, ProgressSink,
+    ApplyOptions, CancelHandle, ConflictReason, CoreError, CoreResult, Operation, OperationState,
+    Plan, Progress, ProgressSink,
 };
 use crate::error::classify_io;
-
-use super::CancelFlag;
 
 pub fn apply(
     plan: &Plan,
     progress: ProgressSink,
-    cancel: CancelFlag,
+    options: &ApplyOptions,
 ) -> CoreResult<Vec<Operation>> {
     if let Some(conflict) = plan.conflicts.first() {
         return Err(CoreError::Conflict {
@@ -35,7 +34,7 @@ pub fn apply(
     for step in &steps {
         match step {
             Operation::CreateFolder { path } => {
-                check_cancel(&cancel, &progress, done, total, Some(path.clone()))?;
+                check_cancel(&options.cancel, &progress, done, total, Some(path.clone()))?;
                 if let Err(error) = ensure_absent(path) {
                     return Err(failed(&progress, done, total, Some(path.clone()), error));
                 }
@@ -61,7 +60,7 @@ pub fn apply(
                 );
             }
             Operation::Rename { from, to } => {
-                check_cancel(&cancel, &progress, done, total, Some(from.clone()))?;
+                check_cancel(&options.cancel, &progress, done, total, Some(from.clone()))?;
                 let source = match ensure_present(from) {
                     Ok(metadata) => metadata,
                     Err(error) => {
@@ -128,7 +127,7 @@ pub fn apply(
                     }
                 };
                 for path in paths {
-                    check_cancel(&cancel, &progress, done, total, Some(path.clone()))?;
+                    check_cancel(&options.cancel, &progress, done, total, Some(path.clone()))?;
                     if let Err(error) = ensure_present(path) {
                         return Err(failed(&progress, done, total, Some(path.clone()), error));
                     }
@@ -189,7 +188,7 @@ pub fn apply(
                             }
                         };
                         seen.insert(item.id.clone());
-                        inverses.push(Operation::Move {
+                        inverses.push(Operation::RestoreFromTrash {
                             from,
                             to: item.original_path(),
                         });
@@ -206,7 +205,7 @@ pub fn apply(
             }
             Operation::Delete { paths } => {
                 for path in paths {
-                    check_cancel(&cancel, &progress, done, total, Some(path.clone()))?;
+                    check_cancel(&options.cancel, &progress, done, total, Some(path.clone()))?;
                     let metadata = match ensure_present(path) {
                         Ok(metadata) => metadata,
                         Err(error) => {
@@ -236,6 +235,49 @@ pub fn apply(
                         Some(path.clone()),
                     );
                 }
+            }
+            Operation::RestoreFromTrash { from, to } => {
+                check_cancel(&options.cancel, &progress, done, total, Some(from.clone()))?;
+                if let Err(error) = ensure_present(from) {
+                    return Err(failed(&progress, done, total, Some(from.clone()), error));
+                }
+                if let Err(error) = ensure_absent(to) {
+                    return Err(failed(&progress, done, total, Some(to.clone()), error));
+                }
+                if let Err(error) = fs::rename(from, to) {
+                    return Err(failed(
+                        &progress,
+                        done,
+                        total,
+                        Some(from.clone()),
+                        classify_io(from, error),
+                    ));
+                }
+                let info = trash_info_path(from)?;
+                match fs::remove_file(&info) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(failed(
+                            &progress,
+                            done,
+                            total,
+                            Some(info.clone()),
+                            classify_io(&info, error),
+                        ));
+                    }
+                }
+                inverses.push(Operation::Trash {
+                    paths: vec![to.clone()],
+                });
+                done += 1;
+                emit(
+                    &progress,
+                    OperationState::Running,
+                    done,
+                    total,
+                    Some(to.clone()),
+                );
             }
             Operation::Copy { .. } | Operation::Move { .. } => {
                 return Err(failed(
@@ -276,7 +318,7 @@ fn emit(
 }
 
 fn check_cancel(
-    cancel: &CancelFlag,
+    cancel: &CancelHandle,
     progress: &ProgressSink,
     done: u64,
     total: u64,
@@ -330,6 +372,19 @@ fn canonical_target(path: &Path) -> CoreResult<PathBuf> {
         .canonicalize()
         .map_err(|error| classify_io(parent, error))?;
     Ok(canonical.join(name))
+}
+
+fn trash_info_path(from: &Path) -> CoreResult<PathBuf> {
+    let name = from
+        .file_name()
+        .ok_or_else(|| CoreError::Invalid("trashed file has no name".into()))?;
+    let root = from
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| CoreError::Invalid("trashed file has no trash folder".into()))?;
+    let mut info_name = name.to_os_string();
+    info_name.push(".trashinfo");
+    Ok(root.join("info").join(info_name))
 }
 
 fn trash_source(item: &trash::TrashItem) -> CoreResult<PathBuf> {
@@ -387,8 +442,8 @@ mod tests {
     use tempfile::TempDir;
 
     use crate::api::{
-        Conflict, ConflictReason, CoreError, Operation, OperationState, Plan, Progress,
-        ProgressSink,
+        ApplyOptions, Conflict, ConflictReason, CoreError, Operation, OperationState, Plan,
+        Progress, ProgressSink,
     };
 
     use super::apply;
@@ -415,8 +470,11 @@ mod tests {
         }
     }
 
-    fn cancel_flag(value: bool) -> Arc<AtomicBool> {
-        Arc::new(AtomicBool::new(value))
+    fn options(cancelled: bool) -> ApplyOptions {
+        ApplyOptions {
+            cancel: Arc::new(AtomicBool::new(cancelled)),
+            ..ApplyOptions::default()
+        }
     }
 
     fn recorder() -> (ProgressSink, Arc<Mutex<Vec<Progress>>>) {
@@ -523,7 +581,7 @@ mod tests {
         let inverses = apply(
             &plan_for(Operation::CreateFolder { path: path.clone() }),
             sink,
-            cancel_flag(false),
+            &options(false),
         )
         .unwrap();
         assert!(path.is_dir());
@@ -548,7 +606,7 @@ mod tests {
                 paths: vec![path.clone()],
             }),
             undo_sink,
-            cancel_flag(false),
+            &options(false),
         )
         .unwrap();
         assert!(!path.exists());
@@ -571,7 +629,7 @@ mod tests {
         let error = apply(
             &plan_for(Operation::CreateFolder { path: path.clone() }),
             sink,
-            cancel_flag(false),
+            &options(false),
         )
         .unwrap_err();
         assert_already_exists(error, &path);
@@ -590,7 +648,7 @@ mod tests {
             }],
         };
         let (sink, _) = recorder();
-        let error = apply(&plan, sink, cancel_flag(false)).unwrap_err();
+        let error = apply(&plan, sink, &options(false)).unwrap_err();
         assert_conflict(error, &path, ConflictReason::Exists);
     }
 
@@ -602,7 +660,7 @@ mod tests {
         let error = apply(
             &plan_for(Operation::CreateFolder { path: path.clone() }),
             sink,
-            cancel_flag(true),
+            &options(true),
         )
         .unwrap_err();
         assert_cancelled(error);
@@ -626,7 +684,7 @@ mod tests {
                 to: to.clone(),
             }),
             sink,
-            cancel_flag(false),
+            &options(false),
         )
         .unwrap();
         assert!(!from.exists());
@@ -655,7 +713,7 @@ mod tests {
                 to: to.clone(),
             }),
             sink.clone(),
-            cancel_flag(false),
+            &options(false),
         )
         .unwrap_err();
         assert_already_exists(error, &to);
@@ -667,7 +725,7 @@ mod tests {
                 to: root.path().join("free"),
             }),
             sink.clone(),
-            cancel_flag(false),
+            &options(false),
         )
         .unwrap_err();
         assert_not_found(error, &missing);
@@ -680,7 +738,7 @@ mod tests {
                 to: from.join("child"),
             }),
             sink,
-            cancel_flag(false),
+            &options(false),
         )
         .unwrap_err();
         assert_conflict(
@@ -704,7 +762,7 @@ mod tests {
             paths: vec![link.clone(), dir.clone()],
         }]);
         let (sink, events) = recorder();
-        let inverses = apply(&plan, sink, cancel_flag(false)).unwrap();
+        let inverses = apply(&plan, sink, &options(false)).unwrap();
         assert!(inverses.is_empty());
         assert_eq!(std::fs::read(&target).unwrap(), b"keep");
         assert!(!link.exists() && !link.symlink_metadata().is_ok());
@@ -721,7 +779,7 @@ mod tests {
     }
 
     #[test]
-    fn trash_returns_deterministic_move_inverses() {
+    fn trash_returns_deterministic_restore_inverses() {
         let _guard = ENV_LOCK.lock().unwrap();
         let (root, _env) = isolated_trash();
         let first = root.path().join(os_name(b"trash-\xff.txt"));
@@ -736,18 +794,18 @@ mod tests {
                 paths: vec![first.clone(), second.clone()],
             }),
             sink,
-            cancel_flag(false),
+            &options(false),
         )
         .unwrap();
         assert!(!first.exists() && !second.exists());
         assert_eq!(inverses.len(), 2);
         let (from_first, to_first) = match &inverses[0] {
-            Operation::Move { from, to } => (from, to),
-            other => panic!("expected move, got {other:?}"),
+            Operation::RestoreFromTrash { from, to } => (from, to),
+            other => panic!("expected RestoreFromTrash, got {other:?}"),
         };
         let (from_second, to_second) = match &inverses[1] {
-            Operation::Move { from, to } => (from, to),
-            other => panic!("expected move, got {other:?}"),
+            Operation::RestoreFromTrash { from, to } => (from, to),
+            other => panic!("expected RestoreFromTrash, got {other:?}"),
         };
         assert_eq!(to_first, &first);
         assert_eq!(to_second, &second);
@@ -770,7 +828,7 @@ mod tests {
                 paths: vec![path.clone()],
             }),
             sink,
-            cancel_flag(true),
+            &options(true),
         )
         .unwrap_err();
         assert_cancelled(error);
@@ -787,7 +845,7 @@ mod tests {
                 paths: vec![missing.clone()],
             }),
             sink,
-            cancel_flag(false),
+            &options(false),
         )
         .unwrap_err();
         assert_not_found(error, &missing);
@@ -806,17 +864,42 @@ mod tests {
                 paths: vec![path.clone()],
             }),
             sink,
-            cancel_flag(false),
+            &options(false),
         )
         .unwrap();
-        let from = match &inverses[0] {
-            Operation::Move { from, .. } => from,
-            other => panic!("expected move, got {other:?}"),
+        let (from, to) = match &inverses[0] {
+            Operation::RestoreFromTrash { from, to } => (from, to),
+            other => panic!("expected RestoreFromTrash, got {other:?}"),
         };
         let expected = trash_file_path(root.path(), &name);
         assert_eq!(from, &expected);
+        assert_eq!(to, &path);
         assert!(from.exists());
-        std::fs::rename(from, &path).unwrap();
+        let info = {
+            let mut info_name = name.clone();
+            info_name.push(".trashinfo");
+            root.path().join("data/Trash/info").join(info_name)
+        };
+        assert!(info.exists());
+        let (undo_sink, undo_events) = recorder();
+        let undo_inverses = apply(
+            &plan_for(Operation::RestoreFromTrash {
+                from: from.clone(),
+                to: to.clone(),
+            }),
+            undo_sink,
+            &options(false),
+        )
+        .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"payload");
+        assert!(!from.exists());
+        assert!(!info.exists());
+        assert_eq!(
+            undo_inverses,
+            vec![Operation::Trash {
+                paths: vec![path.clone()]
+            }]
+        );
+        assert_eq!(states(&undo_events).last(), Some(&OperationState::Done));
     }
 }

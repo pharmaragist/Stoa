@@ -220,6 +220,22 @@ impl OperationRunner {
         }
         Ok(())
     }
+
+    /// Validate a future `CreateFolder` target without touching the filesystem.
+    pub fn check_create(&self, path: &Path) -> Result<(), OperationFailure> {
+        let operation = Operation::CreateFolder {
+            path: path.to_path_buf(),
+        };
+        let plan = self.plan(&operation)?;
+        if let Some(conflict) = plan.conflicts.first() {
+            return Err(OperationFailure::from_conflict(
+                &operation,
+                &conflict.reason,
+                &conflict.path,
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub fn resolve_plan(plan: &Plan, decisions: &[ConflictDecision]) -> Plan {

@@ -46,8 +46,8 @@ pub fn open_conflict_dialog(
     window: &mut Window,
     cx: &mut App,
     conflicts: Vec<Conflict>,
-    on_resolve: impl Fn(Vec<ConflictDecision>) + 'static,
-    on_cancel: impl Fn() + 'static,
+    on_resolve: impl Fn(Vec<ConflictDecision>, &mut Window, &mut App) + 'static,
+    on_cancel: impl Fn(&mut Window, &mut App) + 'static,
 ) {
     let state = cx.new(|_| ConflictChoiceState::new(conflicts));
     let input = cx.new(|cx| InputState::new(window, cx).placeholder("New name"));
@@ -61,12 +61,12 @@ pub fn open_conflict_dialog(
         let input = input.clone();
         let callback = resolve.clone();
         Rc::new(
-            move |_: &ClickEvent, _: &mut Window, cx: &mut App| -> bool {
+            move |_: &ClickEvent, window: &mut Window, cx: &mut App| -> bool {
                 let name = input.read(cx).value().to_string();
                 state.update(cx, |current, _| current.set_rename_to(name));
                 match state.update(cx, |current, _| current.confirm()) {
                     Some(decisions) => {
-                        callback(decisions);
+                        callback(decisions, window, cx);
                         true
                     }
                     None => {
@@ -82,9 +82,9 @@ pub fn open_conflict_dialog(
         let state = state.clone();
         let callback = cancel.clone();
         Rc::new(
-            move |_: &ClickEvent, _: &mut Window, cx: &mut App| -> bool {
+            move |_: &ClickEvent, window: &mut Window, cx: &mut App| -> bool {
                 state.update(cx, |current, _| current.cancel());
-                callback();
+                callback(window, cx);
                 true
             },
         )
@@ -168,6 +168,7 @@ pub fn open_conflict_dialog(
         let dismiss_click = dismiss.clone();
         dialog
             .keyboard(false)
+            .overlay_closable(false)
             .title("File conflict")
             .child(
                 div()
@@ -280,8 +281,8 @@ pub fn open_delete_confirmation(
     window: &mut Window,
     cx: &mut App,
     paths: Vec<PathBuf>,
-    on_confirm: impl Fn(Operation) + 'static,
-    on_cancel: impl Fn() + 'static,
+    on_confirm: impl Fn(Operation, &mut Window, &mut App) + 'static,
+    on_cancel: impl Fn(&mut Window, &mut App) + 'static,
 ) {
     let state = cx.new(|_| DeleteConfirmation::new(paths, true));
     let scope_focus = cx.focus_handle();
@@ -293,11 +294,11 @@ pub fn open_delete_confirmation(
         let state = state.clone();
         let callback = confirm_callback.clone();
         Rc::new(
-            move |_: &ClickEvent, _: &mut Window, cx: &mut App| -> bool {
+            move |_: &ClickEvent, window: &mut Window, cx: &mut App| -> bool {
                 let Some(operation) = state.update(cx, |current, _| current.confirm()) else {
                     return false;
                 };
-                callback(operation);
+                callback(operation, window, cx);
                 true
             },
         )
@@ -306,9 +307,9 @@ pub fn open_delete_confirmation(
         let state = state.clone();
         let callback = cancel_callback.clone();
         Rc::new(
-            move |_: &ClickEvent, _: &mut Window, cx: &mut App| -> bool {
+            move |_: &ClickEvent, window: &mut Window, cx: &mut App| -> bool {
                 state.update(cx, |current, _| current.cancel());
-                callback();
+                callback(window, cx);
                 true
             },
         )
@@ -353,6 +354,7 @@ pub fn open_delete_confirmation(
         let dismiss_click = dismiss.clone();
         dialog
             .keyboard(false)
+            .overlay_closable(false)
             .title("Delete permanently?")
             .child(
                 div()
@@ -527,13 +529,15 @@ impl Render for ProgressPanel {
 }
 
 type Validator = Rc<dyn Fn(&Path) -> Result<(), OperationFailure>>;
+type InlineCommit = Rc<dyn Fn(PathBuf, &mut Window, &mut App)>;
+type InlineCancel = Rc<dyn Fn(&mut Window, &mut App)>;
 
 pub struct InlineRenameView {
     state: InlineRenameState,
     input: Entity<InputState>,
     validate: Validator,
-    on_commit: Rc<dyn Fn(PathBuf)>,
-    on_cancel: Rc<dyn Fn()>,
+    on_commit: InlineCommit,
+    on_cancel: InlineCancel,
     focus_handle: FocusHandle,
 }
 
@@ -543,10 +547,45 @@ impl InlineRenameView {
         window: &mut Window,
         cx: &mut Context<Self>,
         validate: impl Fn(&Path) -> Result<(), OperationFailure> + 'static,
-        on_commit: impl Fn(PathBuf) + 'static,
-        on_cancel: impl Fn() + 'static,
+        on_commit: impl Fn(PathBuf, &mut Window, &mut App) + 'static,
+        on_cancel: impl Fn(&mut Window, &mut App) + 'static,
     ) -> Self {
-        let state = InlineRenameState::new(original);
+        Self::with_state(
+            InlineRenameState::new(original),
+            window,
+            cx,
+            validate,
+            on_commit,
+            on_cancel,
+        )
+    }
+
+    pub fn new_create(
+        parent: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        validate: impl Fn(&Path) -> Result<(), OperationFailure> + 'static,
+        on_commit: impl Fn(PathBuf, &mut Window, &mut App) + 'static,
+        on_cancel: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        Self::with_state(
+            InlineRenameState::new_create(parent),
+            window,
+            cx,
+            validate,
+            on_commit,
+            on_cancel,
+        )
+    }
+
+    fn with_state(
+        state: InlineRenameState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        validate: impl Fn(&Path) -> Result<(), OperationFailure> + 'static,
+        on_commit: impl Fn(PathBuf, &mut Window, &mut App) + 'static,
+        on_cancel: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
         let initial_text = lossy_name(&state.value);
         let input = cx.new(|cx| InputState::new(window, cx).default_value(initial_text));
         input.focus_handle(cx).focus(window, cx);
@@ -564,21 +603,23 @@ impl InlineRenameView {
         &self.state
     }
 
-    fn confirm(&mut self, _: &ConfirmDialogAction, _: &mut Window, cx: &mut Context<Self>) {
+    fn confirm(&mut self, _: &ConfirmDialogAction, window: &mut Window, cx: &mut Context<Self>) {
         let typed = self.input.read(cx).value().to_string();
         self.state.set_value(typed);
         match self.state.confirm() {
             Ok(RenameCommit::Unchanged(_)) => {
-                (self.on_cancel)();
+                (self.on_cancel)(window, cx);
                 cx.notify();
             }
-            Ok(RenameCommit::Replacement { to, .. }) => match (self.validate)(&to) {
-                Ok(()) => (self.on_commit)(to),
-                Err(failure) => {
-                    self.state.fail(failure.reason);
-                    cx.notify();
+            Ok(RenameCommit::Create(path) | RenameCommit::Replacement { to: path, .. }) => {
+                match (self.validate)(&path) {
+                    Ok(()) => (self.on_commit)(path, window, cx),
+                    Err(failure) => {
+                        self.state.fail(failure.reason);
+                        cx.notify();
+                    }
                 }
-            },
+            }
             Err(reason) => {
                 self.state.fail(reason);
                 cx.notify();
@@ -586,9 +627,9 @@ impl InlineRenameView {
         }
     }
 
-    fn cancel(&mut self, _: &CancelDialogAction, _: &mut Window, cx: &mut Context<Self>) {
+    fn cancel(&mut self, _: &CancelDialogAction, window: &mut Window, cx: &mut Context<Self>) {
         self.state.cancel();
-        (self.on_cancel)();
+        (self.on_cancel)(window, cx);
         cx.notify();
     }
 }

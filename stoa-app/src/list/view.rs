@@ -219,6 +219,12 @@ impl FileList {
         }
     }
 
+    pub fn activate_index(&self, index: usize, cx: &mut Context<Self>) {
+        if let Some(entry) = self.entries.get(index) {
+            cx.emit(FileListEvent::OpenPath(entry.path.clone()));
+        }
+    }
+
     fn load_first_rows(&mut self, cx: &mut Context<Self>) {
         match list_window(&self.path, &self.options, 0, DEFAULT_FIRST_ROWS) {
             Ok(entries) => self.set_entries(entries, cx),
@@ -291,6 +297,7 @@ impl FileList {
                     SharedString::new_static("entry"),
                     entry.id,
                 ))
+                .w_full()
                 .h(self.row_height)
                 .flex()
                 .items_center()
@@ -302,21 +309,32 @@ impl FileList {
                     this.focus_handle.focus(window, cx);
                     let modifiers = event.modifiers();
                     this.click_index(index, modifiers.control, modifiers.shift, cx);
+                    if event.click_count() >= 2 {
+                        this.activate_index(index, cx);
+                    }
                 }))
-                .child(self.render_cell(ListColumn::Name, name, spacing))
-                .child(self.render_cell(ListColumn::Size, size, spacing))
-                .child(self.render_cell(ListColumn::Modified, modified, spacing))
-                .child(self.render_cell(ListColumn::Kind, kind, spacing));
+                .on_aux_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    if !event.is_secondary() {
+                        return;
+                    }
+                    this.focus_handle.focus(window, cx);
+                    let modifiers = event.modifiers();
+                    this.click_index(index, modifiers.control, modifiers.shift, cx);
+                }))
+                .child(self.cell(ListColumn::Name, SharedString::from(name), spacing))
+                .child(self.cell(ListColumn::Size, SharedString::from(size), spacing))
+                .child(self.cell(ListColumn::Modified, SharedString::from(modified), spacing))
+                .child(self.cell(ListColumn::Kind, SharedString::from(kind), spacing));
             rows.push(row);
         }
         rows
     }
 
-    fn render_cell(&self, column: ListColumn, value: String, spacing: &SpacingTokens) -> Div {
-        let cell = div().truncate().child(SharedString::from(value));
+    fn cell<E: IntoElement>(&self, column: ListColumn, content: E, spacing: &SpacingTokens) -> Div {
+        let cell = div().truncate().px(spacing.sm).child(content);
         match column.width(spacing) {
-            Some(width) => cell.w(width),
-            None => cell.flex_1().min_w(spacing.xxl * 4),
+            Some(width) => cell.w(width).flex_shrink_0(),
+            None => cell.flex_1().min_w(spacing.xxl * 2),
         }
     }
 }
@@ -333,14 +351,13 @@ impl Render for FileList {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_row_height(cx);
         let tokens = cx.theme().semantic_tokens();
+        let spacing = &tokens.spacing;
         let mut header = div()
             .flex()
             .items_center()
             .h(self.row_height)
             .bg(tokens.colors.surface)
-            .text_color(tokens.colors.muted_foreground)
-            .border_b(tokens.spacing.xxs)
-            .border_color(tokens.colors.border);
+            .text_color(tokens.colors.muted_foreground);
         for column in [
             ListColumn::Name,
             ListColumn::Size,
@@ -356,12 +373,15 @@ impl Render for FileList {
             } else {
                 ""
             };
-            let mut cell = div()
-                .id(("sort", column as usize))
+            let content = div()
                 .flex()
                 .items_center()
                 .gap(tokens.spacing.xs)
-                .px(tokens.spacing.sm)
+                .child(column.label())
+                .child(indicator.to_string());
+            let cell = self
+                .cell(column, content, spacing)
+                .id(("sort", column as usize))
                 .text_size(tokens.typography.sm.size)
                 .text_color(if active {
                     tokens.colors.foreground
@@ -370,13 +390,7 @@ impl Render for FileList {
                 })
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.set_sort_column(column, cx);
-                }))
-                .child(column.label())
-                .child(indicator.to_string());
-            cell = match column.width(&tokens.spacing) {
-                Some(width) => cell.w(width),
-                None => cell.flex_1().min_w(tokens.spacing.xxl * 4),
-            };
+                }));
             header = header.child(cell);
         }
 
@@ -386,6 +400,7 @@ impl Render for FileList {
             self.item_sizes.clone(),
             move |this, range: Range<usize>, _window, cx| this.render_rows(range, cx),
         )
+        .with_scroll_handle(&self.scroll_handle)
         .track_scroll(&self.scroll_handle)
         .flex_1();
 

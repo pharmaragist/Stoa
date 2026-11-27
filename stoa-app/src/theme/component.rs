@@ -12,7 +12,7 @@ pub fn mode(cx: &App) -> ThemeMode {
     if cx.has_global::<Theme>() {
         Theme::global(cx).mode
     } else {
-        ThemeMode::Light
+        ThemeMode::Dark
     }
 }
 

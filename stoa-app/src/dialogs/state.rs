@@ -180,19 +180,20 @@ impl DeleteConfirmation {
 pub enum RenameCommit {
     Unchanged(PathBuf),
     Replacement { from: PathBuf, to: PathBuf },
+    Create(PathBuf),
 }
 
 impl RenameCommit {
     pub fn target(&self) -> &Path {
         match self {
-            Self::Unchanged(path) => path,
+            Self::Unchanged(path) | Self::Create(path) => path,
             Self::Replacement { to, .. } => to,
         }
     }
 
     pub fn source(&self) -> &Path {
         match self {
-            Self::Unchanged(path) => path,
+            Self::Unchanged(path) | Self::Create(path) => path,
             Self::Replacement { from, .. } => from,
         }
     }
@@ -204,6 +205,7 @@ impl RenameCommit {
     pub fn operation(&self) -> Option<Operation> {
         match self {
             Self::Unchanged(_) => None,
+            Self::Create(path) => Some(Operation::CreateFolder { path: path.clone() }),
             Self::Replacement { from, to } => Some(Operation::Rename {
                 from: from.clone(),
                 to: to.clone(),
@@ -232,6 +234,7 @@ pub struct InlineRenameState {
     pub error: Option<String>,
     pub confirmed: bool,
     pub cancelled: bool,
+    pub create: bool,
 }
 
 impl Default for InlineRenameState {
@@ -243,6 +246,7 @@ impl Default for InlineRenameState {
             error: None,
             confirmed: false,
             cancelled: false,
+            create: false,
         }
     }
 }
@@ -255,6 +259,18 @@ impl InlineRenameState {
             original,
             original_name,
             value,
+            ..Self::default()
+        }
+    }
+
+    pub fn new_create(parent: PathBuf) -> Self {
+        let original_name = OsString::from("New folder");
+        let value = original_name.to_string_lossy().into_owned();
+        Self {
+            original: parent.join(&original_name),
+            original_name,
+            value,
+            create: true,
             ..Self::default()
         }
     }
@@ -293,22 +309,26 @@ impl InlineRenameState {
         if self.cancelled || self.confirmed {
             return Err("Rename is already resolved".to_owned());
         }
-        if self.edited_name().is_none() {
-            self.error = Some("Enter a valid name".to_owned());
-            return Err(self.error.clone().unwrap_or_default());
-        }
-        let replacement = self
-            .edited_name()
-            .filter(|_| self.is_changed())
-            .map(|name| self.original.with_file_name(OsString::from(name)));
+        let name = match self.edited_name() {
+            Some(name) => name.to_owned(),
+            None => {
+                self.error = Some("Enter a valid name".to_owned());
+                return Err(self.error.clone().unwrap_or_default());
+            }
+        };
+        let to = self.original.with_file_name(OsString::from(name));
         self.error = None;
         self.confirmed = true;
-        match replacement {
-            Some(to) => Ok(RenameCommit::Replacement {
+        if self.create {
+            return Ok(RenameCommit::Create(to));
+        }
+        if self.is_changed() {
+            Ok(RenameCommit::Replacement {
                 from: self.original.clone(),
                 to,
-            }),
-            None => Ok(RenameCommit::Unchanged(self.original.clone())),
+            })
+        } else {
+            Ok(RenameCommit::Unchanged(self.original.clone()))
         }
     }
 
@@ -318,6 +338,7 @@ impl InlineRenameState {
 
     pub fn fail(&mut self, reason: impl Into<String>) {
         self.error = Some(reason.into());
+        self.confirmed = false;
     }
 
     pub fn cancel(&mut self) {
@@ -578,5 +599,62 @@ mod tests {
             decisions[0].rename_to.as_deref(),
             Some(expected.as_os_str())
         );
+    }
+
+    #[test]
+    fn create_mode_starts_with_placeholder_and_commits_one_create() {
+        let parent = PathBuf::from("/parent");
+        let mut state = InlineRenameState::new_create(parent);
+        assert_eq!(state.value, "New folder");
+        assert!(!state.is_changed());
+        let commit = state.commit().expect("unchanged create commit");
+        assert_eq!(commit.target(), Path::new("/parent/New folder"));
+        assert_eq!(
+            commit.operation(),
+            Some(Operation::CreateFolder {
+                path: PathBuf::from("/parent/New folder"),
+            })
+        );
+    }
+
+    #[test]
+    fn create_mode_uses_typed_name_and_rejects_invalid_names() {
+        let mut state = InlineRenameState::new_create(PathBuf::from("/parent"));
+        state.set_value("Reports");
+        let commit = state.commit().expect("typed create commit");
+        assert_eq!(
+            commit.operation(),
+            Some(Operation::CreateFolder {
+                path: PathBuf::from("/parent/Reports"),
+            })
+        );
+        assert!(!commit.is_replacement());
+
+        let mut whitespace = InlineRenameState::new_create(PathBuf::from("/parent"));
+        whitespace.set_value("   ");
+        assert!(whitespace.commit().is_err());
+
+        let mut separated = InlineRenameState::new_create(PathBuf::from("/parent"));
+        separated.set_value("a/b");
+        assert!(separated.commit().is_err());
+    }
+
+    #[test]
+    fn create_mode_cancel_resolves_without_an_operation() {
+        let mut state = InlineRenameState::new_create(PathBuf::from("/parent"));
+        state.set_value("Reports");
+        state.cancel();
+        assert!(state.commit().is_err());
+    }
+
+    #[test]
+    fn failed_validation_can_be_retried() {
+        let mut state = InlineRenameState::new_create(PathBuf::from("/parent"));
+        let first = state.commit().expect("first commit");
+        assert!(first.operation().is_some());
+        state.fail("conflict");
+        state.set_value("Reports");
+        let retry = state.commit().expect("retry commit");
+        assert_eq!(retry.target(), Path::new("/parent/Reports"));
     }
 }

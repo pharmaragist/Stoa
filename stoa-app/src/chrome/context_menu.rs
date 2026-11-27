@@ -152,16 +152,16 @@ const OPERATIONS: &[ChromeAction] = &[
     ChromeAction::Delete,
     ChromeAction::Undo,
 ];
-const VIEW: &[ChromeAction] = &[
-    ChromeAction::ToggleHidden,
-    ChromeAction::Preview,
+const VIEW: &[ChromeAction] = &[ChromeAction::ToggleHidden, ChromeAction::Preview];
+const SORT: &[ChromeAction] = &[
     ChromeAction::SortByName,
     ChromeAction::SortBySize,
     ChromeAction::SortByDate,
     ChromeAction::SortByKind,
 ];
 
-pub const ACTION_GROUPS: &[&[ChromeAction]] = &[NAVIGATION, SELECTION, OPERATIONS, VIEW];
+pub const ACTION_GROUPS: &[&[ChromeAction]] = &[NAVIGATION, SELECTION, OPERATIONS, VIEW, SORT];
+pub const GROUP_HEADINGS: &[&str] = &["Navigation", "Selection", "Operations", "View", "Sort"];
 pub const ALL: &[ChromeAction] = ChromeAction::ALL;
 
 pub trait ShortcutProvider {
@@ -201,6 +201,7 @@ pub enum MenuEntry {
         label: String,
         shortcut: Option<String>,
     },
+    Heading(String),
     Separator,
 }
 
@@ -232,11 +233,13 @@ impl ContextMenuBindings {
 }
 
 pub fn menu_entries(shortcuts: &dyn ShortcutProvider) -> Vec<MenuEntry> {
+    debug_assert_eq!(ACTION_GROUPS.len(), GROUP_HEADINGS.len());
     let mut entries = Vec::new();
-    for group in ACTION_GROUPS {
-        if !entries.is_empty() {
+    for (index, group) in ACTION_GROUPS.iter().enumerate() {
+        if index > 0 {
             entries.push(MenuEntry::Separator);
         }
+        entries.push(MenuEntry::Heading(GROUP_HEADINGS[index].to_owned()));
         entries.extend(group.iter().copied().map(|action| MenuEntry::Action {
             action,
             label: action.label().to_owned(),
@@ -269,6 +272,9 @@ where
                     shortcut,
                 } => {
                     menu = append_action(menu, action, label, shortcut, bindings.invoke.as_ref());
+                }
+                MenuEntry::Heading(label) => {
+                    menu = menu.label(SharedString::from(label));
                 }
                 MenuEntry::Separator => {
                     menu = menu.separator();
@@ -348,7 +354,7 @@ mod tests {
             .iter()
             .filter_map(|entry| match entry {
                 MenuEntry::Action { action, .. } => Some(*action),
-                MenuEntry::Separator => None,
+                MenuEntry::Heading(_) | MenuEntry::Separator => None,
             })
             .collect();
 
@@ -457,5 +463,47 @@ mod tests {
             _ => None,
         });
         assert_eq!(copy, Some("Ctrl+C"));
+    }
+
+    #[test]
+    fn context_menu_shows_group_headings_and_separates_sort() {
+        assert_eq!(
+            GROUP_HEADINGS,
+            &["Navigation", "Selection", "Operations", "View", "Sort"]
+        );
+
+        let entries = menu_entries(&FullKeymap);
+        let headings: Vec<&str> = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                MenuEntry::Heading(label) => Some(label.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(headings.as_slice(), GROUP_HEADINGS);
+
+        let groups: Vec<Vec<ChromeAction>> =
+            entries
+                .into_iter()
+                .fold(
+                    Vec::<Vec<ChromeAction>>::new(),
+                    |mut groups, entry| match entry {
+                        MenuEntry::Heading(_) => {
+                            groups.push(Vec::new());
+                            groups
+                        }
+                        MenuEntry::Action { action, .. } => {
+                            groups
+                                .last_mut()
+                                .expect("heading before actions")
+                                .push(action);
+                            groups
+                        }
+                        MenuEntry::Separator => groups,
+                    },
+                );
+        let expected: Vec<Vec<ChromeAction>> =
+            ACTION_GROUPS.iter().map(|group| group.to_vec()).collect();
+        assert_eq!(groups, expected);
     }
 }

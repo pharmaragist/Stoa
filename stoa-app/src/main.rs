@@ -66,6 +66,7 @@ impl StoaApp {
         let backend: Arc<dyn Backend> = Arc::new(LocalBackend::new());
         let home = dirs::home_dir();
         let list = cx.new(|cx| FileList::new(path.clone(), backend.clone(), cx));
+        list.update(cx, |list, cx| list.open(path.clone(), cx));
         let options = list.read(cx).options().clone();
         let filter_backend = Arc::new(BackendFilter::new(backend.clone()));
         let filter = cx.new(|cx| {
@@ -268,9 +269,12 @@ impl StoaApp {
         let entries = self.list.read(cx).entries().to_vec();
         let filter = self.filter.clone();
         let destination = path.clone();
-        let _ = self.window.update(cx, move |_, window, cx| {
-            filter.update(cx, |bar, cx| {
-                bar.set_directory(destination, options, entries, window, cx)
+        let window = self.window;
+        cx.defer(move |app| {
+            let _ = window.update(app, |_, window, app| {
+                filter.update(app, |bar, cx| {
+                    bar.set_directory(destination, options, entries, window, cx)
+                });
             });
         });
         self.status
@@ -432,13 +436,31 @@ impl StoaApp {
         self.run_operation(operation, window, cx);
     }
 
+    fn enqueue_operation(
+        &mut self,
+        operation: Operation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending.push_back(operation);
+        self.start_next_operation(window, cx);
+    }
+
     fn run_operation(&mut self, operation: Operation, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.runner.next_operation_id();
         let plan = match self.runner.plan(&operation) {
             Ok(plan) => plan,
             Err(failure) => {
                 open_error_dialog(window, cx, failure);
-                self.start_next_operation(window, cx);
+                let this = cx.entity().downgrade();
+                let window_handle = self.window;
+                cx.defer(move |app| {
+                    let _ = window_handle.update(app, |_, window, app| {
+                        let _ = this.update(app, |this, cx| {
+                            this.start_next_operation(window, cx);
+                        });
+                    });
+                });
                 return;
             }
         };
@@ -456,9 +478,6 @@ impl StoaApp {
             return;
         }
         let this = cx.entity().downgrade();
-        let async_cx = cx.to_async();
-        let resolve_cx = async_cx.clone();
-        let cancel_cx = async_cx;
         let resolve_this = this.clone();
         let cancel_this = this;
         let resolve_plan = plan.clone();
@@ -467,26 +486,32 @@ impl StoaApp {
             window,
             cx,
             plan.conflicts,
-            move |decisions| {
-                let mut cx = resolve_cx.clone();
-                let _ = resolve_this.update(&mut cx, |this, cx| {
-                    this.begin_apply(
-                        id,
-                        resolve_plan.clone(),
-                        decisions,
-                        cancel_state.clone(),
-                        cx,
-                    )
+            move |decisions, _, app| {
+                let this = resolve_this.clone();
+                let plan = resolve_plan.clone();
+                let state = cancel_state.clone();
+                app.defer(move |app| {
+                    let _ = this.update(app, |this, cx| {
+                        if this.active_operation != Some(id) {
+                            return;
+                        }
+                        this.begin_apply(id, plan, decisions, state, cx);
+                    });
                 });
             },
-            move || {
-                let mut cx = cancel_cx.clone();
-                let _ = cancel_this.update(&mut cx, |this, cx| {
-                    this.canceller.request(id);
-                    if let Some(state) = &this.progress_state {
-                        state.lock().unwrap().cancel();
-                    }
-                    this.finish_operation(Ok(ApplyOutcome::Cancelled), cx);
+            move |_, app| {
+                let this = cancel_this.clone();
+                app.defer(move |app| {
+                    let _ = this.update(app, |this, cx| {
+                        if this.active_operation != Some(id) {
+                            return;
+                        }
+                        this.canceller.request(id);
+                        if let Some(state) = &this.progress_state {
+                            state.lock().unwrap().cancel();
+                        }
+                        this.finish_operation(Ok(ApplyOutcome::Cancelled), cx);
+                    });
                 });
             },
         );
@@ -532,6 +557,9 @@ impl StoaApp {
     }
 
     fn cancel_operation(&mut self, id: OperationId, cx: &mut Context<Self>) {
+        if self.active_operation != Some(id) {
+            return;
+        }
         self.canceller.request(id);
         if let Some(state) = &self.progress_state {
             state.lock().unwrap().cancel();
@@ -561,7 +589,11 @@ impl StoaApp {
             Ok(ApplyOutcome::Cancelled) => {}
             Err(failure) => {
                 let window = self.window;
-                let _ = window.update(cx, |_, window, cx| open_error_dialog(window, cx, failure));
+                cx.defer(move |app| {
+                    let _ = window.update(app, |_, window, app| {
+                        open_error_dialog(window, app, failure)
+                    });
+                });
             }
         }
         if let Some(id) = self.active_operation.take() {
@@ -574,12 +606,14 @@ impl StoaApp {
         self.sync_entries(cx);
         let this = cx.entity().downgrade();
         let window = self.window;
-        let _ = window.update(cx, |_, window, cx| {
-            let _ = this.update(cx, |this, cx| this.start_next_operation(window, cx));
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| this.start_next_operation(window, cx));
+            });
         });
     }
 
-    fn undo(&mut self, cx: &mut Context<Self>) {
+    fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(token) = self.undo_tokens.last().copied() else {
             self.report(&"Nothing to undo", cx);
             return;
@@ -591,13 +625,15 @@ impl StoaApp {
                 self.sync_entries(cx);
             }
             Err(failure) => {
-                let window = self.window;
-                let _ = window.update(cx, |_, window, cx| open_error_dialog(window, cx, failure));
+                open_error_dialog(window, cx, failure);
             }
         }
     }
 
     fn begin_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rename.is_some() {
+            return;
+        }
         let Some(entry) = self.list.read(cx).focused_entry().cloned() else {
             self.report(&"Select an item to rename", cx);
             return;
@@ -606,41 +642,99 @@ impl StoaApp {
         let validate_runner = self.runner.clone();
         let validate_source = source.clone();
         let this = cx.entity().downgrade();
-        let async_cx = cx.to_async();
         let window_handle = self.window;
         let commit_this = this.clone();
         let commit_source = source.clone();
-        let commit_cx = async_cx.clone();
         let cancel_this = this;
-        let cancel_cx = async_cx;
         let view = cx.new(|cx| {
             InlineRenameView::new(
                 source,
                 window,
                 cx,
                 move |target| validate_runner.check_rename(&validate_source, target),
-                move |target| {
-                    let mut cx = commit_cx.clone();
-                    let _ = window_handle.update(&mut cx, |_, window, cx| {
-                        let _ = commit_this.update(cx, |this, cx| {
-                            this.run_operation(
-                                Operation::Rename {
-                                    from: commit_source.clone(),
-                                    to: target,
-                                },
-                                window,
-                                cx,
-                            );
+                move |target, _, app| {
+                    let this = commit_this.clone();
+                    let source = commit_source.clone();
+                    let window = window_handle;
+                    app.defer(move |app| {
+                        let _ = window.update(app, |_, window, app| {
+                            let _ = this.update(app, |this, cx| {
+                                this.rename = None;
+                                this.focus_list(window, cx);
+                                this.enqueue_operation(
+                                    Operation::Rename {
+                                        from: source,
+                                        to: target,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            });
                         });
                     });
                 },
-                move || {
-                    let mut cx = cancel_cx.clone();
-                    let _ = window_handle.update(&mut cx, |_, window, cx| {
-                        let _ = cancel_this.update(cx, |this, cx| {
-                            this.rename = None;
-                            this.focus_list(window, cx);
-                            cx.notify();
+                move |_, app| {
+                    let this = cancel_this.clone();
+                    let window = window_handle;
+                    app.defer(move |app| {
+                        let _ = window.update(app, |_, window, app| {
+                            let _ = this.update(app, |this, cx| {
+                                this.rename = None;
+                                this.focus_list(window, cx);
+                                cx.notify();
+                            });
+                        });
+                    });
+                },
+            )
+        });
+        self.rename = Some(view);
+        cx.notify();
+    }
+
+    fn begin_create_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rename.is_some() {
+            return;
+        }
+        let parent = self.current_dir();
+        let validate_runner = self.runner.clone();
+        let this = cx.entity().downgrade();
+        let window_handle = self.window;
+        let commit_this = this.clone();
+        let cancel_this = this;
+        let view = cx.new(|cx| {
+            InlineRenameView::new_create(
+                parent,
+                window,
+                cx,
+                move |target| validate_runner.check_create(target),
+                move |path, _, app| {
+                    let this = commit_this.clone();
+                    let window = window_handle;
+                    app.defer(move |app| {
+                        let _ = window.update(app, |_, window, app| {
+                            let _ = this.update(app, |this, cx| {
+                                this.rename = None;
+                                this.focus_list(window, cx);
+                                this.enqueue_operation(
+                                    Operation::CreateFolder { path },
+                                    window,
+                                    cx,
+                                );
+                            });
+                        });
+                    });
+                },
+                move |_, app| {
+                    let this = cancel_this.clone();
+                    let window = window_handle;
+                    app.defer(move |app| {
+                        let _ = window.update(app, |_, window, app| {
+                            let _ = this.update(app, |this, cx| {
+                                this.rename = None;
+                                this.focus_list(window, cx);
+                                cx.notify();
+                            });
                         });
                     });
                 },
@@ -657,26 +751,29 @@ impl StoaApp {
             return;
         }
         let this = cx.entity().downgrade();
-        let async_cx = cx.to_async();
         let window_handle = self.window;
         let confirm_this = this.clone();
-        let confirm_cx = async_cx.clone();
         let cancel_this = this;
-        let cancel_cx = async_cx;
         open_delete_confirmation(
             window,
             cx,
             paths,
-            move |operation| {
-                let mut cx = confirm_cx.clone();
-                let _ = window_handle.update(&mut cx, |_, window, cx| {
-                    let _ = confirm_this
-                        .update(cx, |this, cx| this.run_operation(operation, window, cx));
+            move |operation, _, app| {
+                let this = confirm_this.clone();
+                let window = window_handle;
+                app.defer(move |app| {
+                    let _ = window.update(app, |_, window, app| {
+                        let _ = this.update(app, |this, cx| {
+                            this.enqueue_operation(operation, window, cx);
+                        });
+                    });
                 });
             },
-            move || {
-                let mut cx = cancel_cx.clone();
-                let _ = cancel_this.update(&mut cx, |_this, cx| cx.notify());
+            move |_, app| {
+                let this = cancel_this.clone();
+                app.defer(move |app| {
+                    let _ = this.update(app, |_this, cx| cx.notify());
+                });
             },
         );
     }
@@ -812,8 +909,7 @@ impl Render for StoaApp {
             )
             .on_action(
                 cx.listener(|this: &mut Self, _: &actions::CreateFolder, window, cx| {
-                    let path = this.current_dir().join("New folder");
-                    this.run_operation(Operation::CreateFolder { path }, window, cx);
+                    this.begin_create_folder(window, cx);
                 }),
             )
             .on_action(
@@ -839,7 +935,7 @@ impl Render for StoaApp {
                         this.report(&"Select items to trash", cx);
                         return;
                     }
-                    this.run_operation(Operation::Trash { paths }, window, cx);
+                    this.enqueue_operation(Operation::Trash { paths }, window, cx);
                 }),
             )
             .on_action(cx.listener(
@@ -847,9 +943,11 @@ impl Render for StoaApp {
                     this.delete_permanently(window, cx);
                 },
             ))
-            .on_action(cx.listener(|this: &mut Self, _: &actions::Undo, _, cx| {
-                this.undo(cx);
-            }))
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::Undo, window, cx| {
+                    this.undo(window, cx);
+                }),
+            )
             .on_action(
                 cx.listener(|this: &mut Self, _: &actions::SortByName, _, cx| {
                     this.list

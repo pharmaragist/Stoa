@@ -398,6 +398,23 @@ fn rename_collision_is_reported_by_the_backend() {
 }
 
 #[test]
+fn create_collision_is_reported_by_planning_only() {
+    let directory = tempfile::tempdir().expect("temporary parent");
+    let taken = directory.path().join("New folder");
+    let backend = Arc::new(stoa_core::fake::FakeBackend::new());
+    backend.seed(vec![entry(taken.to_str().expect("UTF-8 path"))]);
+    let runner = OperationRunner::with_backend(backend);
+
+    let failure = runner.check_create(&taken).expect_err("collision");
+    assert!(
+        failure.to_string().contains("already exists") || failure.to_string().contains("conflict")
+    );
+
+    let free = directory.path().join("Free");
+    assert!(runner.check_create(&free).is_ok());
+}
+
+#[test]
 fn cancellation_stops_apply_before_it_starts() {
     let backend = Arc::new(stoa_core::fake::FakeBackend::new());
     let canceller = Arc::new(CancelRegistry::default());

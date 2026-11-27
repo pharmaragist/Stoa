@@ -7,9 +7,9 @@ pub use tokens::{
     SpacingTokens, TextStyle, ThemeMetrics, TokenSet, TokenSets, TypeScale, parse_token_overrides,
 };
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use gpui::{App, ElementId, Global, Pixels, SharedString};
-use gpui_component::ThemeMode;
+use gpui_component::{Theme, ThemeMode};
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
 
@@ -108,9 +108,20 @@ pub fn default_token_path() -> PathBuf {
         .join("tokens.toml")
 }
 
-pub fn parse_token_file(path: &Path) -> Result<TokenSets> {
+pub fn parse_token_file(path: &Path) -> Result<(TokenSets, Option<ThemeMode>)> {
     let content = std::fs::read_to_string(path)?;
-    parse_token_overrides(&content)
+    let patch: toml::Value = toml::from_str(&content)?;
+    let mode = match patch.get("mode") {
+        None => None,
+        Some(toml::Value::String(value)) => match value.as_str() {
+            "light" => Some(ThemeMode::Light),
+            "dark" => Some(ThemeMode::Dark),
+            other => bail!("unknown theme mode: {other}"),
+        },
+        Some(_) => bail!("theme mode must be a string"),
+    };
+    let sets = TokenSets::default().merge(&patch)?;
+    Ok((sets, mode))
 }
 
 pub fn mode(cx: &App) -> ThemeMode {
@@ -125,8 +136,9 @@ pub fn init(cx: &mut App) -> Result<(), ThemeError> {
 
 pub fn init_with_path(cx: &mut App, path: impl Into<PathBuf>) -> Result<(), ThemeError> {
     let path = path.into();
-    let (loaded, load_error) = load(&path);
-    let theme_mode = mode(cx);
+    let (loaded, requested_mode, load_error) = load(&path);
+    let theme_mode = requested_mode.unwrap_or(ThemeMode::Dark);
+    Theme::change(theme_mode, None, cx);
     let state_error = load_error
         .as_ref()
         .map(|error| SharedString::from(error.to_string()));
@@ -166,7 +178,7 @@ pub fn reload(cx: &mut App) -> Result<(), ThemeError> {
         let state = cx.global::<ThemeState>();
         (state.token_path.clone(), state.mode)
     };
-    let (loaded, error) = load(&path);
+    let (loaded, _requested_mode, error) = load(&path);
     let unchanged = {
         let state = cx.global::<ThemeState>();
         state.sets == loaded.sets
@@ -201,13 +213,14 @@ struct Loaded {
     source: TokenSource,
 }
 
-fn load(path: &Path) -> (Loaded, Option<ThemeError>) {
+fn load(path: &Path) -> (Loaded, Option<ThemeMode>, Option<ThemeError>) {
     match parse_token_file(path) {
-        Ok(sets) => (
+        Ok((sets, mode)) => (
             Loaded {
                 sets,
                 source: TokenSource::File(path.to_path_buf()),
             },
+            mode,
             None,
         ),
         Err(error) if is_not_found(path, &error) => (
@@ -216,12 +229,14 @@ fn load(path: &Path) -> (Loaded, Option<ThemeError>) {
                 source: TokenSource::Bundled,
             },
             None,
+            None,
         ),
         Err(error) => (
             Loaded {
                 sets: TokenSets::default(),
                 source: TokenSource::Bundled,
             },
+            None,
             Some(ThemeError::Load {
                 path: path.to_path_buf(),
                 message: error.to_string(),

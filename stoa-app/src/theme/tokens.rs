@@ -572,6 +572,9 @@ impl TokenSets {
             .as_table()
             .ok_or_else(|| anyhow::anyhow!("token overrides must be a table"))?;
         for key in table.keys() {
+            if key == "mode" {
+                continue;
+            }
             if key != "light" && key != "dark" {
                 bail!("unknown token mode: {key}");
             }

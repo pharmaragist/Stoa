@@ -239,6 +239,34 @@ fn unknown_mode_is_rejected() {
 }
 
 #[test]
+fn mode_override_parses_from_token_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tokens.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "mode = \"dark\"\n[dark.colors]\nsurface = \"{}\"\n",
+            hex::OVERRIDE_SURFACE
+        ),
+    )
+    .unwrap();
+    let (sets, mode) = parse_token_file(&path).unwrap();
+    assert_eq!(mode, Some(ThemeMode::Dark));
+    assert_eq!(
+        sets.dark.colors.surface.to_hex(),
+        expected(hex::OVERRIDE_SURFACE)
+    );
+}
+
+#[test]
+fn invalid_mode_override_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tokens.toml");
+    std::fs::write(&path, "mode = \"system\"\n").unwrap();
+    assert!(parse_token_file(&path).is_err());
+}
+
+#[test]
 fn hex_colors_round_trip_with_alpha() {
     let color = Color::parse(hex::OVERRIDE_ALPHA).unwrap();
     assert_eq!(color.to_hex(), expected(hex::OVERRIDE_ALPHA));

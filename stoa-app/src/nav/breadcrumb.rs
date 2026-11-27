@@ -1,4 +1,4 @@
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BreadcrumbSegment {
@@ -17,43 +17,12 @@ impl BreadcrumbPath {
         let mut accumulated = PathBuf::new();
 
         for component in path.components() {
-            match component {
-                Component::RootDir => {
-                    accumulated.push(std::path::MAIN_SEPARATOR.to_string());
-                    segments.push(BreadcrumbSegment {
-                        label: std::path::MAIN_SEPARATOR.to_string(),
-                        path: accumulated.clone(),
-                    });
-                }
-                Component::CurDir => {
-                    accumulated.push(".");
-                    segments.push(BreadcrumbSegment {
-                        label: ".".into(),
-                        path: accumulated.clone(),
-                    });
-                }
-                Component::ParentDir => {
-                    accumulated.push("..");
-                    segments.push(BreadcrumbSegment {
-                        label: "..".into(),
-                        path: accumulated.clone(),
-                    });
-                }
-                Component::Normal(name) => {
-                    accumulated.push(name);
-                    segments.push(BreadcrumbSegment {
-                        label: name.to_string_lossy().into_owned(),
-                        path: accumulated.clone(),
-                    });
-                }
-                Component::Prefix(prefix) => {
-                    accumulated.push(prefix.as_os_str());
-                    segments.push(BreadcrumbSegment {
-                        label: prefix.as_os_str().to_string_lossy().into_owned(),
-                        path: accumulated.clone(),
-                    });
-                }
-            }
+            let raw = component.as_os_str();
+            accumulated.push(raw);
+            segments.push(BreadcrumbSegment {
+                label: raw.to_string_lossy().into_owned(),
+                path: accumulated.clone(),
+            });
         }
 
         if segments.is_empty() {
@@ -172,5 +141,26 @@ mod tests {
         let last = parsed.last().unwrap();
         assert!(last.label.contains('\u{fffd}'));
         assert_eq!(last.path.file_name(), Some(raw.as_os_str()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn every_segment_keeps_exact_bytes_for_navigation() {
+        let first = OsString::from_vec(vec![0xff, b'a']);
+        let second = OsString::from_vec(vec![b'b', 0xfe]);
+        let path = Path::new("/").join(first.clone()).join(second.clone());
+        let parsed = BreadcrumbPath::parse(&path);
+
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed.segments[1].path, Path::new("/").join(first.clone()));
+        assert_eq!(parsed.segments[2].path, path);
+        assert_eq!(parsed.segments[1].path.file_name(), Some(first.as_os_str()));
+        assert_eq!(parsed.parent().unwrap().path, Path::new("/").join(first));
+        assert!(
+            parsed
+                .segments
+                .iter()
+                .any(|segment| segment.label.contains('\u{fffd}'))
+        );
     }
 }

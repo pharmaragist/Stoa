@@ -222,7 +222,7 @@ mod tests {
     fn formats_binary_sizes() {
         assert_eq!(format_bytes(0), "0 B");
         assert_eq!(format_bytes(1024), "1 KiB");
-        assert_eq!(format_bytes(1536), "1.5 KiB");
+        assert_eq!(format_bytes(1536), "1.50 KiB");
         assert_eq!(format_bytes(1024 * 1024), "1 MiB");
         assert_eq!(format_bytes(3 * 1024 * 1024 * 1024), "3 GiB");
     }
@@ -243,7 +243,7 @@ mod tests {
 
         assert_eq!(snapshot.selected_count, 2);
         assert_eq!(snapshot.selected_bytes, 1536);
-        assert_eq!(snapshot.selection_text(), "2 selected · 1.5 KiB");
+        assert_eq!(snapshot.selection_text(), "2 selected · 1.50 KiB");
         assert_eq!(snapshot.free_text(), "4 GiB free");
         assert_eq!(
             snapshot.error.as_deref(),

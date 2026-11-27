@@ -105,3 +105,12 @@ Still deferred with explicit risk ownership:
 - Adds `list_window(path, options, offset, limit)`. Name sort defers metadata and ID hashing to requested rows using `DirEntry::file_type()`; Size/Modified/Kind delegate to `list` and slice. No cache was added.
 - Accepted tradeoff: in the Name fast path, metadata errors on entries outside the requested window are not observed until those rows are requested. Directory errors and errors on window entries remain typed.
 - Not wired into `Backend`, `FakeBackend`, `LocalBackend`, `stoa-app`, or `bench`. C7 is re-dispatched to measure the open metric through `list_window` and rerun the gate once.
+
+## 2026-11-27 — Emergency build halt
+
+- The machine became unstable under roughly 80 simultaneous load from parallel subagent `cargo`/`rustc` runs; memory fell to ~786 MiB free with ~3.9 GiB swap used and root filesystem reached 100%.
+- All `cargo`, `rustc`, and `clippy-driver` processes were terminated. A temporary watchdog was started to kill any new compiler process until all subagents acknowledge a stop.
+- Every active subagent was instructed to kill its own build process and start no further builds, checks, clippy, tests, or commits. Their code is left as-is on their branches.
+- S1's release build died from this external SIGTERM; its Wayland window, 100k virtual-list runtime, and frame-time p95 remain unverified. This is environmental, not a code diagnostic.
+- C7's `list_window` harness changes are uncommitted on `perf-harness`; no perf rerun is claimed.
+- No builds or gates will run until the supervisor explicitly lifts the halt and enforces a strict one-build-at-a-time policy with `CARGO_BUILD_JOBS=1` and a single shared target directory.

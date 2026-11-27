@@ -27,6 +27,8 @@ pub struct Selection {
     anchor: Option<EntryKey>,
     focus: Option<EntryKey>,
     focus_index: Option<usize>,
+    focus_prev: Option<EntryKey>,
+    focus_next: Option<EntryKey>,
 }
 
 impl Selection {
@@ -70,11 +72,13 @@ impl Selection {
         if entries.is_empty() {
             self.focus = None;
             self.focus_index = None;
+            self.update_neighbors(entries, None);
             return;
         }
         let index = index.min(entries.len() - 1);
         self.focus = Some(EntryKey::from_entry(&entries[index]));
         self.focus_index = Some(index);
+        self.update_neighbors(entries, Some(index));
     }
 
     pub fn move_by(&mut self, entries: &[Entry], delta: isize, extend: bool) {
@@ -115,6 +119,7 @@ impl Selection {
         }
         self.focus = Some(key);
         self.focus_index = Some(index);
+        self.update_neighbors(entries, Some(index));
     }
 
     pub fn click_at(&mut self, entries: &[Entry], index: usize, toggle: bool, extend: bool) {
@@ -133,6 +138,7 @@ impl Selection {
             self.select_range(entries, start, index);
             self.focus = Some(key);
             self.focus_index = Some(index);
+            self.update_neighbors(entries, Some(index));
             return;
         }
         if toggle {
@@ -142,6 +148,7 @@ impl Selection {
             self.focus = Some(key);
             self.focus_index = Some(index);
             self.anchor = Some(EntryKey::from_entry(&entries[index]));
+            self.update_neighbors(entries, Some(index));
             return;
         }
         self.move_to(entries, index, false);
@@ -158,6 +165,7 @@ impl Selection {
         if self.anchor.is_none() {
             self.anchor = self.focus.clone();
         }
+        self.update_neighbors(entries, self.focus_index);
     }
 
     pub fn clear_selection(&mut self) {
@@ -203,14 +211,13 @@ impl Selection {
             .focus
             .take()
             .and_then(|key| resolve(&key))
-            .or_else(|| {
-                old_focus_index
-                    .filter(|_| !entries.is_empty())
-                    .map(|ix| ix.min(entries.len() - 1))
-            })
+            .or_else(|| self.focus_prev.as_ref().and_then(resolve))
+            .or_else(|| self.focus_next.as_ref().and_then(resolve))
+            .or_else(|| Self::nearest_index(old_focus_index, entries.len()))
             .or_else(|| (!entries.is_empty()).then_some(0));
         self.focus = focus_index.map(|ix| EntryKey::from_entry(&entries[ix]));
         self.focus_index = focus_index;
+        self.update_neighbors(entries, focus_index);
         if self.anchor.is_none() {
             self.anchor = self.focus.clone();
         }
@@ -230,6 +237,28 @@ impl Selection {
             .position(|entry| entry.id == key.id && entry.path == key.path)
             .or_else(|| entries.iter().position(|entry| entry.path == key.path))
             .or_else(|| entries.iter().position(|entry| entry.id == key.id))
+    }
+
+    fn nearest_index(previous: Option<usize>, len: usize) -> Option<usize> {
+        match previous {
+            Some(index) if len > 0 => Some(index.min(len - 1)),
+            _ => None,
+        }
+    }
+
+    fn update_neighbors(&mut self, entries: &[Entry], index: Option<usize>) {
+        let Some(index) = index.filter(|index| *index < entries.len()) else {
+            self.focus_prev = None;
+            self.focus_next = None;
+            return;
+        };
+        self.focus_prev = index
+            .checked_sub(1)
+            .map(|ix| EntryKey::from_entry(&entries[ix]));
+        self.focus_next = index
+            .checked_add(1)
+            .and_then(|ix| entries.get(ix))
+            .map(EntryKey::from_entry);
     }
 }
 
@@ -320,6 +349,26 @@ mod tests {
     }
 
     #[test]
+    fn shift_range_shrinks_and_flips_across_anchor() {
+        let entries = entries();
+        let mut selection = Selection::default();
+        selection.move_to(&entries, 1, false);
+        selection.move_by(&entries, 1, true);
+        selection.move_by(&entries, 1, true);
+        assert_eq!(selection.len(), 3);
+        assert_eq!(selection.focus_index(), Some(3));
+        selection.move_by(&entries, -2, true);
+        assert_eq!(selection.len(), 1);
+        assert_eq!(selection.focus_index(), Some(1));
+        assert!(selection.contains(&EntryKey::from_entry(&entries[1])));
+        assert!(!selection.contains(&EntryKey::from_entry(&entries[2])));
+        selection.move_by(&entries, -1, true);
+        assert_eq!(selection.len(), 2);
+        assert!(selection.contains(&EntryKey::from_entry(&entries[0])));
+        assert!(selection.contains(&EntryKey::from_entry(&entries[1])));
+    }
+
+    #[test]
     fn ctrl_click_toggles_without_dropping_others() {
         let entries = entries();
         let mut selection = Selection::default();
@@ -355,6 +404,26 @@ mod tests {
         selection.reconcile(&reordered);
         assert_eq!(selection.selected_entries(&reordered), selected);
         assert_eq!(selection.focus_index(), Some(1));
+    }
+
+    #[test]
+    fn multi_selection_survives_sort() {
+        let entries = entries();
+        let mut selection = Selection::default();
+        selection.click_at(&entries, 0, false, false);
+        selection.click_at(&entries, 2, true, false);
+        let options = ListOptions {
+            sort_key: SortKey::Name,
+            sort_direction: SortDirection::Descending,
+            ..ListOptions::default()
+        };
+        let mut sorted = entries.clone();
+        sort_entries(&mut sorted, &options);
+        selection.reconcile(&sorted);
+        assert_eq!(selection.len(), 2);
+        assert!(selection.contains(&EntryKey::from_entry(&sorted[1])));
+        assert!(selection.contains(&EntryKey::from_entry(&sorted[3])));
+        assert_eq!(selection.focused(), Some(&EntryKey::from_entry(&sorted[1])));
     }
 
     #[test]
@@ -415,6 +484,40 @@ mod tests {
         selection.reconcile(&refreshed);
         assert_eq!(selection.focus_index(), None);
         assert!(selection.focused().is_none());
+    }
+
+    #[test]
+    fn focus_falls_back_to_nearest_surviving_neighbor() {
+        let entries: Vec<Entry> = (1..=5)
+            .map(|id| {
+                let name = format!("file-{id}.txt");
+                entry(id, &name, EntryKind::File, id, id as i64)
+            })
+            .collect();
+        let mut selection = Selection::default();
+        selection.move_to(&entries, 2, false);
+
+        let mut without_prev = entries.clone();
+        without_prev.remove(3);
+        without_prev.remove(2);
+        selection.reconcile(&without_prev);
+        assert_eq!(selection.focus_index(), Some(1));
+        assert_eq!(
+            selection.focused(),
+            Some(&EntryKey::from_entry(&without_prev[1]))
+        );
+
+        let mut selection = Selection::default();
+        selection.move_to(&entries, 2, false);
+        let mut without_next = entries.clone();
+        without_next.remove(2);
+        without_next.remove(1);
+        selection.reconcile(&without_next);
+        assert_eq!(selection.focus_index(), Some(1));
+        assert_eq!(
+            selection.focused(),
+            Some(&EntryKey::from_entry(&without_next[1]))
+        );
     }
 
     #[test]
@@ -485,5 +588,107 @@ mod tests {
         let mut selection = Selection::default();
         selection.move_to(&[entry], 0, false);
         assert!(selection.contains(&key));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn non_utf8_selection_survives_sort_refresh_and_rename() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let raw = OsString::from_vec(vec![b'z', 0xff, b'.txt']);
+        let plain = entry(1, "a.txt", EntryKind::File, 10, 10);
+        let odd = Entry {
+            id: 2,
+            name: raw.clone(),
+            path: PathBuf::from("/root").join(&raw),
+            kind: EntryKind::File,
+            size: 5,
+            modified: 5,
+        };
+        let entries = vec![plain, odd];
+        let mut selection = Selection::default();
+        selection.move_to(&entries, 1, false);
+        assert_eq!(display_name(&entries[1].name), "z\u{fffd}.txt");
+        assert!(selection.contains(&EntryKey::from_entry(&entries[1])));
+
+        let mut sorted = entries.clone();
+        sort_entries(&mut sorted, &ListOptions::default());
+        selection.reconcile(&sorted);
+        assert_eq!(selection.len(), 1);
+        assert_eq!(selection.focused(), Some(&EntryKey::from_entry(&sorted[1])));
+
+        let refreshed: Vec<Entry> = sorted
+            .iter()
+            .enumerate()
+            .map(|(ix, entry)| Entry {
+                id: 100 + ix as u64,
+                ..entry.clone()
+            })
+            .collect();
+        selection.reconcile(&refreshed);
+        assert_eq!(selection.len(), 1);
+        assert_eq!(
+            selection.focused(),
+            Some(&EntryKey::from_entry(&refreshed[1]))
+        );
+        assert_eq!(
+            refreshed[1].path.as_os_str().as_encoded_bytes(),
+            entries[1].path.as_os_str().as_encoded_bytes()
+        );
+
+        let renamed = OsString::from_vec(vec![b'y', 0xfe, b'.txt']);
+        let mut renamed_entries = refreshed.clone();
+        renamed_entries[1].name = renamed.clone();
+        renamed_entries[1].path = PathBuf::from("/root").join(&renamed);
+        selection.reconcile(&renamed_entries);
+        assert_eq!(selection.len(), 1);
+        assert_eq!(
+            selection.focused(),
+            Some(&EntryKey::from_entry(&renamed_entries[1]))
+        );
+        assert_eq!(
+            renamed_entries[1].path.as_os_str().as_encoded_bytes(),
+            PathBuf::from("/root")
+                .join(&renamed)
+                .as_os_str()
+                .as_encoded_bytes()
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn lossily_equal_names_are_distinct_keys() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let first = OsString::from_vec(vec![0xff]);
+        let second = OsString::from_vec(vec![0xfe]);
+        let entries = vec![
+            Entry {
+                id: 1,
+                name: first.clone(),
+                path: PathBuf::from("/root").join(&first),
+                kind: EntryKind::File,
+                size: 1,
+                modified: 1,
+            },
+            Entry {
+                id: 2,
+                name: second.clone(),
+                path: PathBuf::from("/root").join(&second),
+                kind: EntryKind::File,
+                size: 2,
+                modified: 2,
+            },
+        ];
+        assert_eq!(
+            display_name(&entries[0].name),
+            display_name(&entries[1].name)
+        );
+        let mut selection = Selection::default();
+        selection.click_at(&entries, 0, false, false);
+        assert!(!selection.contains(&EntryKey::from_entry(&entries[1])));
+        selection.click_at(&entries, 1, true, false);
+        assert_eq!(selection.len(), 2);
+        assert_eq!(selection.selected_entries(&entries).len(), entries.len());
     }
 }

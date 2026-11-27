@@ -71,7 +71,7 @@ impl FakeBackend {
                 from: to.clone(),
                 to: from.clone(),
             }),
-            Operation::Trash { paths } => Some(Operation::Move {
+            Operation::Trash { paths } => Some(Operation::RestoreFromTrash {
                 from: PathBuf::from("/.Trash"),
                 to: paths
                     .first()
@@ -79,6 +79,9 @@ impl FakeBackend {
                     .unwrap_or_else(|| PathBuf::from("/.Trash")),
             }),
             Operation::Delete { .. } => None,
+            Operation::RestoreFromTrash { to, .. } => Some(Operation::Trash {
+                paths: vec![to.clone()],
+            }),
         }
     }
 
@@ -142,11 +145,18 @@ impl Backend for FakeBackend {
             }
             Operation::Rename { from, to }
             | Operation::Move { from, to }
-            | Operation::Copy { from, to } => {
+            | Operation::Copy { from, to }
+            | Operation::RestoreFromTrash { from, to } => {
                 if !store.contains_key(from) {
                     conflicts.push(Conflict {
                         path: from.clone(),
                         reason: ConflictReason::MissingSource,
+                    });
+                }
+                if from == to {
+                    conflicts.push(Conflict {
+                        path: to.clone(),
+                        reason: ConflictReason::SameFile,
                     });
                 }
                 if store.contains_key(to) {
@@ -190,17 +200,12 @@ impl Backend for FakeBackend {
 
         let total = plan.steps.len() as u64;
         let mut inverse = Vec::new();
+        let mut running = Vec::new();
         {
             let mut store = self.entries.lock().unwrap();
             let mut next = self.next_id.lock().unwrap();
             for (ix, step) in plan.steps.iter().enumerate() {
-                Self::emit(
-                    &progress,
-                    crate::api::OperationState::Running,
-                    ix as u64,
-                    total,
-                    None,
-                );
+                running.push(ix as u64);
                 match step {
                     Operation::CreateFolder { path } => {
                         let kind = EntryKind::Directory;
@@ -218,7 +223,9 @@ impl Backend for FakeBackend {
                         );
                         *next += 1;
                     }
-                    Operation::Rename { from, to } | Operation::Move { from, to } => {
+                    Operation::Rename { from, to }
+                    | Operation::Move { from, to }
+                    | Operation::RestoreFromTrash { from, to } => {
                         if let Some(mut entry) = store.remove(from) {
                             entry.path = to.clone();
                             entry.name = to.file_name().map(OsString::from).unwrap_or_default();
@@ -245,6 +252,16 @@ impl Backend for FakeBackend {
             }
         }
 
+        for done in running {
+            Self::emit(
+                &progress,
+                crate::api::OperationState::Running,
+                done,
+                total,
+                None,
+            );
+        }
+
         let token = {
             let mut next = self.next_token.lock().unwrap();
             let token = *next;
@@ -267,13 +284,15 @@ impl Backend for FakeBackend {
             .undo
             .lock()
             .unwrap()
-            .remove(&token)
+            .get(&token)
+            .cloned()
             .ok_or_else(|| CoreError::Invalid("unknown undo token".into()))?;
         for step in inverse.iter().rev() {
             let plan = self.plan(step)?;
             let noop: ProgressSink = std::sync::Arc::new(|_| {});
             self.apply(&plan, noop)?;
         }
+        self.undo.lock().unwrap().remove(&token);
         Ok(())
     }
 

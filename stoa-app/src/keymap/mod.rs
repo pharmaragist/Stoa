@@ -383,6 +383,10 @@ fn key_name(key: &str) -> String {
         "escape" => "Esc".to_owned(),
         "backspace" => "Backspace".to_owned(),
         "delete" => "Del".to_owned(),
+        "up" => "Up".to_owned(),
+        "down" => "Down".to_owned(),
+        "left" => "Left".to_owned(),
+        "right" => "Right".to_owned(),
         key if key.len() == 1 => key.to_uppercase(),
         key => key.to_owned(),
     }

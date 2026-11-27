@@ -90,3 +90,10 @@ Still deferred with explicit risk ownership:
 - The `/dev/shm` fixture location is an environmental caveat, but the miss is large enough to treat as a code/API issue, not a quota artifact.
 - Re-dispatched to C1 under Wave 3: add a streaming first-rows/window path in C1-owned listing code without editing `stoa-core::api`. C7 will retarget the open metric only after that lands.
 - No threshold pass is claimed. Full evidence is in `/tmp/opencode/stoa-perf-gate.json` and `/tmp/opencode/stoa-perf-gate.human`.
+
+## 2026-11-27 — C4 merged
+
+- `core-undo` merged cleanly; only `stoa-core/src/undo.rs` changed relative to main.
+- C4 validation: 6 focused tests, 34 `stoa-core` tests passed, fmt clean, scoped and workspace Clippy clean with `-D warnings` (workspace used `/dev/shm` cache after default tmpfs quota).
+- Delivers monotonic tokens from 1, strict LIFO `pop`, non-mutating `peek`, `INVALID_UNDO_TOKEN = 0`, stale/replayed/empty rejection without mutation, and preservation of `RestoreFromTrash` inverses.
+- Accepted risk: `LocalBackend::undo` locks the stack separately for `peek` and `pop`; two concurrent undos with the same token could both execute reversals before one `pop` fails. Undo invocations must be serialized at the app seam until a transactional stack API is added; Q1 should re-check.

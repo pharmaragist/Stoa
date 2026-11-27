@@ -31,13 +31,26 @@ pub struct KeymapService {
 impl KeymapService {
     pub fn new(path: PathBuf, cx: &mut Context<Self>) -> Self {
         let (sender, receiver) = std::sync::mpsc::channel();
-        let watcher = start_watcher(&path, sender).ok();
-        let (keymap, last_error) = match Keymap::load(&path) {
+        let (watcher, watcher_error) = match start_watcher(&path, sender) {
+            Ok(watcher) => (Some(watcher), None),
+            Err(error) => (
+                None,
+                Some(SharedString::from(format!(
+                    "keymap watcher unavailable: {error}"
+                ))),
+            ),
+        };
+        let (keymap, load_error) = match Keymap::load(&path) {
             Ok(keymap) => (keymap, None),
             Err(error) => (
                 Keymap::defaults(),
                 Some(SharedString::from(error.to_string())),
             ),
+        };
+        let initial_error = match (load_error, watcher_error) {
+            (Some(load), Some(watcher)) => Some(SharedString::from(format!("{load}; {watcher}"))),
+            (Some(error), None) | (None, Some(error)) => Some(error),
+            (None, None) => None,
         };
         let mut service = Self {
             keymap,
@@ -45,18 +58,16 @@ impl KeymapService {
             watcher,
             events: receiver,
             reload_task: None,
-            last_error,
+            last_error: None,
         };
         service.install_all(cx);
+        if let Some(error) = initial_error {
+            service.record_error(error);
+        }
         let task = cx.spawn(async move |this: WeakEntity<Self>, cx| {
             loop {
                 cx.background_executor().timer(RELOAD_POLL_INTERVAL).await;
-                let changed = this
-                    .update(cx, |service, cx| service.process_events(cx))
-                    .unwrap_or(false);
-                if changed {
-                    cx.refresh();
-                }
+                let _ = this.update(cx, |service, cx| service.process_events(cx));
             }
         });
         service.reload_task = Some(task);
@@ -71,8 +82,24 @@ impl KeymapService {
         &self.path
     }
 
+    pub fn status(&self) -> SharedString {
+        match &self.last_error {
+            Some(error) => SharedString::from(format!(
+                "Keymap error; last valid bindings kept: {error}"
+            )),
+            None if self.watcher.is_none() => {
+                SharedString::from("Keymap loaded; watching unavailable")
+            }
+            None => SharedString::from("Keymap loaded"),
+        }
+    }
+
     pub fn last_error(&self) -> Option<&str> {
         self.last_error.as_deref()
+    }
+
+    pub fn error_message(&self) -> Option<SharedString> {
+        self.last_error.clone()
     }
 
     pub fn is_watching(&self) -> bool {
@@ -92,63 +119,108 @@ impl KeymapService {
     }
 
     pub fn reload(&mut self, cx: &mut App) -> Result<(), KeymapError> {
-        let next = match Keymap::load(&self.path) {
-            Ok(keymap) => keymap,
-            Err(error) => {
-                self.last_error = Some(SharedString::from(error.to_string()));
-                return Err(error);
-            }
-        };
-        self.last_error = None;
-        if next == self.keymap {
-            return Ok(());
-        }
-        let unbindings: Vec<_> = self
-            .keymap
-            .bindings()
-            .filter(|old| !next.bindings().any(|new| new == *old))
-            .filter_map(|old| old.gpu_unbinding(cx).ok())
-            .collect();
-        cx.bind_keys(unbindings);
-        match next.gpu_bindings(cx) {
-            Ok(bindings) => cx.bind_keys(bindings),
-            Err(error) => {
-                self.last_error = Some(SharedString::from(error.to_string()));
-                return Err(error);
-            }
-        }
-        self.keymap = next;
+        let result = self.apply_reload(cx);
         cx.refresh_windows();
-        Ok(())
+        result
     }
 
     pub fn reset_to_defaults(&mut self, cx: &mut App) -> Result<(), KeymapError> {
-        write_default_user_keymap(&self.path)?;
+        if let Err(error) = write_default_user_keymap(&self.path) {
+            self.record_error(SharedString::from(error.to_string()));
+            cx.refresh_windows();
+            return Err(error);
+        }
         self.reload(cx)
     }
 
     fn install_all(&mut self, cx: &mut App) {
         match self.keymap.gpu_bindings(cx) {
             Ok(bindings) => cx.bind_keys(bindings),
-            Err(error) => self.last_error = Some(SharedString::from(error.to_string())),
+            Err(error) => self.record_error(SharedString::from(error.to_string())),
         }
     }
 
-    fn process_events(&mut self, cx: &mut App) -> bool {
+    fn apply_reload(&mut self, cx: &mut App) -> Result<(), KeymapError> {
+        let next = match Keymap::load(&self.path) {
+            Ok(keymap) => keymap,
+            Err(error) => {
+                self.record_error(SharedString::from(error.to_string()));
+                return Err(error);
+            }
+        };
+        let next_bindings = match next.gpu_bindings(cx) {
+            Ok(bindings) => bindings,
+            Err(error) => {
+                self.record_error(SharedString::from(error.to_string()));
+                return Err(error);
+            }
+        };
+        if next == self.keymap && self.last_error.is_none() {
+            return Ok(());
+        }
+        let mut unbindings = Vec::with_capacity(self.keymap.bindings().len());
+        let mut unbind_error = None;
+        for old in self.keymap.bindings() {
+            if !next.bindings().any(|new| new == old) {
+                match old.gpu_unbinding(cx) {
+                    Ok(unbinding) => unbindings.push(unbinding),
+                    Err(error) => {
+                        unbind_error = Some(error);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(error) = unbind_error {
+            self.record_error(SharedString::from(error.to_string()));
+            return Err(error);
+        }
+        cx.bind_keys(unbindings);
+        cx.bind_keys(next_bindings);
+        self.keymap = next;
+        self.clear_error();
+        Ok(())
+    }
+
+    fn process_events(&mut self, cx: &mut App) {
         let mut touched = false;
+        let mut watcher_error = None;
         while let Ok(result) = self.events.try_recv() {
             match result {
                 Ok(event) => {
-                    if event.paths.iter().any(|path| path == &self.path) {
+                    let target = self.path.file_name();
+                    if event.need_rescan()
+                        || event.paths.iter().any(|path| {
+                            path == &self.path
+                                || target.is_some_and(|target| path.file_name() == Some(target))
+                        })
+                    {
                         touched = true;
                     }
                 }
                 Err(error) => {
-                    self.last_error = Some(SharedString::from(error.to_string()));
+                    watcher_error = Some(SharedString::from(format!(
+                        "keymap watcher error: {error}"
+                    )));
                 }
             }
         }
-        touched && self.reload(cx).is_ok()
+        if let Some(error) = watcher_error {
+            self.record_error(error);
+            cx.refresh_windows();
+        }
+        if touched {
+            let _ = self.reload(cx);
+        }
+    }
+
+    fn record_error(&mut self, error: SharedString) {
+        tracing::warn!("{}", error.as_ref());
+        self.last_error = Some(error);
+    }
+
+    fn clear_error(&mut self) {
+        self.last_error = None;
     }
 }
 

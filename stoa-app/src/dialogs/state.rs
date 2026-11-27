@@ -251,7 +251,7 @@ impl OperationFailure {
     }
 
     pub fn from_core(operation: &Operation, error: &CoreError) -> Self {
-        Self::new(operation_label(operation), operation_path(operation), error)
+        Self::new(operation_label(operation), operation_path(operation), error.to_string())
     }
 
     pub fn from_conflict(operation: &Operation, reason: &ConflictReason, path: &Path) -> Self {
@@ -301,13 +301,25 @@ pub fn operation_path(operation: &Operation) -> Option<PathBuf> {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProgressState {
     pub state: OperationState,
     pub done: u64,
     pub total: u64,
     pub path: Option<PathBuf>,
     pub failure: Option<OperationFailure>,
+}
+
+impl Default for ProgressState {
+    fn default() -> Self {
+        Self {
+            state: OperationState::Queued,
+            done: 0,
+            total: 0,
+            path: None,
+            failure: None,
+        }
+    }
 }
 
 impl ProgressState {

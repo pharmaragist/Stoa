@@ -4,7 +4,8 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::time::Instant;
 
-use stoa_core::api::{Backend, Entry, EntryKind, ListOptions, SortDirection, SortKey};
+use stoa_core::api::{Backend, CoreResult, Entry, EntryKind, ListOptions, SortDirection, SortKey};
+use stoa_core::listing;
 use stoa_core::local::LocalBackend;
 
 pub const DEFAULT_FILTER_QUERY: &str = "0042";
@@ -68,27 +69,28 @@ where
     Ok(Timing::new(&mut samples, runs, observed, total))
 }
 
+fn catch_core<T>(label: &str, action: impl FnOnce() -> CoreResult<T>) -> Result<T, String> {
+    let previous_hook = panic::take_hook();
+    panic::set_hook(Box::new(|_| {}));
+    let outcome = panic::catch_unwind(AssertUnwindSafe(action));
+    panic::set_hook(previous_hook);
+    match outcome {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => Err(format!("core {label} failed: {error}")),
+        Err(payload) => Err(format!(
+            "core {label} panicked: {}",
+            panic_message(payload.as_ref())
+        )),
+    }
+}
+
 pub fn list_entries(
     backend: &LocalBackend,
     path: &Path,
     options: &ListOptions,
 ) -> Result<Vec<Entry>, String> {
-    let previous_hook = panic::take_hook();
-    panic::set_hook(Box::new(|_| {}));
-    let outcome = panic::catch_unwind(AssertUnwindSafe(|| backend.list(path, options)));
-    panic::set_hook(previous_hook);
-    match outcome {
-        Ok(Ok(entries)) => Ok(entries),
-        Ok(Err(error)) => Err(format!(
-            "core listing failed for {}: {error}",
-            path.display()
-        )),
-        Err(payload) => Err(format!(
-            "core listing panicked for {}: {}",
-            path.display(),
-            panic_message(payload.as_ref())
-        )),
-    }
+    let label = format!("listing for {}", path.display());
+    catch_core(&label, || backend.list(path, options))
 }
 
 fn panic_message(payload: &(dyn Any + Send)) -> String {
@@ -102,21 +104,24 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
 }
 
 pub fn measure_open(
-    backend: &LocalBackend,
     path: &Path,
     first_rows: usize,
     runs: usize,
     warmup: usize,
 ) -> Result<Timing, String> {
+    let options = ListOptions::default();
+    let label = format!("windowed listing for {}", path.display());
     time_runs(runs, warmup, || {
-        let entries = list_entries(backend, path, &ListOptions::default())?;
-        if entries.len() < first_rows {
+        let window = catch_core(&label, || {
+            listing::list_window(path, &options, 0, first_rows)
+        })?;
+        if window.len() < first_rows {
             return Err(format!(
-                "expected at least {first_rows} rows, got {}",
-                entries.len()
+                "expected at least {first_rows} windowed rows, got {}",
+                window.len()
             ));
         }
-        Ok((first_rows, entries.len()))
+        Ok((window.len(), first_rows))
     })
 }
 

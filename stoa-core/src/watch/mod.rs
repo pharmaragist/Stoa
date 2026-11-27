@@ -113,12 +113,12 @@ fn run(_watcher: RecommendedWatcher, receiver: Receiver<Signal>, sink: WatchSink
 
     loop {
         let now = Instant::now();
-        if let (Some(first), Some(last)) = (first_at, last_at) {
-            if now >= last + DEBOUNCE || now >= first + MAX_BURST {
-                flush(&mut pending, &sink);
-                first_at = None;
-                last_at = None;
-            }
+        if let (Some(first), Some(last)) = (first_at, last_at)
+            && (now >= last + DEBOUNCE || now >= first + MAX_BURST)
+        {
+            flush(&mut pending, &sink);
+            first_at = None;
+            last_at = None;
         }
 
         let wait = match (first_at, last_at) {
@@ -176,10 +176,10 @@ impl Drop for WatchGuard {
         if let Some(control) = self.control.take() {
             let _ = control.send(Signal::Stop);
         }
-        if let Some(thread) = self.thread.take() {
-            if thread.thread().id() != thread::current().id() {
-                let _ = thread.join();
-            }
+        if let Some(thread) = self.thread.take()
+            && thread.thread().id() != thread::current().id()
+        {
+            let _ = thread.join();
         }
     }
 }

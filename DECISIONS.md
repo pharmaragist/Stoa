@@ -147,3 +147,22 @@ Still deferred with explicit risk ownership:
 - Final serialized workspace test rerun after Clippy cleanup: **191 tests passed, 0 failed**.
 - Strict Wayland-only feature verification: current `gpui-pre` fingerprints from the patched vendored crate show `features = ["default", "font-kit", "wayland", "windows-manifest"]`, with no `x11`. No `arboard`, `x11rb`, `xcb`, or `zed-scap` artifacts exist in the current target dirs. `x11` still appears only as an unselected declared feature in `gpui-pre`.
 - C7 release perf gate passed at `runs=21`, `warmup=3`, `TMPDIR=/dev/shm`, `CARGO_TARGET_DIR=/dev/shm/stoa-perf-release-target`: 10k open p95 **4.848 ms** / 100 ms, 100k open p95 **64.559 ms** / 100 ms, filter p95 **11.709 ms** / 100 ms, keypress proxy p95 **0.001 ms** / 16 ms; overall **PASS**. Evidence: `/dev/shm/c7-perf.json` and `/dev/shm/c7-perf.err`. Open metrics use `list_window(offset 0, limit 50)` with no full-list read.
+
+## 2026-11-27 — Q1 final verdict and exact M0 workarounds
+
+Q1's final read-only review was at `c3fa823`. Verdict: **not a clean go**. M0 is **go-with-workarounds only** if every workaround below is recorded and accepted; otherwise it is **no-go**. Q1 sign-off covers mechanical gates (fmt, Clippy, tests, C7 perf) only. Full merge/v0.1 acceptance sign-off remains withheld until the P0/P1 findings are either accepted under these workarounds or fixed and verified end to end.
+
+The P0 findings at Q1 time were: no integrated `stoa` binary/app shell, action namespaces disagreeing with the keymap (`stoa::*` vs `nav::*` / `filter::*` / `stoa_rename::*`), and no clipboard after the strict Wayland-only removal of `arboard`. The P1 findings were: no app caller of `Backend::watch`, full-list filtering where a windowed path was possible, concurrent same-token undo, lossy non-UTF-8 rename commits, silently skipped newly arising conflicts, and an unproduction-wired context menu.
+
+Exact workarounds and remaining evidence boundaries:
+
+- **KDE Plasma Wayland window smoke test:** the 100k-row M0 spike has now opened on `/run/user/1000/wayland-1` with server-side decorations (`WINDOW_STATE decorations=Ok(Server) rows=100000`) and screenshot `/tmp/opencode/stoa-spike.png`. This is spike evidence, not real-`stoa` acceptance. The real `stoa` window must still be opened and inspected on KDE Plasma Wayland before sign-off.
+- **Real 100k draw p95:** the passing 64.559 ms figure is C7's CPU/core `list_window` proxy, not a GPUI frame-time measurement. GPUI draw p95 for 100k rows remains unmeasured; do not claim the visual gate passes from C7 alone.
+- **Composition and real input:** spike construction and keymap wiring are verified in code, but live composition, focus, typed actions, right-click menu behavior, and real keyboard/mouse input in the integrated app remain unverified until the binary is run.
+- **Hot reload `<100 ms`:** code paths use notify → channel → `reload` → `cx.refresh_windows()` with no debounce, but no wall-clock measurement was taken. Treat the `<100 ms` gate as unmeasured; time a token/keymap file edit to first redraw before claiming it.
+- **Clipboard interop:** `wl-clipboard-rs` owns `text/uri-list` in the long-lived app process and percent-decodes to exact `OsString`. Dolphin is absent from this environment, so literal Dolphin↔Stoa copy/cut round-tripping is deferred/unverified; S3 used `wl-copy`/`wl-paste` as a peer only. Cut hints use de facto GNOME/KDE MIME conventions and are best-effort.
+- **DND:** drag-and-drop is informational/out of scope for v0.1 acceptance; do not treat it as passing.
+- **Clean-machine runtime library run:** only spike `ldd` evidence and the compiled dependency graph exist. The full `stoa` binary runtime library list, clean-machine launch, and absence of X11/dbus/OpenSSL runtime linkage remain pending; see `stoa-app/RUNTIME.md` for the exact commands.
+- **Rename pairing:** with frozen `Change`, a rename is still emitted as `Removed(old)` + `Renamed(new)`; callers cannot pair them from `Change` alone. Fixing this needs contract v3 (old-path field or paired event). Watch coalescing is hardened but this limitation is explicit.
+
+Integration status after Q1: 29 of 30 UI work packages have merged; `stoa-core`/`stoa-app` library code compiles cleanly after the serialized integration fix commit `4e4d2b7`, and the lockfile now includes `wl-clipboard-rs`. The app-shell branch is still pending. Final fmt, Clippy, workspace tests, and any perf rerun must happen only after that binary lands.

@@ -203,7 +203,11 @@ impl Selection {
             .focus
             .take()
             .and_then(|key| resolve(&key))
-            .or_else(|| old_focus_index.filter(|ix| *ix < entries.len()))
+            .or_else(|| {
+                old_focus_index
+                    .filter(|_| !entries.is_empty())
+                    .map(|ix| ix.min(entries.len() - 1))
+            })
             .or_else(|| (!entries.is_empty()).then_some(0));
         self.focus = focus_index.map(|ix| EntryKey::from_entry(&entries[ix]));
         self.focus_index = focus_index;
@@ -214,6 +218,7 @@ impl Selection {
 
     fn select_range(&mut self, entries: &[Entry], start: usize, end: usize) {
         let (start, end) = (start.min(end), start.max(end));
+        self.keys.clear();
         for entry in entries.iter().take(end + 1).skip(start) {
             self.keys.insert(EntryKey::from_entry(entry));
         }

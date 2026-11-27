@@ -6,6 +6,7 @@ version = 1
 "ctrl-v" = "stoa::Paste"
 "ctrl-z" = "stoa::Undo"
 "ctrl-a" = "stoa::SelectAll"
+"ctrl-space" = "stoa::ToggleSelection"
 "ctrl-l" = "stoa::OpenLocation"
 "ctrl-f" = "stoa::StartFilter"
 "ctrl-h" = "stoa::ToggleHidden"

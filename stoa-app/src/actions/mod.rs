@@ -5,6 +5,26 @@ use gpui::SharedString;
 use gpui::actions;
 use stoa_core::api::SortKey;
 
+fn canonical_bare(name: &str) -> &str {
+    let bare = name
+        .strip_prefix("stoa::")
+        .or_else(|| name.strip_prefix("nav::"))
+        .or_else(|| name.strip_prefix("filter::"))
+        .or_else(|| name.strip_prefix("stoa_rename::"))
+        .unwrap_or(name);
+    match bare {
+        "GoParent" => "GoToParent",
+        "BeginFilter" => "StartFilter",
+        "ConfirmRename" => "Confirm",
+        "CancelRename" => "Cancel",
+        "SortByKind" => "SortByType",
+        "Preview" => "TogglePreview",
+        "MoveToStart" => "MoveToFirst",
+        "MoveToEnd" => "MoveToLast",
+        other => other,
+    }
+}
+
 macro_rules! define_unit_actions {
     ($($name:ident),* $(,)?) => {
         actions!(stoa, [$($name),*]);
@@ -12,16 +32,14 @@ macro_rules! define_unit_actions {
         pub const ACTION_NAMES: &[&str] = &[$(concat!("stoa::", stringify!($name))),*];
 
         pub fn canonical_name(name: &str) -> Option<SharedString> {
-            let bare = name.strip_prefix("stoa::").unwrap_or(name);
-            match bare {
+            match canonical_bare(name) {
                 $(stringify!($name) => Some(SharedString::from(concat!("stoa::", stringify!($name)))),)*
                 _ => None,
             }
         }
 
         pub fn action_by_name(name: &str) -> Option<Box<dyn Action>> {
-            let bare = name.strip_prefix("stoa::").unwrap_or(name);
-            match bare {
+            match canonical_bare(name) {
                 $(stringify!($name) => Some(Box::new($name)),)*
                 _ => None,
             }
@@ -41,6 +59,8 @@ define_unit_actions!(
     MoveDown,
     MoveLeft,
     MoveRight,
+    MoveToFirst,
+    MoveToLast,
     ExtendSelectionUp,
     ExtendSelectionDown,
     SelectAll,
@@ -72,6 +92,15 @@ define_unit_actions!(
     TogglePreview,
     ShowContextMenu,
 );
+
+pub use self::Cancel as CancelRename;
+pub use self::Confirm as ConfirmRename;
+pub use self::GoToParent as GoParent;
+pub use self::MoveToFirst as MoveToStart;
+pub use self::MoveToLast as MoveToEnd;
+pub use self::SortByType as SortByKind;
+pub use self::StartFilter as BeginFilter;
+pub use self::TogglePreview as Preview;
 
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = stoa, no_json)]

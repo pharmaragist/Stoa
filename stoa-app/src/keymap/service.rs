@@ -84,9 +84,9 @@ impl KeymapService {
 
     pub fn status(&self) -> SharedString {
         match &self.last_error {
-            Some(error) => SharedString::from(format!(
-                "Keymap error; last valid bindings kept: {error}"
-            )),
+            Some(error) => {
+                SharedString::from(format!("Keymap error; last valid bindings kept: {error}"))
+            }
             None if self.watcher.is_none() => {
                 SharedString::from("Keymap loaded; watching unavailable")
             }
@@ -199,9 +199,8 @@ impl KeymapService {
                     }
                 }
                 Err(error) => {
-                    watcher_error = Some(SharedString::from(format!(
-                        "keymap watcher error: {error}"
-                    )));
+                    watcher_error =
+                        Some(SharedString::from(format!("keymap watcher error: {error}")));
                 }
             }
         }

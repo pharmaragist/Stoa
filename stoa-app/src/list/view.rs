@@ -166,7 +166,10 @@ impl FileList {
         sort_entries(&mut entries, &self.options);
         self.selection.reconcile(&entries);
         self.entries = entries;
-        self.item_sizes = Rc::new(vec![size(Pixels::ZERO, self.row_height); self.entries.len()]);
+        self.item_sizes = Rc::new(vec![
+            size(Pixels::ZERO, self.row_height);
+            self.entries.len()
+        ]);
         self.error = None;
         cx.notify();
     }
@@ -407,12 +410,16 @@ impl Render for FileList {
             .on_action(cx.listener(|this: &mut Self, _: &MoveToLast, _, cx| {
                 this.move_to_index(this.entries.len().saturating_sub(1), false, cx);
             }))
-            .on_action(cx.listener(|this: &mut Self, _: &ExtendSelectionDown, _, cx| {
-                this.move_focus(1, true, cx);
-            }))
-            .on_action(cx.listener(|this: &mut Self, _: &ExtendSelectionUp, _, cx| {
-                this.move_focus(-1, true, cx);
-            }))
+            .on_action(
+                cx.listener(|this: &mut Self, _: &ExtendSelectionDown, _, cx| {
+                    this.move_focus(1, true, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &ExtendSelectionUp, _, cx| {
+                    this.move_focus(-1, true, cx);
+                }),
+            )
             .on_action(cx.listener(|this: &mut Self, _: &SelectAll, _, cx| {
                 this.select_all(cx);
             }))

@@ -71,10 +71,7 @@ fn relevant(event: &Event, target: Option<&Path>) -> bool {
     event.need_rescan()
         || matches!(
             event.kind,
-            EventKind::Any
-                | EventKind::Create(_)
-                | EventKind::Modify(_)
-                | EventKind::Remove(_)
+            EventKind::Any | EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
         )
         || target.is_some_and(|target| {
             event

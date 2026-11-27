@@ -574,6 +574,9 @@ mod tests {
         let decisions = state.confirm().expect("rename decisions");
         let mut expected = OsString::from_vec(b"a\xffb".to_vec());
         expected.push(" (copy)");
-        assert_eq!(decisions[0].rename_to.as_deref(), Some(expected.as_os_str()));
+        assert_eq!(
+            decisions[0].rename_to.as_deref(),
+            Some(expected.as_os_str())
+        );
     }
 }

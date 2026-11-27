@@ -5,9 +5,9 @@ use gpui::{
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
     Window, div, rems,
 };
+use gpui_component::ActiveTheme as _;
 use gpui_component::breadcrumb::{Breadcrumb, BreadcrumbItem};
 use gpui_component::input::{Enter, Escape, Input, InputState};
-use gpui_component::ActiveTheme as _;
 
 use super::{NavController, NavEvent};
 use crate::actions::{
@@ -166,12 +166,16 @@ impl Render for NavBar {
             .on_action(cx.listener(|this: &mut Self, _: &GoForward, window, cx| {
                 this.go_forward(window, cx);
             }))
-            .on_action(cx.listener(|this: &mut Self, _: &OpenLocation, window, cx| {
-                this.open_location(window, cx);
-            }))
-            .on_action(cx.listener(|this: &mut Self, action: &NavigateToPath, window, cx| {
-                this.go_breadcrumb(&action.path, window, cx);
-            }))
+            .on_action(
+                cx.listener(|this: &mut Self, _: &OpenLocation, window, cx| {
+                    this.open_location(window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, action: &NavigateToPath, window, cx| {
+                    this.go_breadcrumb(&action.path, window, cx);
+                }),
+            )
             .child(
                 div()
                     .id("nav-breadcrumbs")
@@ -184,12 +188,16 @@ impl Render for NavBar {
                 div()
                     .id("nav-location")
                     .key_context("location")
-                    .on_action(cx.listener(|this: &mut Self, _: &ConfirmLocation, window, cx| {
-                        this.commit_location(window, cx);
-                    }))
-                    .on_action(cx.listener(|this: &mut Self, _: &CancelLocation, window, cx| {
-                        this.cancel_location(window, cx);
-                    }))
+                    .on_action(
+                        cx.listener(|this: &mut Self, _: &ConfirmLocation, window, cx| {
+                            this.commit_location(window, cx);
+                        }),
+                    )
+                    .on_action(
+                        cx.listener(|this: &mut Self, _: &CancelLocation, window, cx| {
+                            this.cancel_location(window, cx);
+                        }),
+                    )
                     .on_action(cx.listener(|this: &mut Self, _: &Enter, window, cx| {
                         this.commit_location(window, cx);
                     }))

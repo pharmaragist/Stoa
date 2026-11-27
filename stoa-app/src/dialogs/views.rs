@@ -92,27 +92,33 @@ pub fn open_conflict_dialog(
 
     let on_confirm = {
         let confirm = confirm.clone();
-        Rc::new(move |_: &ConfirmDialogAction, window: &mut Window, cx: &mut App| {
-            if confirm(&ClickEvent::default(), window, cx) {
-                window.close_dialog(cx);
-            }
-        })
+        Rc::new(
+            move |_: &ConfirmDialogAction, window: &mut Window, cx: &mut App| {
+                if confirm(&ClickEvent::default(), window, cx) {
+                    window.close_dialog(cx);
+                }
+            },
+        )
     };
     let on_cancel = {
         let dismiss = dismiss.clone();
-        Rc::new(move |_: &CancelDialogAction, window: &mut Window, cx: &mut App| {
-            if dismiss(&ClickEvent::default(), window, cx) {
-                window.close_dialog(cx);
-            }
-        })
+        Rc::new(
+            move |_: &CancelDialogAction, window: &mut Window, cx: &mut App| {
+                if dismiss(&ClickEvent::default(), window, cx) {
+                    window.close_dialog(cx);
+                }
+            },
+        )
     };
     let on_cancel_operation = {
         let dismiss = dismiss.clone();
-        Rc::new(move |_: &CancelOperationAction, window: &mut Window, cx: &mut App| {
-            if dismiss(&ClickEvent::default(), window, cx) {
-                window.close_dialog(cx);
-            }
-        })
+        Rc::new(
+            move |_: &CancelOperationAction, window: &mut Window, cx: &mut App| {
+                if dismiss(&ClickEvent::default(), window, cx) {
+                    window.close_dialog(cx);
+                }
+            },
+        )
     };
     let on_skip = {
         let state = state.clone();
@@ -123,16 +129,20 @@ pub fn open_conflict_dialog(
     let on_overwrite = {
         let state = state.clone();
         Rc::new(move |_: &OverwriteConflict, _: &mut Window, cx: &mut App| {
-            state.update(cx, |current, _| current.set_action(ConflictAction::Overwrite));
+            state.update(cx, |current, _| {
+                current.set_action(ConflictAction::Overwrite)
+            });
         })
     };
     let on_rename = {
         let state = state.clone();
         let input = input.clone();
-        Rc::new(move |_: &RenameConflict, window: &mut Window, cx: &mut App| {
-            state.update(cx, |current, _| current.set_action(ConflictAction::Rename));
-            input.focus_handle(cx).focus(window, cx);
-        })
+        Rc::new(
+            move |_: &RenameConflict, window: &mut Window, cx: &mut App| {
+                state.update(cx, |current, _| current.set_action(ConflictAction::Rename));
+                input.focus_handle(cx).focus(window, cx);
+            },
+        )
     };
     let on_apply_to_all = {
         let state = state.clone();
@@ -186,9 +196,8 @@ pub fn open_conflict_dialog(
                             .label("Apply to all")
                             .checked(apply_to_all)
                             .on_click(move |checked, _, cx| {
-                                toggle_all.update(cx, |current, _| {
-                                    current.set_apply_to_all(*checked)
-                                });
+                                toggle_all
+                                    .update(cx, |current, _| current.set_apply_to_all(*checked));
                             }),
                     ),
             )
@@ -255,15 +264,13 @@ pub fn open_conflict_dialog(
                                         }
                                     }),
                             )
-                            .child(
-                                Button::new("conflict-cancel")
-                                    .label("Cancel")
-                                    .on_click(move |_, window, cx| {
-                                        if dismiss_click(&ClickEvent::default(), window, cx) {
-                                            window.close_dialog(cx);
-                                        }
-                                    }),
-                            ),
+                            .child(Button::new("conflict-cancel").label("Cancel").on_click(
+                                move |_, window, cx| {
+                                    if dismiss_click(&ClickEvent::default(), window, cx) {
+                                        window.close_dialog(cx);
+                                    }
+                                },
+                            )),
                     ),
             )
     });
@@ -308,19 +315,23 @@ pub fn open_delete_confirmation(
     };
     let on_confirm = {
         let confirm = confirm.clone();
-        Rc::new(move |_: &ConfirmDialogAction, window: &mut Window, cx: &mut App| {
-            if confirm(&ClickEvent::default(), window, cx) {
-                window.close_dialog(cx);
-            }
-        })
+        Rc::new(
+            move |_: &ConfirmDialogAction, window: &mut Window, cx: &mut App| {
+                if confirm(&ClickEvent::default(), window, cx) {
+                    window.close_dialog(cx);
+                }
+            },
+        )
     };
     let on_cancel = {
         let dismiss = dismiss.clone();
-        Rc::new(move |_: &CancelDialogAction, window: &mut Window, cx: &mut App| {
-            if dismiss(&ClickEvent::default(), window, cx) {
-                window.close_dialog(cx);
-            }
-        })
+        Rc::new(
+            move |_: &CancelDialogAction, window: &mut Window, cx: &mut App| {
+                if dismiss(&ClickEvent::default(), window, cx) {
+                    window.close_dialog(cx);
+                }
+            },
+        )
     };
 
     window.open_dialog(cx, move |dialog, window, cx| {
@@ -371,15 +382,13 @@ pub fn open_delete_confirmation(
                                         }
                                     }),
                             )
-                            .child(
-                                Button::new("delete-cancel")
-                                    .label("Cancel")
-                                    .on_click(move |_, window, cx| {
-                                        if dismiss_click(&ClickEvent::default(), window, cx) {
-                                            window.close_dialog(cx);
-                                        }
-                                    }),
-                            ),
+                            .child(Button::new("delete-cancel").label("Cancel").on_click(
+                                move |_, window, cx| {
+                                    if dismiss_click(&ClickEvent::default(), window, cx) {
+                                        window.close_dialog(cx);
+                                    }
+                                },
+                            )),
                     ),
             )
     });
@@ -396,15 +405,19 @@ pub fn open_error_dialog(window: &mut Window, cx: &mut App, failure: OperationFa
     );
     let on_confirm = {
         let dismiss = dismiss.clone();
-        Rc::new(move |_: &ConfirmDialogAction, window: &mut Window, cx: &mut App| {
-            dismiss(&ClickEvent::default(), window, cx);
-        })
+        Rc::new(
+            move |_: &ConfirmDialogAction, window: &mut Window, cx: &mut App| {
+                dismiss(&ClickEvent::default(), window, cx);
+            },
+        )
     };
     let on_cancel = {
         let dismiss = dismiss.clone();
-        Rc::new(move |_: &CancelDialogAction, window: &mut Window, cx: &mut App| {
-            dismiss(&ClickEvent::default(), window, cx);
-        })
+        Rc::new(
+            move |_: &CancelDialogAction, window: &mut Window, cx: &mut App| {
+                dismiss(&ClickEvent::default(), window, cx);
+            },
+        )
     };
 
     window.open_dialog(cx, move |dialog, window, cx| {
@@ -432,11 +445,11 @@ pub fn open_error_dialog(window: &mut Window, cx: &mut App, failure: OperationFa
                     .on_action(action_listener(on_cancel.clone()))
                     .child(
                         DialogFooter::new().child(
-                            Button::new("error-close")
-                                .label("Close")
-                                .on_click(move |_, window, cx| {
+                            Button::new("error-close").label("Close").on_click(
+                                move |_, window, cx| {
                                     close_click(&ClickEvent::default(), window, cx);
-                                }),
+                                },
+                            ),
                         ),
                     ),
             )

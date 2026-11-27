@@ -145,7 +145,7 @@ pub fn serialize_uri_list<P: AsRef<OsStr>>(paths: &[P]) -> Result<Vec<u8>, Error
 pub fn parse_uri_list(contents: &[u8]) -> Result<Vec<OsString>, Error> {
     let mut paths = Vec::new();
     for line in contents.split(|byte| *byte == b'\n') {
-        let line = line.strip_suffix(&[b'\r'][..]).unwrap_or(line);
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
         if line.is_empty() || line[0] == b'#' {
             continue;
         }
@@ -176,7 +176,7 @@ fn read_mime(seat: paste::Seat<'_>, mime: &str) -> Option<Vec<u8>> {
 fn read_operation(seat: paste::Seat<'_>) -> Operation {
     if let Some(data) = read_mime(seat, COPIED_FILES_MIME) {
         let action = data.split(|byte| *byte == b'\n').next().unwrap_or(&[]);
-        let action = action.strip_suffix(&[b'\r'][..]).unwrap_or(action);
+        let action = action.strip_suffix(b"\r").unwrap_or(action);
         if action.eq_ignore_ascii_case(&b"cut"[..]) {
             return Operation::Cut;
         }
@@ -198,7 +198,7 @@ fn encode_path(path: &OsStr) -> Result<Vec<u8>, Error> {
     if bytes.contains(&0) {
         return Err(Error::NulPath);
     }
-    if !bytes.starts_with(&[b'/'][..]) {
+    if !bytes.starts_with(b"/") {
         return Err(Error::NonAbsolutePath(display_bytes(bytes)));
     }
     let mut encoded = Vec::with_capacity(bytes.len() + 7);
@@ -232,7 +232,7 @@ fn parse_file_uri(uri: &[u8]) -> Result<OsString, Error> {
     } else {
         rest
     };
-    if !path.starts_with(&[b'/'][..]) {
+    if !path.starts_with(b"/") {
         return Err(invalid_uri(uri));
     }
     let decoded = percent_decode(path)?;
@@ -302,7 +302,7 @@ mod tests {
     #[test]
     fn encodes_and_decodes_non_utf8_paths() {
         let path = os(b"/tmp/\xff name#1");
-        let encoded = serialize_uri_list(&[path.clone()]).unwrap();
+        let encoded = serialize_uri_list(std::slice::from_ref(&path)).unwrap();
         assert_eq!(encoded.as_slice(), &b"file:///tmp/%FF%20name%231\n"[..]);
         assert_eq!(parse_uri_list(&encoded).unwrap(), vec![path]);
     }

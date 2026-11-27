@@ -246,8 +246,7 @@ impl Keymap {
         self.bindings
             .iter()
             .find(|binding| {
-                binding.key.as_ref() == key.as_str()
-                    && binding.context == KeymapContext::Global
+                binding.key.as_ref() == key.as_str() && binding.context == KeymapContext::Global
             })
             .or_else(|| {
                 self.bindings.iter().find(|binding| {
@@ -261,7 +260,9 @@ impl Keymap {
         keystroke: &Keystroke,
         context: KeymapContext,
     ) -> Option<&BindingSpec> {
-        let key = keystroke.unparse(OperatingSystem::Linux).to_ascii_lowercase();
+        let key = keystroke
+            .unparse(OperatingSystem::Linux)
+            .to_ascii_lowercase();
         self.binding_for_key(&key, context)
     }
 
@@ -275,7 +276,9 @@ impl Keymap {
         keystroke: &Keystroke,
         context: KeymapContext,
     ) -> Option<SharedString> {
-        let action = self.binding_for_keystroke(keystroke, context)?.canonical_action();
+        let action = self
+            .binding_for_keystroke(keystroke, context)?
+            .canonical_action();
         (action.as_ref() != UNBIND_ACTION).then_some(action)
     }
 
@@ -291,10 +294,10 @@ impl Keymap {
         };
         window.prevent_default();
         let action_name = binding.canonical_action();
-        if action_name.as_ref() != UNBIND_ACTION {
-            if let Some(action) = actions::action_by_name(action_name.as_ref()) {
-                window.dispatch_action(action, cx);
-            }
+        if action_name.as_ref() != UNBIND_ACTION
+            && let Some(action) = actions::action_by_name(action_name.as_ref())
+        {
+            window.dispatch_action(action, cx);
         }
         true
     }
@@ -339,11 +342,7 @@ impl Keymap {
         Ok(())
     }
 
-    pub fn replace_gpu_bindings(
-        &self,
-        previous: &Self,
-        cx: &mut App,
-    ) -> Result<(), KeymapError> {
+    pub fn replace_gpu_bindings(&self, previous: &Self, cx: &mut App) -> Result<(), KeymapError> {
         let bindings = self.gpu_bindings(cx)?;
         let unbindings = self.gpu_unbindings_from(previous, cx)?;
         cx.bind_keys(unbindings);
@@ -567,6 +566,12 @@ fn key_name(key: &str) -> String {
         "down" => "Down".to_owned(),
         "left" => "Left".to_owned(),
         "right" => "Right".to_owned(),
+        key if key.strip_prefix('f').is_some_and(|digits| {
+            !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+        }) =>
+        {
+            key.to_uppercase()
+        }
         key if key.len() == 1 => key.to_uppercase(),
         key => key.to_owned(),
     }

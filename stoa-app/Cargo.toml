@@ -3,10 +3,16 @@ name = "stoa-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+autobins = false
+
+[[bin]]
+name = "stoa"
+path = "src/main.rs"
 
 [dependencies]
 stoa-core.workspace = true
 gpui-pre.workspace = true
+gpui-pre-platform.workspace = true
 gpui-component.workspace = true
 thiserror.workspace = true
 anyhow.workspace = true

@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext as _, AsyncApp, Context, Entity, IntoElement, ParentElement, Render, RenderOnce,
-    SharedString, Styled, WeakEntity, Window, div,
+    App, AppContext as _, AsyncApp, Context, Entity, IntoElement, ParentElement, Render,
+    RenderOnce, SharedString, Styled, WeakEntity, Window, div,
 };
 use gpui_component::status_bar::StatusBar;
 use gpui_component::{ActiveTheme as _, h_flex};
@@ -64,9 +64,7 @@ impl StatusSnapshot {
 
     pub fn error_text(&self) -> Option<String> {
         match (&self.error, &self.free_space_error) {
-            (Some(error), Some(free_error)) => {
-                Some(format!("{error} · free space: {free_error}"))
-            }
+            (Some(error), Some(free_error)) => Some(format!("{error} · free space: {free_error}")),
             (Some(error), None) => Some(error.clone()),
             (None, Some(free_error)) => Some(format!("free space: {free_error}")),
             (None, None) => None,

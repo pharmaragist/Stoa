@@ -370,10 +370,7 @@ mod tests {
         );
         controller.set_location_text("~/Music");
         assert_eq!(
-            controller.apply(
-                NavCommand::ConfirmLocation,
-                Some(Path::new("/home/user"))
-            ),
+            controller.apply(NavCommand::ConfirmLocation, Some(Path::new("/home/user"))),
             Some(NavEvent::Navigated {
                 path: PathBuf::from("/home/user/Music"),
                 source: NavSource::Location,

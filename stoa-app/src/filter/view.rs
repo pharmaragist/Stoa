@@ -11,9 +11,9 @@ use gpui_component::ActiveTheme as _;
 use gpui_component::input::{Escape, Input, InputEvent, InputState};
 use stoa_core::api::{Entry, ListOptions};
 
+use super::{FilterBackend, FilterController, FilterEvent, SelectionSnapshot};
 use crate::actions::{ApplyFilter, ClearFilter, StartFilter};
 use crate::theme::theme_element_id;
-use super::{FilterBackend, FilterController, FilterEvent, SelectionSnapshot};
 
 pub struct FilterBar {
     controller: FilterController,

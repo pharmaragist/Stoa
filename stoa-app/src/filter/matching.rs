@@ -8,6 +8,9 @@ fn contains_folded(text: &str, needle: &str) -> bool {
 }
 
 fn contains_in_name(name: &OsStr, needle: &str) -> bool {
+    if contains_folded(&name.to_string_lossy(), needle) {
+        return true;
+    }
     let mut bytes = name.as_bytes();
     loop {
         match std::str::from_utf8(bytes) {

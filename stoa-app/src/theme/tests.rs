@@ -49,10 +49,7 @@ fn bundled_dark_tokens_use_matugen_roles() {
         expected(hex::DARK_SURFACE_CONTAINER_HIGHEST)
     );
     assert_eq!(dark.colors.hover.to_hex(), expected(hex::DARK_HOVER));
-    assert_eq!(
-        dark.colors.on_hover.to_hex(),
-        expected(hex::LIGHT_HOVER)
-    );
+    assert_eq!(dark.colors.on_hover.to_hex(), expected(hex::LIGHT_HOVER));
     assert_ne!(dark.colors.surface, TokenSet::light().colors.surface);
 }
 
@@ -188,7 +185,7 @@ fn nested_overrides_merge_without_dropping_siblings() {
 #[test]
 fn spacing_overrides_merge_without_dropping_siblings() {
     let sets =
-        parse_token_overrides("[light.spacing]\nxs = 0.5\n\n[dark.spacing]\nxl = 2.\n").unwrap();
+        parse_token_overrides("[light.spacing]\nxs = 0.5\n\n[dark.spacing]\nxl = 2.0\n").unwrap();
     assert_eq!(sets.light.spacing.xs, Rem(0.5));
     assert_eq!(sets.light.spacing.sm, Rem(0.5));
     assert_eq!(sets.dark.spacing.xl, Rem(2.));

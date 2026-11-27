@@ -17,7 +17,10 @@ fn name_order(a: &Entry, b: &Entry) -> Ordering {
 }
 
 fn path_order(a: &Entry, b: &Entry) -> Ordering {
-    a.path.as_os_str().as_bytes().cmp(b.path.as_os_str().as_bytes())
+    a.path
+        .as_os_str()
+        .as_bytes()
+        .cmp(b.path.as_os_str().as_bytes())
 }
 
 pub fn order_entries(entries: &mut [Entry], options: &ListOptions) {

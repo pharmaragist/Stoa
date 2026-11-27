@@ -279,10 +279,7 @@ where
     })
 }
 
-pub fn with_keymap_context_menu<E>(
-    element: E,
-    keymap: &Keymap,
-) -> ContextMenu<gpui::Stateful<E>>
+pub fn with_keymap_context_menu<E>(element: E, keymap: &Keymap) -> ContextMenu<gpui::Stateful<E>>
 where
     E: InteractiveElement + ParentElement + Styled,
 {
@@ -427,9 +424,8 @@ mod tests {
 
     #[test]
     fn keymap_shortcuts_follow_user_overrides() {
-        let keymap =
-            Keymap::from_toml("version = 1\n[global]\n\"ctrl-y\" = \"stoa::Copy\"\n")
-                .expect("valid keymap");
+        let keymap = Keymap::from_toml("version = 1\n[global]\n\"ctrl-y\" = \"stoa::Copy\"\n")
+            .expect("valid keymap");
         let provider = KeymapShortcutProvider::new(&keymap);
         assert_eq!(
             provider.shortcut(ChromeAction::Copy).as_deref(),
@@ -444,8 +440,7 @@ mod tests {
             let name = action.action_name();
             assert!(name.starts_with("stoa::"));
             assert!(actions::ACTION_NAMES.contains(&name));
-            let bare = name.strip_prefix("stoa::").expect("canonical prefix");
-            assert_eq!(action.canonical_action().name(), bare);
+            assert_eq!(action.canonical_action().name(), name);
         }
     }
 

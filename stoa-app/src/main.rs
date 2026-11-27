@@ -10,8 +10,8 @@ use gpui::{
     AnyWindowHandle, App, Context, Entity, Focusable as _, SharedString, Subscription,
     TitlebarOptions, WeakEntity, Window, WindowOptions, WindowingModes, div,
 };
-use gpui_component::input::{Input, InputState};
 use gpui_component::ActiveTheme as _;
+use gpui_component::input::{Input, InputState};
 use gpui_platform::linux;
 use stoa_app::actions;
 use stoa_app::chrome::{StatusView, SystemFreeSpace, with_keymap_context_menu};
@@ -23,7 +23,7 @@ use stoa_app::dialogs::{
 use stoa_app::dialogs::{open_conflict_dialog, open_delete_confirmation, open_error_dialog};
 use stoa_app::filter::{BackendFilter, FilterBar, FilterEvent, SelectionSnapshot};
 use stoa_app::keymap::{KeymapService, user_keymap_path};
-use stoa_app::list::{FileList, FileListEvent, Selection};
+use stoa_app::list::{FileList, FileListEvent};
 use stoa_app::nav::{NavBar, NavController, NavEvent};
 use stoa_app::theme::init as init_theme;
 use stoa_core::api::{
@@ -84,8 +84,8 @@ impl StoaApp {
         let keymap_service = cx.new(|cx| KeymapService::new(user_keymap_path(), cx));
         let location = cx.new(|cx| InputState::new(window, cx).placeholder("Location"));
         let list_focus = list.focus_handle(cx);
-        filter.update(cx, |bar, cx| bar.set_list_focus(list_focus.clone()));
-        nav.update(cx, |bar, cx| bar.set_list_focus(list_focus));
+        filter.update(cx, |bar, _cx| bar.set_list_focus(list_focus.clone()));
+        nav.update(cx, |bar, _cx| bar.set_list_focus(list_focus));
         let canceller = Arc::new(CancelRegistry::default());
         let runner = OperationRunner::new(backend.clone(), canceller.clone());
         let (sender, receiver) = mpsc::channel();
@@ -97,7 +97,7 @@ impl StoaApp {
             status.update(cx, |status, cx| status.report_error(&error, cx));
         }
         let mut this = Self {
-            window: window.handle,
+            window: window.window_handle(),
             home,
             backend,
             list,
@@ -122,29 +122,32 @@ impl StoaApp {
             subscriptions: Vec::new(),
         };
         this.subscribe(cx);
-        this.status.update(cx, |status, cx| status.set_directory(&path, cx));
+        this.status
+            .update(cx, |status, cx| status.set_directory(&path, cx));
         this.sync_entries(cx);
         this.spawn_watch_poll(cx);
         this
     }
 
     fn subscribe(&mut self, cx: &mut Context<Self>) {
-        self.subscriptions
-            .push(cx.subscribe(&self.list, |this: &mut Self, _, event: &FileListEvent, cx| {
+        self.subscriptions.push(cx.subscribe(
+            &self.list,
+            |this: &mut Self, _, event: &FileListEvent, cx| {
                 this.on_list_event(event, cx);
-            }));
-        self.subscriptions
-            .push(cx.subscribe(&self.nav, |this: &mut Self, _, event: &NavEvent, cx| {
+            },
+        ));
+        self.subscriptions.push(cx.subscribe(
+            &self.nav,
+            |this: &mut Self, _, event: &NavEvent, cx| {
                 if let NavEvent::Navigated { path, .. } = event {
                     this.nav_controller.handle_action(
-                        &actions::NavigateToPath {
-                            path: path.clone(),
-                        },
+                        &actions::NavigateToPath { path: path.clone() },
                         this.home.as_deref(),
                     );
                     this.navigate_to(path.clone(), cx);
                 }
-            }));
+            },
+        ));
         self.subscriptions.push(cx.subscribe(
             &self.filter,
             |this: &mut Self, _, event: &FilterEvent, cx| {
@@ -154,13 +157,15 @@ impl StoaApp {
     }
 
     fn spawn_watch_poll(&self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this: WeakEntity<Self>, cx| loop {
-            cx.background_executor().timer(WATCH_POLL_INTERVAL).await;
-            let changed = this
-                .update(cx, |this, cx| this.drain_watch(cx))
-                .unwrap_or(false);
-            if changed {
-                cx.update(|cx| cx.refresh_windows());
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            loop {
+                cx.background_executor().timer(WATCH_POLL_INTERVAL).await;
+                let changed = this
+                    .update(cx, |this, cx| this.drain_watch(cx))
+                    .unwrap_or(false);
+                if changed {
+                    cx.update(|cx| cx.refresh_windows());
+                }
             }
         })
         .detach();
@@ -183,8 +188,9 @@ impl StoaApp {
         self.filter
             .update(cx, |bar, cx| bar.set_entries(entries.clone(), cx));
         let selection = self.list.read(cx).selection().clone();
-        self.status
-            .update(cx, |status, cx| status.set_selection(&selection, &entries, cx));
+        self.status.update(cx, |status, cx| {
+            status.set_selection(&selection, &entries, cx)
+        });
     }
 
     fn on_list_event(&mut self, event: &FileListEvent, cx: &mut Context<Self>) {
@@ -204,9 +210,8 @@ impl StoaApp {
                 }
             }
             FileListEvent::ListingFailed(message) => {
-                self.status.update(cx, |status, cx| {
-                    status.set_error(Some(message.clone()), cx)
-                });
+                self.status
+                    .update(cx, |status, cx| status.set_error(Some(message.clone()), cx));
             }
         }
     }
@@ -216,11 +221,13 @@ impl StoaApp {
             FilterEvent::Started => {}
             FilterEvent::Changed { .. } => {
                 let results = self.filter.read(cx).results().to_vec();
-                self.list.update(cx, |list, cx| list.set_entries(results, cx));
+                self.list
+                    .update(cx, |list, cx| list.set_entries(results, cx));
             }
             FilterEvent::Cleared { selection } => {
                 let results = self.filter.read(cx).results().to_vec();
-                self.list.update(cx, |list, cx| list.set_entries(results, cx));
+                self.list
+                    .update(cx, |list, cx| list.set_entries(results, cx));
                 let entries = self.list.read(cx).entries().to_vec();
                 let mut ids = selection.selected.clone();
                 ids.retain(|id| Some(*id) != selection.focused);
@@ -266,7 +273,8 @@ impl StoaApp {
                 bar.set_directory(destination, options, entries, window, cx)
             });
         });
-        self.status.update(cx, |status, cx| status.set_directory(&path, cx));
+        self.status
+            .update(cx, |status, cx| status.set_directory(&path, cx));
         self.sync_entries(cx);
         let (tx, receiver) = mpsc::channel();
         let tx = Arc::new(Mutex::new(tx));
@@ -274,7 +282,8 @@ impl StoaApp {
             let _ = tx.lock().unwrap().send(());
         });
         if let Err(error) = self.backend.watch(&path, sink) {
-            self.status.update(cx, |status, cx| status.report_error(&error, cx));
+            self.status
+                .update(cx, |status, cx| status.report_error(&error, cx));
         }
         self.watch_rx = receiver;
     }
@@ -301,7 +310,13 @@ impl StoaApp {
         let base = self.current_dir();
         paths
             .into_iter()
-            .map(|path| if path.is_absolute() { path } else { base.join(path) })
+            .map(|path| {
+                if path.is_absolute() {
+                    path
+                } else {
+                    base.join(path)
+                }
+            })
             .collect()
     }
 
@@ -351,7 +366,8 @@ impl StoaApp {
             selected: selection.keys().map(|key| key.id).collect(),
             focused: selection.focused().map(|key| key.id),
         };
-        self.filter.update(cx, |bar, cx| bar.begin(snapshot, window, cx));
+        self.filter
+            .update(cx, |bar, cx| bar.begin(snapshot, window, cx));
     }
 
     fn clear_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -393,14 +409,8 @@ impl StoaApp {
                 continue;
             }
             let operation = match paste.operation {
-                ClipboardOperation::Cut => Operation::Move {
-                    from: source,
-                    to,
-                },
-                ClipboardOperation::Copy => Operation::Copy {
-                    from: source,
-                    to,
-                },
+                ClipboardOperation::Cut => Operation::Move { from: source, to },
+                ClipboardOperation::Copy => Operation::Copy { from: source, to },
             };
             operations.push(operation);
         }
@@ -422,12 +432,7 @@ impl StoaApp {
         self.run_operation(operation, window, cx);
     }
 
-    fn run_operation(
-        &mut self,
-        operation: Operation,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn run_operation(&mut self, operation: Operation, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.runner.next_operation_id();
         let plan = match self.runner.plan(&operation) {
             Ok(plan) => plan,
@@ -437,7 +442,9 @@ impl StoaApp {
                 return;
             }
         };
-        let state = Arc::new(Mutex::new(ProgressState::new(plan.steps.len().max(1) as u64)));
+        let state = Arc::new(Mutex::new(ProgressState::new(
+            plan.steps.len().max(1) as u64
+        )));
         let panel = cx.new(|_| ProgressPanel::new(state.clone(), self.canceller.clone(), id));
         self.active_operation = Some(id);
         self.operation_running = false;
@@ -463,7 +470,13 @@ impl StoaApp {
             move |decisions| {
                 let mut cx = resolve_cx.clone();
                 let _ = resolve_this.update(&mut cx, |this, cx| {
-                    this.begin_apply(id, resolve_plan.clone(), decisions, cancel_state.clone(), cx)
+                    this.begin_apply(
+                        id,
+                        resolve_plan.clone(),
+                        decisions,
+                        cancel_state.clone(),
+                        cx,
+                    )
                 });
             },
             move || {
@@ -485,12 +498,14 @@ impl StoaApp {
         state: Arc<Mutex<ProgressState>>,
         cx: &mut Context<Self>,
     ) {
-        cx.spawn(async move |_: WeakEntity<Self>, cx| loop {
-            cx.background_executor().timer(PROGRESS_POLL_INTERVAL).await;
-            if state.lock().unwrap().is_terminal() {
-                break;
+        cx.spawn(async move |_: WeakEntity<Self>, cx| {
+            loop {
+                cx.background_executor().timer(PROGRESS_POLL_INTERVAL).await;
+                if state.lock().unwrap().is_terminal() {
+                    break;
+                }
+                let _ = panel.update(cx, |_, cx| cx.notify());
             }
-            let _ = panel.update(cx, |_, cx| cx.notify());
         })
         .detach();
     }
@@ -537,8 +552,11 @@ impl StoaApp {
     ) {
         match result {
             Ok(ApplyOutcome::Done(tokens)) => {
-                self.undo_tokens
-                    .extend(tokens.into_iter().filter(|token| *token != INVALID_UNDO_TOKEN));
+                self.undo_tokens.extend(
+                    tokens
+                        .into_iter()
+                        .filter(|token| *token != INVALID_UNDO_TOKEN),
+                );
             }
             Ok(ApplyOutcome::Cancelled) => {}
             Err(failure) => {
@@ -574,8 +592,7 @@ impl StoaApp {
             }
             Err(failure) => {
                 let window = self.window;
-                let _ =
-                    window.update(cx, |_, window, cx| open_error_dialog(window, cx, failure));
+                let _ = window.update(cx, |_, window, cx| open_error_dialog(window, cx, failure));
             }
         }
     }
@@ -653,21 +670,20 @@ impl StoaApp {
             move |operation| {
                 let mut cx = confirm_cx.clone();
                 let _ = window_handle.update(&mut cx, |_, window, cx| {
-                    let _ = confirm_this.update(cx, |this, cx| {
-                        this.run_operation(operation, window, cx)
-                    });
+                    let _ = confirm_this
+                        .update(cx, |this, cx| this.run_operation(operation, window, cx));
                 });
             },
             move || {
                 let mut cx = cancel_cx.clone();
-                let _ = cancel_this.update(&mut cx, |this, cx| cx.notify());
+                let _ = cancel_this.update(&mut cx, |_this, cx| cx.notify());
             },
         );
     }
 }
 
 impl Render for StoaApp {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = cx.theme().semantic_tokens();
         let keymap = self.keymap_service.read(cx).keymap();
         let mut root = div()
@@ -683,154 +699,217 @@ impl Render for StoaApp {
             .on_action(cx.listener(|this: &mut Self, _: &actions::Open, _, cx| {
                 this.list.update(cx, |list, cx| list.activate_focused(cx));
             }))
-            .on_action(cx.listener(|this: &mut Self, _: &actions::GoToParent, window, cx| {
-                let event = this
-                    .nav_controller
-                    .handle_action(&actions::GoToParent, this.home.as_deref());
-                this.apply_nav_event(event, cx);
-                this.focus_list(window, cx);
-            }))
-            .on_action(cx.listener(|this: &mut Self, _: &actions::GoBack, window, cx| {
-                let event = this
-                    .nav_controller
-                    .handle_action(&actions::GoBack, this.home.as_deref());
-                this.apply_nav_event(event, cx);
-                this.focus_list(window, cx);
-            }))
-            .on_action(cx.listener(|this: &mut Self, _: &actions::GoForward, window, cx| {
-                let event = this
-                    .nav_controller
-                    .handle_action(&actions::GoForward, this.home.as_deref());
-                this.apply_nav_event(event, cx);
-                this.focus_list(window, cx);
-            }))
-            .on_action(cx.listener(|this: &mut Self, _: &actions::OpenLocation, window, cx| {
-                this.open_location(window, cx);
-            }))
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::GoToParent, window, cx| {
+                    let event = this
+                        .nav_controller
+                        .handle_action(&actions::GoToParent, this.home.as_deref());
+                    this.apply_nav_event(event, cx);
+                    this.focus_list(window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::GoBack, window, cx| {
+                    let event = this
+                        .nav_controller
+                        .handle_action(&actions::GoBack, this.home.as_deref());
+                    this.apply_nav_event(event, cx);
+                    this.focus_list(window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::GoForward, window, cx| {
+                    let event = this
+                        .nav_controller
+                        .handle_action(&actions::GoForward, this.home.as_deref());
+                    this.apply_nav_event(event, cx);
+                    this.focus_list(window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::OpenLocation, window, cx| {
+                    this.open_location(window, cx);
+                }),
+            )
             .on_action(cx.listener(|this: &mut Self, _: &actions::MoveUp, _, cx| {
-                this.list.update(cx, |list, cx| list.move_focus(-1, false, cx));
-            }))
-            .on_action(cx.listener(|this: &mut Self, _: &actions::MoveDown, _, cx| {
-                this.list.update(cx, |list, cx| list.move_focus(1, false, cx));
-            }))
-            .on_action(cx.listener(|this: &mut Self, _: &actions::MoveLeft, window, cx| {
-                let event = this
-                    .nav_controller
-                    .handle_action(&actions::GoToParent, this.home.as_deref());
-                this.apply_nav_event(event, cx);
-                this.focus_list(window, cx);
-            }))
-            .on_action(cx.listener(|this: &mut Self, _: &actions::MoveRight, _, cx| {
-                this.list.update(cx, |list, cx| list.activate_focused(cx));
-            }))
-            .on_action(cx.listener(|this: &mut Self, _: &actions::MoveToFirst, _, cx| {
                 this.list
-                    .update(cx, |list, cx| list.move_to_index(0, false, cx));
+                    .update(cx, |list, cx| list.move_focus(-1, false, cx));
             }))
-            .on_action(cx.listener(|this: &mut Self, _: &actions::MoveToLast, _, cx| {
-                let index = this.list.read(cx).entries().len().saturating_sub(1);
-                this.list
-                    .update(cx, |list, cx| list.move_to_index(index, false, cx));
-            }))
-            .on_action(cx.listener(|this: &mut Self, _: &actions::ExtendSelectionUp, _, cx| {
-                this.list.update(cx, |list, cx| list.move_focus(-1, true, cx));
-            }))
-            .on_action(cx.listener(|this: &mut Self, _: &actions::ExtendSelectionDown, _, cx| {
-                this.list.update(cx, |list, cx| list.move_focus(1, true, cx));
-            }))
-            .on_action(cx.listener(|this: &mut Self, _: &actions::SelectAll, _, cx| {
-                this.list.update(cx, |list, cx| list.select_all(cx));
-            }))
-            .on_action(cx.listener(|this: &mut Self, _: &actions::ToggleSelection, _, cx| {
-                let index = this.list.read(cx).selection().focus_index();
-                if let Some(index) = index {
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::MoveDown, _, cx| {
                     this.list
-                        .update(cx, |list, cx| list.click_index(index, true, false, cx));
-                }
-            }))
-            .on_action(cx.listener(|this: &mut Self, _: &actions::StartFilter, window, cx| {
-                this.begin_filter(window, cx);
-            }))
-            .on_action(cx.listener(|this: &mut Self, _: &actions::ApplyFilter, window, cx| {
-                this.filter.update(cx, |bar, cx| bar.accept(window, cx));
-                this.focus_list(window, cx);
-            }))
-            .on_action(cx.listener(|this: &mut Self, _: &actions::ClearFilter, window, cx| {
-                this.clear_filter(window, cx);
-            }))
-            .on_action(cx.listener(|this: &mut Self, _: &actions::CreateFolder, window, cx| {
-                let path = this.current_dir().join("New folder");
-                this.run_operation(Operation::CreateFolder { path }, window, cx);
-            }))
-            .on_action(cx.listener(|this: &mut Self, _: &actions::Rename, window, cx| {
-                this.begin_rename(window, cx);
-            }))
+                        .update(cx, |list, cx| list.move_focus(1, false, cx));
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::MoveLeft, window, cx| {
+                    let event = this
+                        .nav_controller
+                        .handle_action(&actions::GoToParent, this.home.as_deref());
+                    this.apply_nav_event(event, cx);
+                    this.focus_list(window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::MoveRight, _, cx| {
+                    this.list.update(cx, |list, cx| list.activate_focused(cx));
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::MoveToFirst, _, cx| {
+                    this.list
+                        .update(cx, |list, cx| list.move_to_index(0, false, cx));
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::MoveToLast, _, cx| {
+                    let index = this.list.read(cx).entries().len().saturating_sub(1);
+                    this.list
+                        .update(cx, |list, cx| list.move_to_index(index, false, cx));
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::ExtendSelectionUp, _, cx| {
+                    this.list
+                        .update(cx, |list, cx| list.move_focus(-1, true, cx));
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::ExtendSelectionDown, _, cx| {
+                    this.list
+                        .update(cx, |list, cx| list.move_focus(1, true, cx));
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::SelectAll, _, cx| {
+                    this.list.update(cx, |list, cx| list.select_all(cx));
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::ToggleSelection, _, cx| {
+                    let index = this.list.read(cx).selection().focus_index();
+                    if let Some(index) = index {
+                        this.list
+                            .update(cx, |list, cx| list.click_index(index, true, false, cx));
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::StartFilter, window, cx| {
+                    this.begin_filter(window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::ApplyFilter, window, cx| {
+                    this.filter.update(cx, |bar, cx| bar.accept(window, cx));
+                    this.focus_list(window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::ClearFilter, window, cx| {
+                    this.clear_filter(window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::CreateFolder, window, cx| {
+                    let path = this.current_dir().join("New folder");
+                    this.run_operation(Operation::CreateFolder { path }, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::Rename, window, cx| {
+                    this.begin_rename(window, cx);
+                }),
+            )
             .on_action(cx.listener(|this: &mut Self, _: &actions::Copy, _, cx| {
                 this.copy_selection(false, cx);
             }))
             .on_action(cx.listener(|this: &mut Self, _: &actions::Cut, _, cx| {
                 this.copy_selection(true, cx);
             }))
-            .on_action(cx.listener(|this: &mut Self, _: &actions::Paste, window, cx| {
-                this.paste(window, cx);
-            }))
-            .on_action(cx.listener(|this: &mut Self, _: &actions::Trash, window, cx| {
-                let paths = this.absolute_paths(this.selected_paths(cx));
-                if paths.is_empty() {
-                    this.report(&"Select items to trash", cx);
-                    return;
-                }
-                this.run_operation(Operation::Trash { paths }, window, cx);
-            }))
-            .on_action(cx.listener(|this: &mut Self, _: &actions::DeletePermanently, window, cx| {
-                this.delete_permanently(window, cx);
-            }))
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::Paste, window, cx| {
+                    this.paste(window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::Trash, window, cx| {
+                    let paths = this.absolute_paths(this.selected_paths(cx));
+                    if paths.is_empty() {
+                        this.report(&"Select items to trash", cx);
+                        return;
+                    }
+                    this.run_operation(Operation::Trash { paths }, window, cx);
+                }),
+            )
+            .on_action(cx.listener(
+                |this: &mut Self, _: &actions::DeletePermanently, window, cx| {
+                    this.delete_permanently(window, cx);
+                },
+            ))
             .on_action(cx.listener(|this: &mut Self, _: &actions::Undo, _, cx| {
                 this.undo(cx);
             }))
-            .on_action(cx.listener(|this: &mut Self, _: &actions::SortByName, _, cx| {
-                this.list
-                    .update(cx, |list, cx| list.set_sort_key(SortKey::Name, cx));
-            }))
-            .on_action(cx.listener(|this: &mut Self, _: &actions::SortBySize, _, cx| {
-                this.list
-                    .update(cx, |list, cx| list.set_sort_key(SortKey::Size, cx));
-            }))
-            .on_action(cx.listener(|this: &mut Self, _: &actions::SortByDate, _, cx| {
-                this.list
-                    .update(cx, |list, cx| list.set_sort_key(SortKey::Modified, cx));
-            }))
-            .on_action(cx.listener(|this: &mut Self, _: &actions::SortByType, _, cx| {
-                this.list
-                    .update(cx, |list, cx| list.set_sort_key(SortKey::Kind, cx));
-            }))
-            .on_action(cx.listener(|this: &mut Self, _: &actions::ToggleSortDirection, _, cx| {
-                let key = this.list.read(cx).options().sort_key;
-                this.list
-                    .update(cx, |list, cx| list.set_sort_key(key, cx));
-            }))
-            .on_action(cx.listener(|this: &mut Self, _: &actions::ToggleHidden, _, cx| {
-                let show_hidden = !this.list.read(cx).options().show_hidden;
-                this.list
-                    .update(cx, |list, cx| list.set_show_hidden(show_hidden, cx));
-                this.sync_entries(cx);
-            }))
-            .on_action(cx.listener(|this: &mut Self, _: &actions::TogglePreview, _, cx| {
-                let paths = this.selected_paths(cx);
-                if paths.is_empty() {
-                    this.report(&"Select an item to preview", cx);
-                } else {
-                    this.report(&"Preview is not available in v0.1", cx);
-                }
-            }))
-            .on_action(cx.listener(|this: &mut Self, _: &actions::CancelOperation, _, cx| {
-                if let Some(id) = this.active_operation {
-                    this.cancel_operation(id, cx);
-                }
-            }))
-            .on_action(cx.listener(|this: &mut Self, _: &actions::ShowContextMenu, _, cx| {
-                this.report(&"Right-click for the context menu", cx);
-            }))
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::SortByName, _, cx| {
+                    this.list
+                        .update(cx, |list, cx| list.set_sort_key(SortKey::Name, cx));
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::SortBySize, _, cx| {
+                    this.list
+                        .update(cx, |list, cx| list.set_sort_key(SortKey::Size, cx));
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::SortByDate, _, cx| {
+                    this.list
+                        .update(cx, |list, cx| list.set_sort_key(SortKey::Modified, cx));
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::SortByType, _, cx| {
+                    this.list
+                        .update(cx, |list, cx| list.set_sort_key(SortKey::Kind, cx));
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::ToggleSortDirection, _, cx| {
+                    let key = this.list.read(cx).options().sort_key;
+                    this.list.update(cx, |list, cx| list.set_sort_key(key, cx));
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::ToggleHidden, _, cx| {
+                    let show_hidden = !this.list.read(cx).options().show_hidden;
+                    this.list
+                        .update(cx, |list, cx| list.set_show_hidden(show_hidden, cx));
+                    this.sync_entries(cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::TogglePreview, _, cx| {
+                    let paths = this.selected_paths(cx);
+                    if paths.is_empty() {
+                        this.report(&"Select an item to preview", cx);
+                    } else {
+                        this.report(&"Preview is not available in v0.1", cx);
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::CancelOperation, _, cx| {
+                    if let Some(id) = this.active_operation {
+                        this.cancel_operation(id, cx);
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::ShowContextMenu, _, cx| {
+                    this.report(&"Right-click for the context menu", cx);
+                }),
+            )
             .child(div().id("stoa-nav").child(self.nav.clone()))
             .child(
                 div()
@@ -857,12 +936,16 @@ impl Render for StoaApp {
                 div()
                     .id("stoa-location")
                     .key_context("location")
-                    .on_action(cx.listener(|this: &mut Self, _: &actions::ConfirmLocation, window, cx| {
-                        this.commit_location(window, cx);
-                    }))
-                    .on_action(cx.listener(|this: &mut Self, _: &actions::CancelLocation, window, cx| {
-                        this.cancel_location(window, cx);
-                    }))
+                    .on_action(cx.listener(
+                        |this: &mut Self, _: &actions::ConfirmLocation, window, cx| {
+                            this.commit_location(window, cx);
+                        },
+                    ))
+                    .on_action(cx.listener(
+                        |this: &mut Self, _: &actions::CancelLocation, window, cx| {
+                            this.cancel_location(window, cx);
+                        },
+                    ))
                     .child(Input::new(&self.location)),
             );
         }
@@ -893,7 +976,9 @@ fn main() {
             app_id: Some("stoa".to_owned()),
             ..Default::default()
         };
-        cx.open_window(options, |window, cx| StoaApp::new(path, window, cx))
-            .expect("open Stoa window");
+        cx.open_window(options, |window, cx| {
+            cx.new(|cx| StoaApp::new(path, window, cx))
+        })
+        .expect("open Stoa window");
     });
 }

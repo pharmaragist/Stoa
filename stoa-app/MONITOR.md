@@ -111,3 +111,36 @@ explicit human invocation only: the script prints a warning and requires typed
 `START` confirmation (or the deliberate `--yes` flag). Do not run it
 automatically as part of tests, builds, or verification loops, and do not use it
 to justify claims about the user's live Wayland session.
+
+## OpenCode tool
+
+The repository also ships an auto-loaded OpenCode plugin at
+`.opencode/plugins/stoa-monitor/index.ts`. It exposes a Code Mode tool called
+`stoa_monitor` because the plugin registers namespace `stoa` and tool name
+`monitor`:
+
+```js
+await tools.stoa.monitor({ mode: "run", app: "/path/to/stoa", settle: 3 })
+```
+
+Modes:
+
+- `run`: start the isolated compositor with the optional app, attempt one
+  capture, then **always** call `--stop` in a `finally` block. This is the mode
+  to use for repeatable testing; it leaves no recorded compositor, app, or
+  private D-Bus process behind.
+- `start`: leave an isolated compositor running for deliberate inspection. It
+  returns the recorded PID/start-time state. Call `stop` when finished.
+- `stop`: stop only PIDs recorded by the harness and verify that no recorded
+  process is still alive or a zombie.
+- `status`: read-only report of recorded PID state, live processes, zombies,
+  and stale entries.
+
+Every mutating mode asks OpenCode permission for action `stoa-monitor` with the
+`isolated-wayland` resource before running the script. The tool never uses a
+shell string, never injects input, never changes focus or workspaces, and never
+touches the user's `WAYLAND_DISPLAY`.
+
+`run` and `stop` return a `clean` boolean plus the process report. `clean: true`
+means no recorded process is alive or a zombie. If a stop cannot prove cleanup,
+the tool reports the exact PID state instead of claiming success.

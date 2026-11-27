@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, Styled as _, Window, div,
+    App, AppContext, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, Styled as _, Window, div,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::WindowExt as _;
@@ -15,7 +15,7 @@ use gpui_component::checkbox::Checkbox;
 use gpui_component::dialog::{DialogAction, DialogClose, DialogFooter};
 use gpui_component::input::{Input, InputState};
 use gpui_component::progress::Progress;
-use stoa_core::api::{Conflict, Operation, OperationState};
+use stoa_core::api::{Conflict, Operation};
 
 use crate::dialogs::actions::{CancelRename, ConfirmRename, RENAME_CONTEXT};
 use crate::dialogs::cancel::{CancelOperation, OperationId, request_cancel};
@@ -151,7 +151,7 @@ pub fn open_conflict_dialog(
                         ),
                     )
                     .child(DialogClose::new().trigger(|button| button.label("Cancel"))),
-            );
+            )
     });
 }
 
@@ -208,7 +208,7 @@ pub fn open_delete_confirmation(
                         ),
                     )
                     .child(DialogClose::new().trigger(|button| button.label("Cancel"))),
-            );
+            )
     });
 }
 
@@ -276,7 +276,7 @@ impl Render for ProgressPanel {
             )
             .when(!snapshot.is_terminal(), |this| {
                 this.child(Button::new("cancel-operation").label("Cancel").on_click(
-                    move |_, window, cx| {
+                    move |_, window, _cx| {
                         request_cancel(&canceller.cancel_handle(id));
                         state.lock().unwrap().cancel();
                         window.refresh();

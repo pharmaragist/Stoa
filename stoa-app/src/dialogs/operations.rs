@@ -104,12 +104,13 @@ impl OperationRunner {
             let base = index as u64;
             let step_path = operation_path(step);
             let path_for_sink = step_path.clone();
+            let step_sink = sink.clone();
             let wrapped: ProgressSink = Arc::new(move |update| {
                 let state = match update.state {
                     OperationState::Done => OperationState::Running,
                     other => other,
                 };
-                sink(Progress {
+                step_sink(Progress {
                     state,
                     done: base + update.done.min(1),
                     total,

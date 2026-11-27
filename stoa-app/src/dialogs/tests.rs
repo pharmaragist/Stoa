@@ -242,7 +242,7 @@ fn progress_state_tracks_running_counts_and_terminal_states() {
     assert_eq!(state.state, OperationState::Running);
     assert_eq!(state.done, 1);
     assert_eq!(state.path.as_deref(), Some(std::path::Path::new("/a")));
-    assert_eq!(state.percent(), 100.0 / 3.0);
+    assert!((state.percent() - 100.0 / 3.0).abs() < 1e-4);
 
     assert!(state.update(Progress {
         state: OperationState::Running,

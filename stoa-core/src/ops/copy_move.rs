@@ -1,17 +1,19 @@
-use crate::api::{CoreResult, Operation, Plan, ProgressSink};
+use crate::api::{ApplyOptions, CoreResult, Operation, Plan, ProgressSink};
 
-use super::CancelFlag;
-
-pub fn copy(plan: &Plan, progress: ProgressSink, cancel: CancelFlag) -> CoreResult<Vec<Operation>> {
-    let _ = (plan, progress, cancel);
+pub fn copy(
+    plan: &Plan,
+    progress: ProgressSink,
+    options: &ApplyOptions,
+) -> CoreResult<Vec<Operation>> {
+    let _ = (plan, progress, options);
     todo!()
 }
 
 pub fn move_(
     plan: &Plan,
     progress: ProgressSink,
-    cancel: CancelFlag,
+    options: &ApplyOptions,
 ) -> CoreResult<Vec<Operation>> {
-    let _ = (plan, progress, cancel);
+    let _ = (plan, progress, options);
     todo!()
 }

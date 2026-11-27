@@ -85,7 +85,10 @@ impl ConflictChoiceState {
         if self.cancelled || !self.has_next() {
             return None;
         }
-        if self.action == ConflictAction::Rename && self.rename_to.trim().is_empty() {
+        if self.action == ConflictAction::Rename
+            && self.rename_to.trim().is_empty()
+            && !self.apply_to_all
+        {
             self.error = Some("Enter a new name".to_owned());
             return None;
         }

@@ -6,3 +6,13 @@ license.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+tokio.workspace = true
+notify.workspace = true
+walkdir.workspace = true
+ignore.workspace = true
+trash.workspace = true
+blake3.workspace = true
+time.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,5 +1,5 @@
 [workspace]
-members = ["stoa-core", "stoa-app"]
+members = ["stoa-core", "stoa-app", "bench"]
 resolver = "2"
 
 [workspace.package]

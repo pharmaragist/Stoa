@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::api::{
-    Backend, Change, ChangeKind, Conflict, ConflictReason, CoreError, CoreResult, Entry,
-    EntryId, EntryKind, ListOptions, Operation, Plan, Progress, ProgressSink, SortDirection,
-    SortKey, UndoToken, WatchSink,
+    Backend, Change, ChangeKind, Conflict, ConflictReason, CoreError, CoreResult, Entry, EntryId,
+    EntryKind, ListOptions, Operation, Plan, Progress, ProgressSink, SortDirection, SortKey,
+    UndoToken, WatchSink,
 };
 
 pub struct FakeBackend {
@@ -82,7 +82,13 @@ impl FakeBackend {
         }
     }
 
-    fn emit(progress: &ProgressSink, state: crate::api::OperationState, done: u64, total: u64, path: Option<PathBuf>) {
+    fn emit(
+        progress: &ProgressSink,
+        state: crate::api::OperationState,
+        done: u64,
+        total: u64,
+        path: Option<PathBuf>,
+    ) {
         progress(Progress {
             state,
             done,
@@ -134,7 +140,9 @@ impl Backend for FakeBackend {
                     });
                 }
             }
-            Operation::Rename { from, to } | Operation::Move { from, to } | Operation::Copy { from, to } => {
+            Operation::Rename { from, to }
+            | Operation::Move { from, to }
+            | Operation::Copy { from, to } => {
                 if !store.contains_key(from) {
                     conflicts.push(Conflict {
                         path: from.clone(),
@@ -186,14 +194,17 @@ impl Backend for FakeBackend {
             let mut store = self.entries.lock().unwrap();
             let mut next = self.next_id.lock().unwrap();
             for (ix, step) in plan.steps.iter().enumerate() {
-                Self::emit(&progress, crate::api::OperationState::Running, ix as u64, total, None);
+                Self::emit(
+                    &progress,
+                    crate::api::OperationState::Running,
+                    ix as u64,
+                    total,
+                    None,
+                );
                 match step {
                     Operation::CreateFolder { path } => {
                         let kind = EntryKind::Directory;
-                        let name = path
-                            .file_name()
-                            .map(OsString::from)
-                            .unwrap_or_default();
+                        let name = path.file_name().map(OsString::from).unwrap_or_default();
                         store.insert(
                             path.clone(),
                             Entry {
@@ -210,10 +221,7 @@ impl Backend for FakeBackend {
                     Operation::Rename { from, to } | Operation::Move { from, to } => {
                         if let Some(mut entry) = store.remove(from) {
                             entry.path = to.clone();
-                            entry.name = to
-                                .file_name()
-                                .map(OsString::from)
-                                .unwrap_or_default();
+                            entry.name = to.file_name().map(OsString::from).unwrap_or_default();
                             store.insert(to.clone(), entry);
                         }
                     }
@@ -244,7 +252,13 @@ impl Backend for FakeBackend {
             token
         };
         self.undo.lock().unwrap().insert(token, inverse);
-        Self::emit(&progress, crate::api::OperationState::Done, total, total, None);
+        Self::emit(
+            &progress,
+            crate::api::OperationState::Done,
+            total,
+            total,
+            None,
+        );
         Ok(token)
     }
 

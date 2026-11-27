@@ -12,7 +12,10 @@ use gpui_component::{ActiveTheme, SpacingTokens, VirtualListScrollHandle, v_virt
 use stoa_core::api::{Backend, Entry, EntryKind, ListOptions, SortDirection, SortKey};
 use stoa_core::listing::list_window;
 
-use crate::actions::{ExtendSelectionDown, ExtendSelectionUp, MoveDown, MoveUp, Open, SelectAll};
+use crate::actions::{
+    ExtendSelectionDown, ExtendSelectionUp, MoveDown, MoveToFirst, MoveToLast, MoveUp, Open,
+    SelectAll,
+};
 
 use super::selection::{EntryKey, Selection, display_name, sort_entries};
 
@@ -397,6 +400,12 @@ impl Render for FileList {
             }))
             .on_action(cx.listener(|this: &mut Self, _: &MoveUp, _, cx| {
                 this.move_focus(-1, false, cx);
+            }))
+            .on_action(cx.listener(|this: &mut Self, _: &MoveToFirst, _, cx| {
+                this.move_to_index(0, false, cx);
+            }))
+            .on_action(cx.listener(|this: &mut Self, _: &MoveToLast, _, cx| {
+                this.move_to_index(this.entries.len().saturating_sub(1), false, cx);
             }))
             .on_action(cx.listener(|this: &mut Self, _: &ExtendSelectionDown, _, cx| {
                 this.move_focus(1, true, cx);

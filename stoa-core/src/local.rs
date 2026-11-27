@@ -78,7 +78,8 @@ impl Backend for LocalBackend {
     }
 
     fn undo(&self, token: UndoToken) -> CoreResult<()> {
-        let steps = self.undo.lock().unwrap().peek(token)?;
+        let mut undo = self.undo.lock().unwrap();
+        let steps = undo.peek(token)?;
         let options = ApplyOptions::default();
         let noop: ProgressSink = Arc::new(|_| {});
         for step in steps.iter().rev() {
@@ -91,7 +92,7 @@ impl Backend for LocalBackend {
             }
             self.run_plan(&plan, noop.clone(), &options)?;
         }
-        self.undo.lock().unwrap().pop(token)?;
+        undo.pop(token)?;
         Ok(())
     }
 

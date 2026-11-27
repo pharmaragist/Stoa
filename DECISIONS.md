@@ -49,3 +49,10 @@ Still deferred with explicit risk ownership:
 - `core-planning-errors` merged fast-forward as `f9773cb` after contract v2 adaptation; only `stoa-core/src/error.rs` and `stoa-core/src/plan/mod.rs` changed.
 - C5's own validation: 15 tests passed, fmt clean, Clippy clean with `-D warnings`.
 - Supervisor gate rerun was blocked by **disk full** (`No space left on device`) while rebuilding dependencies, not by code. The main `target/` was removed to recover space; no retry per build-discipline rule. Workspace Clippy remains unverified for environmental reasons.
+
+## 2026-11-27 — C2 merged
+
+- `core-copy-move` merged cleanly; only `stoa-core/src/ops/copy_move.rs` changed relative to main.
+- C2 validation: 13 tests passed, fmt clean, Clippy clean with `-D warnings`; used a separate target dir because the shared disk hit quota.
+- Delivers temp-then-rename copy with blake3 verification, recursive symlink-safe copy, cross-device rejection, ordered `Plan.steps`, Skip/Overwrite/Rename resolution, cancellation cleanup, byte-count progress, and inverse operations.
+- No contract or seam changes requested.

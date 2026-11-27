@@ -1,15 +1,16 @@
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::symlink;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use crate::api::{
-    ConflictReason, CoreError, CoreResult, Operation, OperationState, Plan, Progress, ProgressSink,
+    ApplyOptions, CancelHandle, ConflictReason, ConflictResolution, CoreError, CoreResult,
+    Operation, OperationState, Plan, Progress, ProgressSink,
 };
 use crate::error::classify_io;
-
-use super::CancelFlag;
 
 const BUFFER_SIZE: usize = 64 * 1024;
 
@@ -17,6 +18,12 @@ const BUFFER_SIZE: usize = 64 * 1024;
 enum Mode {
     Copy,
     Move,
+}
+
+#[derive(Clone)]
+enum Step {
+    Transfer { from: PathBuf, to: PathBuf },
+    CreateDirectory { path: PathBuf },
 }
 
 struct Reporter {
@@ -68,7 +75,7 @@ impl Reporter {
     }
 }
 
-fn check_cancel(cancel: &CancelFlag) -> CoreResult<()> {
+fn check_cancel(cancel: &CancelHandle) -> CoreResult<()> {
     if cancel.load(Ordering::SeqCst) {
         Err(CoreError::Cancelled)
     } else {
@@ -110,13 +117,36 @@ fn path_exists(path: &Path) -> CoreResult<bool> {
     }
 }
 
-fn validate_step(from: &Path, to: &Path) -> CoreResult<()> {
-    if !path_exists(from)? {
-        return Err(CoreError::NotFound(from.to_path_buf()));
+fn same_file(left: &Path, right: &Path) -> CoreResult<bool> {
+    let left_metadata = fs::symlink_metadata(left).map_err(|error| classify_io(left, error))?;
+    let right_metadata = fs::symlink_metadata(right).map_err(|error| classify_io(right, error))?;
+    Ok(left_metadata.dev() == right_metadata.dev() && left_metadata.ino() == right_metadata.ino())
+}
+
+fn renamed_path(path: &Path) -> CoreResult<PathBuf> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| CoreError::Invalid(format!("invalid destination: {}", path.display())))?;
+    let bytes = name.as_bytes();
+    let (stem, extension) = match bytes.iter().rposition(|byte| *byte == b'.') {
+        Some(index) if index > 0 => (&bytes[..index], &bytes[index..]),
+        _ => (bytes, &bytes[bytes.len()..]),
+    };
+    for number in 1..u32::MAX {
+        let suffix = format!(" ({number})").into_bytes();
+        let mut candidate = Vec::with_capacity(stem.len() + suffix.len() + extension.len());
+        candidate.extend_from_slice(stem);
+        candidate.extend_from_slice(&suffix);
+        candidate.extend_from_slice(extension);
+        let candidate = parent_of(path).join(OsString::from_vec(candidate));
+        if !path_exists(&candidate)? {
+            return Ok(candidate);
+        }
     }
-    if path_exists(to)? {
-        return Err(CoreError::AlreadyExists(to.to_path_buf()));
-    }
+    Err(CoreError::Invalid("renamed destination exhausted".into()))
+}
+
+fn validate_transfer(from: &Path, to: &Path) -> CoreResult<()> {
     if to.file_name().is_none() {
         return Err(CoreError::Invalid(format!(
             "invalid destination: {}",
@@ -134,29 +164,95 @@ fn validate_step(from: &Path, to: &Path) -> CoreResult<()> {
     Ok(())
 }
 
-fn collect_steps(plan: &Plan, mode: Mode) -> CoreResult<Vec<(PathBuf, PathBuf)>> {
-    if let Some(conflict) = plan.conflicts.first() {
-        return match conflict.reason {
-            ConflictReason::CrossDevice => Err(CoreError::CrossDevice(conflict.path.clone())),
-            _ => Err(CoreError::Conflict {
-                path: conflict.path.clone(),
-                reason: conflict.reason,
-            }),
-        };
+fn resolve_transfer(
+    from: &Path,
+    to: &Path,
+    resolution: ConflictResolution,
+    cancel: &CancelHandle,
+) -> CoreResult<Option<(PathBuf, PathBuf)>> {
+    check_cancel(cancel)?;
+    validate_transfer(from, to)?;
+    if !path_exists(from)? {
+        return Err(CoreError::NotFound(from.to_path_buf()));
     }
-    let operation_matches = match mode {
-        Mode::Copy => matches!(plan.operation, Operation::Copy { .. }),
-        Mode::Move => matches!(plan.operation, Operation::Move { .. }),
-    };
-    if !operation_matches {
-        return Err(CoreError::Invalid("operation kind mismatch".into()));
+    if !path_exists(to)? {
+        return Ok(Some((from.to_path_buf(), to.to_path_buf())));
+    }
+    match resolution {
+        ConflictResolution::Skip => Ok(None),
+        ConflictResolution::Overwrite => {
+            if same_file(from, to)? {
+                return Err(CoreError::Conflict {
+                    path: to.to_path_buf(),
+                    reason: ConflictReason::SameFile,
+                });
+            }
+            remove_created(to)?;
+            Ok(Some((from.to_path_buf(), to.to_path_buf())))
+        }
+        ConflictResolution::Rename => {
+            let renamed = renamed_path(to)?;
+            Ok(Some((from.to_path_buf(), renamed)))
+        }
+    }
+}
+
+fn resolve_directory(
+    path: &Path,
+    resolution: ConflictResolution,
+    cancel: &CancelHandle,
+) -> CoreResult<Option<PathBuf>> {
+    check_cancel(cancel)?;
+    if path.file_name().is_none() {
+        return Err(CoreError::Invalid(format!(
+            "invalid destination: {}",
+            path.display()
+        )));
+    }
+    if !path_exists(path)? {
+        return Ok(Some(path.to_path_buf()));
+    }
+    match resolution {
+        ConflictResolution::Skip => Ok(None),
+        ConflictResolution::Overwrite => {
+            remove_created(path)?;
+            Ok(Some(path.to_path_buf()))
+        }
+        ConflictResolution::Rename => Ok(Some(renamed_path(path)?)),
+    }
+}
+
+fn collect_steps(plan: &Plan, mode: Mode) -> CoreResult<Vec<Step>> {
+    for conflict in &plan.conflicts {
+        match conflict.reason {
+            ConflictReason::Exists => {}
+            ConflictReason::CrossDevice => {
+                return Err(CoreError::CrossDevice(conflict.path.clone()));
+            }
+            ConflictReason::MissingSource => {
+                return Err(CoreError::NotFound(conflict.path.clone()));
+            }
+            ConflictReason::PermissionDenied => {
+                return Err(CoreError::PermissionDenied(conflict.path.clone()));
+            }
+            ConflictReason::SameFile | ConflictReason::DestinationInsideSource => {
+                return Err(CoreError::Conflict {
+                    path: conflict.path.clone(),
+                    reason: conflict.reason,
+                });
+            }
+        }
     }
     let mut steps = Vec::with_capacity(plan.steps.len());
     for step in &plan.steps {
         match (mode, step) {
             (Mode::Copy, Operation::Copy { from, to })
-            | (Mode::Move, Operation::Move { from, to }) => {
-                steps.push((from.clone(), to.clone()));
+            | (Mode::Move, Operation::Move { from, to }) => steps.push(Step::Transfer {
+                from: from.clone(),
+                to: to.clone(),
+            }),
+            (Mode::Copy, Operation::CreateFolder { path }) => {
+                steps.push(Step::CreateDirectory { path: path.clone() });
             }
             _ => {
                 return Err(CoreError::Invalid(format!(
@@ -169,7 +265,14 @@ fn collect_steps(plan: &Plan, mode: Mode) -> CoreResult<Vec<(PathBuf, PathBuf)>>
     Ok(steps)
 }
 
-fn measure(path: &Path, cancel: &CancelFlag) -> CoreResult<u64> {
+fn step_path(step: &Step) -> &Path {
+    match step {
+        Step::Transfer { to, .. } => to,
+        Step::CreateDirectory { path } => path,
+    }
+}
+
+fn measure(path: &Path, cancel: &CancelHandle) -> CoreResult<u64> {
     check_cancel(cancel)?;
     let metadata = fs::symlink_metadata(path).map_err(|error| classify_io(path, error))?;
     if metadata.file_type().is_symlink() {
@@ -188,6 +291,13 @@ fn measure(path: &Path, cancel: &CancelFlag) -> CoreResult<u64> {
         return Ok(total);
     }
     Ok(0)
+}
+
+fn measure_step(step: &Step, cancel: &CancelHandle) -> CoreResult<u64> {
+    match step {
+        Step::Transfer { from, .. } => measure(from, cancel),
+        Step::CreateDirectory { .. } => Ok(0),
+    }
 }
 
 fn temp_path(parent: &Path, counter: &mut u64) -> CoreResult<PathBuf> {
@@ -224,7 +334,7 @@ fn remove_created(path: &Path) -> CoreResult<()> {
     Ok(())
 }
 
-fn hash_file(path: &Path, cancel: &CancelFlag) -> CoreResult<blake3::Hash> {
+fn hash_file(path: &Path, cancel: &CancelHandle) -> CoreResult<blake3::Hash> {
     let mut file = File::open(path).map_err(|error| classify_io(path, error))?;
     let mut hasher = blake3::Hasher::new();
     let mut buffer = vec![0u8; BUFFER_SIZE];
@@ -246,7 +356,7 @@ fn copy_file(
     to: &Path,
     temp: &Path,
     reporter: &mut Reporter,
-    cancel: &CancelFlag,
+    cancel: &CancelHandle,
 ) -> CoreResult<()> {
     let mut source = File::open(from).map_err(|error| classify_io(from, error))?;
     let mut target = OpenOptions::new()
@@ -296,7 +406,7 @@ fn copy_entry(
     from: &Path,
     to: &Path,
     reporter: &mut Reporter,
-    cancel: &CancelFlag,
+    cancel: &CancelHandle,
     created: &mut Vec<PathBuf>,
     counter: &mut u64,
 ) -> CoreResult<()> {
@@ -367,20 +477,32 @@ fn map_rename_error(from: &Path, to: &Path, error: std::io::Error) -> CoreError 
 }
 
 fn execute_copy(
-    steps: &[(PathBuf, PathBuf)],
+    steps: &[Step],
     reporter: &mut Reporter,
-    cancel: &CancelFlag,
+    cancel: &CancelHandle,
 ) -> CoreResult<Vec<Operation>> {
     let mut created = Vec::new();
     let mut counter = 0u64;
     let mut inverses = Vec::with_capacity(steps.len());
     let outcome = (|| -> CoreResult<()> {
-        for (from, to) in steps {
+        for step in steps {
             check_cancel(cancel)?;
-            copy_entry(from, to, reporter, cancel, &mut created, &mut counter)?;
-            inverses.push(Operation::Delete {
-                paths: vec![to.clone()],
-            });
+            match step {
+                Step::Transfer { from, to } => {
+                    copy_entry(from, to, reporter, cancel, &mut created, &mut counter)?;
+                    inverses.push(Operation::Delete {
+                        paths: vec![to.clone()],
+                    });
+                }
+                Step::CreateDirectory { path } => {
+                    fs::create_dir(path.as_path()).map_err(|error| classify_io(path, error))?;
+                    created.push(path.clone());
+                    inverses.push(Operation::Delete {
+                        paths: vec![path.clone()],
+                    });
+                    reporter.add(0, path);
+                }
+            }
         }
         Ok(())
     })();
@@ -394,27 +516,40 @@ fn execute_copy(
 }
 
 fn execute_move(
-    steps: &[(PathBuf, PathBuf)],
+    steps: &[Step],
     sizes: &[u64],
     reporter: &mut Reporter,
-    cancel: &CancelFlag,
+    cancel: &CancelHandle,
 ) -> CoreResult<Vec<Operation>> {
     let mut applied = Vec::with_capacity(steps.len());
+    let mut created_directories = Vec::new();
     let mut inverses = Vec::with_capacity(steps.len());
     let outcome = (|| -> CoreResult<()> {
-        for ((from, to), size) in steps.iter().zip(sizes.iter()) {
+        for (step, size) in steps.iter().zip(sizes.iter()) {
             check_cancel(cancel)?;
-            reporter.running(to);
-            match fs::rename(from, to) {
-                Ok(()) => {
-                    applied.push((from.clone(), to.clone()));
-                    reporter.add(*size, to);
-                    inverses.push(Operation::Move {
-                        from: to.clone(),
-                        to: from.clone(),
-                    });
+            match step {
+                Step::Transfer { from, to } => {
+                    reporter.running(to);
+                    match fs::rename(from, to) {
+                        Ok(()) => {
+                            applied.push((from.clone(), to.clone()));
+                            reporter.add(*size, to);
+                            inverses.push(Operation::Move {
+                                from: to.clone(),
+                                to: from.clone(),
+                            });
+                        }
+                        Err(error) => return Err(map_rename_error(from, to, error)),
+                    }
                 }
-                Err(error) => return Err(map_rename_error(from, to, error)),
+                Step::CreateDirectory { path } => {
+                    fs::create_dir(path.as_path()).map_err(|error| classify_io(path, error))?;
+                    created_directories.push(path.clone());
+                    inverses.push(Operation::Delete {
+                        paths: vec![path.clone()],
+                    });
+                    reporter.add(0, path);
+                }
             }
         }
         Ok(())
@@ -422,6 +557,9 @@ fn execute_move(
     if outcome.is_err() {
         for (from, to) in applied.iter().rev() {
             let _ = fs::rename(to, from);
+        }
+        for path in created_directories.iter().rev() {
+            let _ = remove_created(path);
         }
     }
     outcome?;
@@ -431,24 +569,54 @@ fn execute_move(
 fn execute(
     plan: &Plan,
     progress: ProgressSink,
-    cancel: CancelFlag,
+    options: &ApplyOptions,
     mode: Mode,
 ) -> CoreResult<Vec<Operation>> {
     let steps = collect_steps(plan, mode)?;
     let mut reporter = Reporter::new(progress);
-    if let Some((_, to)) = steps.first() {
-        reporter.set_path(to);
+    if let Some(step) = steps.first() {
+        reporter.set_path(step_path(step));
     }
-    if check_cancel(&cancel).is_err() {
+    if check_cancel(&options.cancel).is_err() {
         reporter.cancelled();
         return Err(CoreError::Cancelled);
     }
-    for (from, to) in &steps {
-        validate_step(from, to)?;
+    let mut resolved = Vec::with_capacity(steps.len());
+    let mut skipped = Vec::new();
+    for step in steps {
+        match step {
+            Step::Transfer { from, to } => {
+                match resolve_transfer(&from, &to, options.resolution, &options.cancel) {
+                    Ok(Some((from, to))) => resolved.push(Step::Transfer { from, to }),
+                    Ok(None) => skipped.push(to),
+                    Err(error) => {
+                        if is_cancelled(&error) {
+                            reporter.cancelled();
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+            Step::CreateDirectory { path } => {
+                match resolve_directory(&path, options.resolution, &options.cancel) {
+                    Ok(Some(path)) => resolved.push(Step::CreateDirectory { path }),
+                    Ok(None) => skipped.push(path),
+                    Err(error) => {
+                        if is_cancelled(&error) {
+                            reporter.cancelled();
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+        }
     }
-    let mut sizes = Vec::with_capacity(steps.len());
-    for (from, _) in &steps {
-        match measure(from, &cancel) {
+    for path in &skipped {
+        reporter.running(path);
+    }
+    let mut sizes = Vec::with_capacity(resolved.len());
+    for step in &resolved {
+        match measure_step(step, &options.cancel) {
             Ok(size) => sizes.push(size),
             Err(error) => {
                 if is_cancelled(&error) {
@@ -459,12 +627,12 @@ fn execute(
         }
     }
     reporter.total = sizes.iter().copied().fold(0u64, u64::saturating_add);
-    if let Some((_, to)) = steps.first() {
-        reporter.running(to);
+    if let Some(step) = resolved.first() {
+        reporter.running(step_path(step));
     }
     let outcome = match mode {
-        Mode::Copy => execute_copy(&steps, &mut reporter, &cancel),
-        Mode::Move => execute_move(&steps, &sizes, &mut reporter, &cancel),
+        Mode::Copy => execute_copy(&resolved, &mut reporter, &options.cancel),
+        Mode::Move => execute_move(&resolved, &sizes, &mut reporter, &options.cancel),
     };
     match outcome {
         Ok(inverses) => {
@@ -480,16 +648,20 @@ fn execute(
     }
 }
 
-pub fn copy(plan: &Plan, progress: ProgressSink, cancel: CancelFlag) -> CoreResult<Vec<Operation>> {
-    execute(plan, progress, cancel, Mode::Copy)
+pub fn copy(
+    plan: &Plan,
+    progress: ProgressSink,
+    options: &ApplyOptions,
+) -> CoreResult<Vec<Operation>> {
+    execute(plan, progress, options, Mode::Copy)
 }
 
 pub fn move_(
     plan: &Plan,
     progress: ProgressSink,
-    cancel: CancelFlag,
+    options: &ApplyOptions,
 ) -> CoreResult<Vec<Operation>> {
-    execute(plan, progress, cancel, Mode::Move)
+    execute(plan, progress, options, Mode::Move)
 }
 
 #[cfg(test)]
@@ -504,8 +676,11 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::{CancelFlag, copy, map_rename_error, move_, remove_created};
-    use crate::api::{CoreError, Operation, OperationState, Plan, Progress, ProgressSink};
+    use super::{CancelHandle, copy, map_rename_error, move_, remove_created};
+    use crate::api::{
+        ApplyOptions, Conflict, ConflictReason, ConflictResolution, CoreError, Operation,
+        OperationState, Plan, Progress, ProgressSink,
+    };
 
     fn plan_for(operation: Operation) -> Plan {
         Plan {
@@ -515,15 +690,22 @@ mod tests {
         }
     }
 
-    fn flag() -> CancelFlag {
+    fn handle() -> CancelHandle {
         Arc::new(AtomicBool::new(false))
+    }
+
+    fn options(resolution: ConflictResolution) -> ApplyOptions {
+        ApplyOptions {
+            resolution,
+            cancel: handle(),
+        }
     }
 
     fn noop() -> ProgressSink {
         Arc::new(|_| {})
     }
 
-    fn recording_sink(events: Arc<Mutex<Vec<Progress>>>, cancel: CancelFlag) -> ProgressSink {
+    fn recording_sink(events: Arc<Mutex<Vec<Progress>>>, cancel: CancelHandle) -> ProgressSink {
         Arc::new(move |progress: Progress| {
             if progress.state == OperationState::Running && progress.done > 0 {
                 cancel.store(true, Ordering::SeqCst);
@@ -550,7 +732,7 @@ mod tests {
                 to: to.clone(),
             }),
             sink,
-            flag(),
+            &options(ConflictResolution::Skip),
         )
         .unwrap();
 
@@ -573,25 +755,75 @@ mod tests {
     }
 
     #[test]
-    fn copy_refuses_existing_destination() {
+    fn copy_skips_existing_destination_by_default() {
         let directory = tempdir().unwrap();
         let from = directory.path().join("source.bin");
         let to = directory.path().join("destination.bin");
         fs::write(&from, b"new").unwrap();
         fs::write(&to, b"old").unwrap();
 
-        let error = copy(
+        let inverses = copy(
             &plan_for(Operation::Copy {
                 from,
                 to: to.clone(),
             }),
             noop(),
-            flag(),
+            &ApplyOptions::default(),
         )
-        .unwrap_err();
+        .unwrap();
 
-        assert!(matches!(error, CoreError::AlreadyExists(path) if path == to));
+        assert!(inverses.is_empty());
         assert_eq!(fs::read(to).unwrap(), b"old");
+    }
+
+    #[test]
+    fn copy_overwrites_existing_destination_when_requested() {
+        let directory = tempdir().unwrap();
+        let from = directory.path().join("source.bin");
+        let to = directory.path().join("destination.bin");
+        fs::write(&from, b"new").unwrap();
+        fs::write(&to, b"old").unwrap();
+
+        copy(
+            &plan_for(Operation::Copy {
+                from,
+                to: to.clone(),
+            }),
+            noop(),
+            &options(ConflictResolution::Overwrite),
+        )
+        .unwrap();
+
+        assert_eq!(fs::read(to).unwrap(), b"new");
+    }
+
+    #[test]
+    fn copy_renames_existing_destination_when_requested() {
+        let directory = tempdir().unwrap();
+        let from = directory.path().join("source.txt");
+        let to = directory.path().join("destination.txt");
+        let renamed = directory.path().join("destination (1).txt");
+        fs::write(&from, b"new").unwrap();
+        fs::write(&to, b"old").unwrap();
+
+        let inverses = copy(
+            &plan_for(Operation::Copy {
+                from,
+                to: to.clone(),
+            }),
+            noop(),
+            &options(ConflictResolution::Rename),
+        )
+        .unwrap();
+
+        assert_eq!(fs::read(&to).unwrap(), b"old");
+        assert_eq!(fs::read(&renamed).unwrap(), b"new");
+        assert_eq!(
+            inverses,
+            vec![Operation::Delete {
+                paths: vec![renamed]
+            }]
+        );
     }
 
     #[test]
@@ -613,7 +845,7 @@ mod tests {
                 to: to.clone(),
             }),
             noop(),
-            flag(),
+            &options(ConflictResolution::Skip),
         )
         .unwrap();
 
@@ -643,9 +875,11 @@ mod tests {
         let from = directory.path().join("source.bin");
         let to = directory.path().join("destination.bin");
         fs::write(&from, vec![7u8; 512 * 1024]).unwrap();
-        let cancel = flag();
+        let cancel = handle();
         let events = Arc::new(Mutex::new(Vec::new()));
         let sink = recording_sink(events.clone(), cancel.clone());
+        let mut configuration = options(ConflictResolution::Skip);
+        configuration.cancel = cancel;
 
         let error = copy(
             &plan_for(Operation::Copy {
@@ -653,7 +887,7 @@ mod tests {
                 to: to.clone(),
             }),
             sink,
-            cancel,
+            &configuration,
         )
         .unwrap_err();
 
@@ -680,6 +914,41 @@ mod tests {
     }
 
     #[test]
+    fn copy_honors_every_step_in_order() {
+        let directory = tempdir().unwrap();
+        let first_from = directory.path().join("first.bin");
+        let second_from = directory.path().join("second.bin");
+        let first_to = directory.path().join("first-copy.bin");
+        let second_to = directory.path().join("second-copy.bin");
+        fs::write(&first_from, b"first").unwrap();
+        fs::write(&second_from, b"second").unwrap();
+        let mut plan = plan_for(Operation::Copy {
+            from: first_from,
+            to: first_to.clone(),
+        });
+        plan.steps.push(Operation::Copy {
+            from: second_from,
+            to: second_to.clone(),
+        });
+
+        let inverses = copy(&plan, noop(), &options(ConflictResolution::Skip)).unwrap();
+
+        assert_eq!(fs::read(&first_to).unwrap(), b"first");
+        assert_eq!(fs::read(&second_to).unwrap(), b"second");
+        assert_eq!(
+            inverses,
+            vec![
+                Operation::Delete {
+                    paths: vec![first_to]
+                },
+                Operation::Delete {
+                    paths: vec![second_to]
+                }
+            ]
+        );
+    }
+
+    #[test]
     fn move_renames_source_and_returns_inverse_move() {
         let directory = tempdir().unwrap();
         let from = directory.path().join("source.bin");
@@ -697,7 +966,7 @@ mod tests {
                 to: to.clone(),
             }),
             sink,
-            flag(),
+            &options(ConflictResolution::Skip),
         )
         .unwrap();
 
@@ -719,26 +988,48 @@ mod tests {
     }
 
     #[test]
-    fn move_refuses_existing_destination() {
+    fn move_skips_existing_destination_by_default() {
         let directory = tempdir().unwrap();
         let from = directory.path().join("source.bin");
         let to = directory.path().join("destination.bin");
         fs::write(&from, b"new").unwrap();
         fs::write(&to, b"old").unwrap();
 
-        let error = move_(
+        let inverses = move_(
             &plan_for(Operation::Move {
                 from: from.clone(),
                 to: to.clone(),
             }),
             noop(),
-            flag(),
+            &ApplyOptions::default(),
         )
-        .unwrap_err();
+        .unwrap();
 
-        assert!(matches!(error, CoreError::AlreadyExists(path) if path == to));
+        assert!(inverses.is_empty());
         assert!(from.exists());
         assert_eq!(fs::read(to).unwrap(), b"old");
+    }
+
+    #[test]
+    fn move_overwrites_existing_destination_when_requested() {
+        let directory = tempdir().unwrap();
+        let from = directory.path().join("source.bin");
+        let to = directory.path().join("destination.bin");
+        fs::write(&from, b"new").unwrap();
+        fs::write(&to, b"old").unwrap();
+
+        move_(
+            &plan_for(Operation::Move {
+                from: from.clone(),
+                to: to.clone(),
+            }),
+            noop(),
+            &options(ConflictResolution::Overwrite),
+        )
+        .unwrap();
+
+        assert!(!from.exists());
+        assert_eq!(fs::read(to).unwrap(), b"new");
     }
 
     #[test]
@@ -767,27 +1058,30 @@ mod tests {
     }
 
     #[test]
-    fn copy_reports_conflict_from_plan() {
+    fn operation_rejects_unresolvable_plan_conflict() {
         let directory = tempdir().unwrap();
         let from = directory.path().join("source.bin");
-        let to = directory.path().join("destination.bin");
+        let to = directory.path().join("source.bin/nested.bin");
         fs::write(&from, b"data").unwrap();
         let plan = Plan {
             operation: Operation::Copy {
-                from,
+                from: from.clone(),
                 to: to.clone(),
             },
-            steps: Vec::new(),
-            conflicts: vec![crate::api::Conflict {
+            steps: vec![Operation::Copy {
+                from,
+                to: to.clone(),
+            }],
+            conflicts: vec![Conflict {
                 path: to.clone(),
-                reason: crate::api::ConflictReason::Exists,
+                reason: ConflictReason::DestinationInsideSource,
             }],
         };
 
-        let error = copy(&plan, noop(), flag()).unwrap_err();
+        let error = copy(&plan, noop(), &options(ConflictResolution::Skip)).unwrap_err();
 
         assert!(
-            matches!(error, CoreError::Conflict { path, reason } if path == to && reason == crate::api::ConflictReason::Exists)
+            matches!(error, CoreError::Conflict { path, reason } if path == to && reason == ConflictReason::DestinationInsideSource)
         );
     }
 }

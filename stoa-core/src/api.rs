@@ -1,11 +1,15 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use thiserror::Error;
 
 pub type EntryId = u64;
 pub type UndoToken = u64;
+pub type CancelHandle = Arc<AtomicBool>;
+
+pub const INVALID_UNDO_TOKEN: UndoToken = 0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum EntryKind {
@@ -56,6 +60,7 @@ pub enum OperationKind {
     Move,
     Trash,
     Delete,
+    RestoreFromTrash,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,6 +71,7 @@ pub enum Operation {
     Move { from: PathBuf, to: PathBuf },
     Trash { paths: Vec<PathBuf> },
     Delete { paths: Vec<PathBuf> },
+    RestoreFromTrash { from: PathBuf, to: PathBuf },
 }
 
 impl Operation {
@@ -77,11 +83,35 @@ impl Operation {
             Self::Move { .. } => OperationKind::Move,
             Self::Trash { .. } => OperationKind::Trash,
             Self::Delete { .. } => OperationKind::Delete,
+            Self::RestoreFromTrash { .. } => OperationKind::RestoreFromTrash,
         }
     }
 
     pub fn is_undoable(&self) -> bool {
         !matches!(self, Self::Delete { .. })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ConflictResolution {
+    #[default]
+    Skip,
+    Overwrite,
+    Rename,
+}
+
+#[derive(Clone, Debug)]
+pub struct ApplyOptions {
+    pub resolution: ConflictResolution,
+    pub cancel: CancelHandle,
+}
+
+impl Default for ApplyOptions {
+    fn default() -> Self {
+        Self {
+            resolution: ConflictResolution::Skip,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
     }
 }
 
@@ -170,6 +200,15 @@ pub trait Backend: Send + Sync {
     fn list(&self, path: &Path, options: &ListOptions) -> CoreResult<Vec<Entry>>;
     fn plan(&self, operation: &Operation) -> CoreResult<Plan>;
     fn apply(&self, plan: &Plan, progress: ProgressSink) -> CoreResult<UndoToken>;
+    fn apply_with_options(
+        &self,
+        plan: &Plan,
+        progress: ProgressSink,
+        options: ApplyOptions,
+    ) -> CoreResult<UndoToken> {
+        let _ = options;
+        self.apply(plan, progress)
+    }
     fn undo(&self, token: UndoToken) -> CoreResult<()>;
     fn watch(&self, path: &Path, sink: WatchSink) -> CoreResult<()>;
 }

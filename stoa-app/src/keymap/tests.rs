@@ -57,9 +57,11 @@ version = 1
     )
     .unwrap();
     let effective = Keymap::merged(&Keymap::defaults(), &user);
-    assert_eq!(
-        effective.shortcut_label("stoa::Paste", KeymapContext::Global),
-        Some("Ctrl+C".into())
+    assert!(
+        effective
+            .shortcut_labels("stoa::Paste", KeymapContext::Global)
+            .iter()
+            .any(|label| label.as_ref() == "Ctrl+C")
     );
     assert!(
         effective
@@ -150,9 +152,11 @@ fn reload_tracks_file_changes_and_keeps_last_good_map() {
 
     fs::write(&path, SECOND_KEYMAP).unwrap();
     assert!(keymap.reload_from_path(&path).unwrap());
-    assert_eq!(
-        keymap.shortcut_label("stoa::Paste", KeymapContext::Global),
-        Some("Ctrl+C".into())
+    assert!(
+        keymap
+            .shortcut_labels("stoa::Paste", KeymapContext::Global)
+            .iter()
+            .any(|label| label.as_ref() == "Ctrl+C")
     );
 
     fs::write(&path, "[global]\n\"ctrl-c\" = \"stoa::Missing\"\n").unwrap();
@@ -160,9 +164,11 @@ fn reload_tracks_file_changes_and_keeps_last_good_map() {
         keymap.reload_from_path(&path),
         Err(KeymapError::UnknownAction(_))
     ));
-    assert_eq!(
-        keymap.shortcut_label("stoa::Paste", KeymapContext::Global),
-        Some("Ctrl+C".into())
+    assert!(
+        keymap
+            .shortcut_labels("stoa::Paste", KeymapContext::Global)
+            .iter()
+            .any(|label| label.as_ref() == "Ctrl+C")
     );
 }
 

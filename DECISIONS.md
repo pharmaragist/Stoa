@@ -131,3 +131,7 @@ Still deferred with explicit risk ownership:
 - C6 corrected the non-UTF-8 conflict expectation in `4ef643d` and merged cleanly.
 - The next serialized `stoa-core` run exposed a real implementation bug, not a test bug: `LocalBackend::undo` used default `Skip` resolution, so an external conflict was silently skipped, the undo token was popped, and retry became impossible. `LocalBackend::undo` now returns `CoreError::Conflict` from the first planned conflict before running any inverse and before popping the token. No API change.
 - Serialized `stoa-core` gate after both fixes: **96 tests passed, 0 failed** (56 unit, 4 cancellation, 11 conflicts, 2 cross-device, 3 listing, 4 non-UTF-8, 3 permissions, 4 symlinks, 9 undo, 1 watch). `cargo fmt --all --check` passed again.
+- First serialized full-app gate (`cargo check -p stoa-app --all-targets`) failed with 10 errors and 2 warnings, all localized to isolated app branches:
+  - A5 dialogs: missing `AppContext` import, dialog builder closures returning `()` instead of `Dialog`, `&CoreError` passed where `Into<String>` was required, `ProgressState` deriving `Default` over non-`Default` core `OperationState`, and a `ProgressSink` moved into a loop closure.
+  - A6 status bar: `Backend` trait not in scope in a test.
+- A5 and A6 were re-dispatched for edit-only fixes; a third read-only agent is auditing the Wayland-only feature graph. No agent is allowed to run a compiler command; the supervisor will rerun the gate serially.

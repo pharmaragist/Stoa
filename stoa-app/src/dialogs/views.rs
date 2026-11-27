@@ -18,7 +18,7 @@ use gpui_component::progress::Progress;
 use stoa_core::api::{Conflict, Operation, OperationState};
 
 use crate::dialogs::actions::{CancelRename, ConfirmRename, RENAME_CONTEXT};
-use crate::dialogs::cancel::{CancelOperation, OperationId};
+use crate::dialogs::cancel::{CancelOperation, OperationId, request_cancel};
 use crate::dialogs::state::{
     ConflictAction, ConflictChoiceState, ConflictDecision, DeleteConfirmation, InlineRenameState,
     OperationFailure, ProgressState,
@@ -277,7 +277,7 @@ impl Render for ProgressPanel {
             .when(!snapshot.is_terminal(), |this| {
                 this.child(Button::new("cancel-operation").label("Cancel").on_click(
                     move |_, window, cx| {
-                        canceller.cancel(id);
+                        request_cancel(&canceller.cancel_handle(id));
                         state.lock().unwrap().cancel();
                         window.refresh();
                     },

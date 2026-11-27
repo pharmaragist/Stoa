@@ -1,17 +1,21 @@
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
 
 use stoa_core::api::{
-    Backend, Conflict, ConflictReason, Entry, EntryKind, Operation, OperationState, Plan, Progress,
+    ApplyOptions, Backend, Conflict, ConflictReason, ConflictResolution, CoreResult, Entry,
+    EntryKind, INVALID_UNDO_TOKEN, ListOptions, Operation, OperationState, Plan, Progress,
+    ProgressSink, UndoToken, WatchSink,
 };
 
-use crate::dialogs::cancel::{CancelOperation, CancelRegistry, NoopCancel, OperationId};
-use crate::dialogs::operations::{ApplyOutcome, OperationRunner, progress_sink};
+use crate::dialogs::cancel::{
+    CancelOperation, CancelRegistry, NoopCancel, OperationId, is_cancelled, request_cancel,
+};
+use crate::dialogs::operations::{ApplyOutcome, OperationRunner, progress_sink, resolve_plan};
 use crate::dialogs::state::{
     ConflictAction, ConflictChoiceState, ConflictDecision, DeleteConfirmation, ProgressState,
-    delete_request,
+    delete_request, operation_path,
 };
 
 fn conflict(path: &str) -> Conflict {
@@ -32,6 +36,53 @@ fn entry(path: &str) -> Entry {
         kind: EntryKind::File,
         size: 0,
         modified: 0,
+    }
+}
+
+#[derive(Default)]
+struct RecordingBackend {
+    options: Mutex<Vec<ApplyOptions>>,
+}
+
+impl Backend for RecordingBackend {
+    fn list(&self, _: &Path, _: &ListOptions) -> CoreResult<Vec<Entry>> {
+        Ok(Vec::new())
+    }
+
+    fn plan(&self, operation: &Operation) -> CoreResult<Plan> {
+        Ok(Plan {
+            operation: operation.clone(),
+            steps: vec![operation.clone()],
+            conflicts: Vec::new(),
+        })
+    }
+
+    fn apply(&self, _: &Plan, _: ProgressSink) -> CoreResult<UndoToken> {
+        Ok(INVALID_UNDO_TOKEN)
+    }
+
+    fn apply_with_options(
+        &self,
+        plan: &Plan,
+        progress: ProgressSink,
+        options: ApplyOptions,
+    ) -> CoreResult<UndoToken> {
+        self.options.lock().unwrap().push(options);
+        progress(Progress {
+            state: OperationState::Done,
+            done: 1,
+            total: 1,
+            path: operation_path(&plan.operation),
+        });
+        Ok(INVALID_UNDO_TOKEN)
+    }
+
+    fn undo(&self, _: UndoToken) -> CoreResult<()> {
+        Ok(())
+    }
+
+    fn watch(&self, _: &Path, _: WatchSink) -> CoreResult<()> {
+        Ok(())
     }
 }
 
@@ -120,6 +171,65 @@ fn conflict_state_cancel_leaves_no_decisions() {
     state.cancel();
     assert!(state.cancelled);
     assert_eq!(state.confirm(), None);
+}
+
+#[test]
+fn conflict_actions_map_to_contract_resolutions() {
+    assert_eq!(
+        ConflictAction::Skip.resolution(),
+        ConflictResolution::Skip
+    );
+    assert_eq!(
+        ConflictAction::Overwrite.resolution(),
+        ConflictResolution::Overwrite
+    );
+    assert_eq!(
+        ConflictAction::Rename.resolution(),
+        ConflictResolution::Rename
+    );
+}
+
+#[test]
+fn resolve_plan_skips_and_renames_conflicting_steps() {
+    let first = Operation::Copy {
+        from: PathBuf::from("/source/a"),
+        to: PathBuf::from("/dest/a"),
+    };
+    let second = Operation::Copy {
+        from: PathBuf::from("/source/b"),
+        to: PathBuf::from("/dest/b"),
+    };
+    let plan = Plan {
+        operation: Operation::Move {
+            from: PathBuf::from("/source"),
+            to: PathBuf::from("/dest"),
+        },
+        steps: vec![first, second],
+        conflicts: vec![conflict("/dest/a"), conflict("/dest/b")],
+    };
+    let decisions = vec![
+        ConflictDecision {
+            path: PathBuf::from("/dest/a"),
+            action: ConflictAction::Skip,
+            rename_to: None,
+            apply_to_all: false,
+        },
+        ConflictDecision {
+            path: PathBuf::from("/dest/b"),
+            action: ConflictAction::Rename,
+            rename_to: Some(OsString::from("b-copy")),
+            apply_to_all: false,
+        },
+    ];
+    let resolved = resolve_plan(&plan, &decisions);
+    assert_eq!(
+        resolved.steps,
+        vec![Operation::Copy {
+            from: PathBuf::from("/source/b"),
+            to: PathBuf::from("/dest/b-copy"),
+        }]
+    );
+    assert!(resolved.conflicts.is_empty());
 }
 
 #[test]
@@ -233,6 +343,38 @@ fn backend_conflicts_are_reported_before_apply() {
 }
 
 #[test]
+fn apply_with_decisions_passes_resolution_and_cancel_handle() {
+    let backend = Arc::new(RecordingBackend::default());
+    let canceller = Arc::new(CancelRegistry::default());
+    let runner =
+        OperationRunner::new(backend.clone() as Arc<dyn Backend>, canceller.clone());
+    let id = runner.next_operation_id();
+    let operation = Operation::Copy {
+        from: PathBuf::from("/source/a"),
+        to: PathBuf::from("/dest/a"),
+    };
+    let plan = Plan {
+        operation: operation.clone(),
+        steps: vec![operation],
+        conflicts: Vec::new(),
+    };
+    let decisions = vec![ConflictDecision {
+        path: PathBuf::from("/dest/a"),
+        action: ConflictAction::Overwrite,
+        rename_to: None,
+        apply_to_all: false,
+    }];
+    let sink = Arc::new(|_: Progress| {});
+    runner
+        .apply_with_decisions(id, &plan, &decisions, sink)
+        .expect("apply");
+    let options = backend.options.lock().unwrap();
+    assert_eq!(options.len(), 1);
+    assert_eq!(options[0].resolution, ConflictResolution::Overwrite);
+    assert!(Arc::ptr_eq(&options[0].cancel, &canceller.cancel_handle(id)));
+}
+
+#[test]
 fn rename_collision_is_reported_by_the_backend() {
     let backend = Arc::new(stoa_core::fake::FakeBackend::new());
     backend.seed(vec![entry("/source/a"), entry("/dest/a")]);
@@ -262,7 +404,7 @@ fn cancellation_stops_apply_before_it_starts() {
     let canceller = Arc::new(CancelRegistry::default());
     let runner = OperationRunner::new(backend.clone() as Arc<dyn Backend>, canceller.clone());
     let id = runner.next_operation_id();
-    canceller.cancel(id);
+    canceller.request(id);
     let plan = Plan {
         operation: Operation::CreateFolder {
             path: PathBuf::from("/new"),
@@ -321,5 +463,8 @@ fn progress_sink_updates_shared_progress_state() {
 #[test]
 fn noop_canceller_accepts_requests() {
     let canceller = NoopCancel;
-    canceller.cancel(OperationId(1));
+    let handle = canceller.cancel_handle(OperationId(1));
+    assert!(!is_cancelled(&handle));
+    request_cancel(&handle);
+    assert!(is_cancelled(&handle));
 }

@@ -8,8 +8,10 @@ mod views;
 mod tests;
 
 pub use actions::{CancelRename, ConfirmRename, RENAME_CONTEXT};
-pub use cancel::{CancelOperation, CancelRegistry, NoopCancel, OperationId};
-pub use operations::{ApplyOutcome, OperationRunner, progress_sink};
+pub use cancel::{
+    CancelOperation, CancelRegistry, NoopCancel, OperationId, is_cancelled, request_cancel,
+};
+pub use operations::{ApplyOutcome, OperationRunner, progress_sink, resolve_plan};
 pub use state::{
     ConflictAction, ConflictChoiceState, ConflictDecision, DeleteConfirmation, DeleteRequest,
     InlineRenameState, OperationFailure, ProgressState, delete_request, operation_label,

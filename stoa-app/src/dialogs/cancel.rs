@@ -1,46 +1,64 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use stoa_core::api::CancelHandle;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct OperationId(pub u64);
 
 pub trait CancelOperation: Send + Sync {
-    fn cancel(&self, id: OperationId);
+    fn cancel_handle(&self, id: OperationId) -> CancelHandle;
+}
+
+pub fn request_cancel(handle: &CancelHandle) {
+    handle.store(true, Ordering::SeqCst);
+}
+
+pub fn is_cancelled(handle: &CancelHandle) -> bool {
+    handle.load(Ordering::SeqCst)
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoopCancel;
 
 impl CancelOperation for NoopCancel {
-    fn cancel(&self, _: OperationId) {}
+    fn cancel_handle(&self, _: OperationId) -> CancelHandle {
+        Arc::new(AtomicBool::new(false))
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct CancelRegistry {
-    requested: Mutex<HashMap<OperationId, bool>>,
+    handles: Mutex<HashMap<OperationId, CancelHandle>>,
 }
 
 impl CancelRegistry {
+    pub fn handle(&self, id: OperationId) -> CancelHandle {
+        self.handles
+            .lock()
+            .unwrap()
+            .entry(id)
+            .or_insert_with(|| Arc::new(AtomicBool::new(false)))
+            .clone()
+    }
+
     pub fn request(&self, id: OperationId) {
-        self.requested.lock().unwrap().insert(id, true);
+        request_cancel(&self.handle(id));
     }
 
     pub fn is_requested(&self, id: OperationId) -> bool {
-        self.requested
-            .lock()
-            .unwrap()
-            .get(&id)
-            .copied()
-            .unwrap_or(false)
+        is_cancelled(&self.handle(id))
     }
 
     pub fn clear(&self, id: OperationId) {
-        self.requested.lock().unwrap().remove(&id);
+        self.handles.lock().unwrap().remove(&id);
     }
 }
 
 impl CancelOperation for CancelRegistry {
-    fn cancel(&self, id: OperationId) {
-        self.request(id);
+    fn cancel_handle(&self, id: OperationId) -> CancelHandle {
+        self.handle(id)
     }
 }

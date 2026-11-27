@@ -2,7 +2,9 @@ use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use stoa_core::api::{Conflict, ConflictReason, CoreError, Operation, OperationState, Progress};
+use stoa_core::api::{
+    Conflict, ConflictReason, ConflictResolution, CoreError, Operation, OperationState, Progress,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ConflictAction {
@@ -18,6 +20,14 @@ impl ConflictAction {
             Self::Skip => "Skip",
             Self::Overwrite => "Overwrite",
             Self::Rename => "Rename",
+        }
+    }
+
+    pub fn resolution(self) -> ConflictResolution {
+        match self {
+            Self::Skip => ConflictResolution::Skip,
+            Self::Overwrite => ConflictResolution::Overwrite,
+            Self::Rename => ConflictResolution::Rename,
         }
     }
 }
@@ -276,6 +286,7 @@ pub fn operation_label(operation: &Operation) -> String {
         Operation::Move { .. } => "Move".to_owned(),
         Operation::Trash { .. } => "Move to trash".to_owned(),
         Operation::Delete { .. } => "Delete permanently".to_owned(),
+        Operation::RestoreFromTrash { .. } => "Restore from trash".to_owned(),
     }
 }
 
@@ -284,7 +295,8 @@ pub fn operation_path(operation: &Operation) -> Option<PathBuf> {
         Operation::CreateFolder { path }
         | Operation::Rename { to: path, .. }
         | Operation::Copy { to: path, .. }
-        | Operation::Move { to: path, .. } => Some(path.clone()),
+        | Operation::Move { to: path, .. }
+        | Operation::RestoreFromTrash { to: path, .. } => Some(path.clone()),
         Operation::Trash { paths } | Operation::Delete { paths } => paths.first().cloned(),
     }
 }

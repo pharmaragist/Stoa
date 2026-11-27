@@ -1,14 +1,15 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 
 use stoa_core::api::{
-    Backend, CoreError, Operation, OperationState, Plan, Progress, ProgressSink, UndoToken,
+    ApplyOptions, Backend, ConflictResolution, CoreError, Operation, OperationState, Plan, Progress,
+    ProgressSink, UndoToken,
 };
 
-use crate::dialogs::cancel::{CancelOperation, NoopCancel, OperationId};
-use crate::dialogs::state::{OperationFailure, operation_path};
+use crate::dialogs::cancel::{CancelOperation, NoopCancel, OperationId, is_cancelled};
+use crate::dialogs::state::{ConflictAction, ConflictDecision, OperationFailure, operation_path};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApplyOutcome {
@@ -37,7 +38,7 @@ impl OperationRunner {
     }
 
     pub fn next_operation_id(&self) -> OperationId {
-        OperationId(self.next_id.fetch_add(1, Ordering::Relaxed))
+        OperationId(self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
     }
 
     pub fn plan(&self, operation: &Operation) -> Result<Plan, OperationFailure> {
@@ -52,15 +53,32 @@ impl OperationRunner {
         plan: &Plan,
         sink: ProgressSink,
     ) -> Result<ApplyOutcome, OperationFailure> {
-        if let Some(conflict) = plan.conflicts.first() {
+        self.apply_with_decisions(id, plan, &[], sink)
+    }
+
+    pub fn apply_with_decisions(
+        &self,
+        id: OperationId,
+        plan: &Plan,
+        decisions: &[ConflictDecision],
+        sink: ProgressSink,
+    ) -> Result<ApplyOutcome, OperationFailure> {
+        let unresolved = plan.conflicts.iter().find(|conflict| {
+            !decisions
+                .iter()
+                .any(|decision| decision.apply_to_all || decision.path == conflict.path)
+        });
+        if let Some(conflict) = unresolved {
             return Err(OperationFailure::from_conflict(
                 &plan.operation,
                 &conflict.reason,
                 &conflict.path,
             ));
         }
-        let total = plan.steps.len().max(1) as u64;
-        if self.canceller.is_requested(id) {
+        let resolved = resolve_plan(plan, decisions);
+        let total = resolved.steps.len().max(1) as u64;
+        let cancel = self.canceller.cancel_handle(id);
+        if is_cancelled(&cancel) {
             sink(Progress {
                 state: OperationState::Cancelled,
                 done: 0,
@@ -70,8 +88,8 @@ impl OperationRunner {
             return Ok(ApplyOutcome::Cancelled);
         }
         let mut tokens = Vec::new();
-        for (index, step) in plan.steps.iter().enumerate() {
-            if self.canceller.is_requested(id) {
+        for (index, step) in resolved.steps.iter().enumerate() {
+            if is_cancelled(&cancel) {
                 sink(Progress {
                     state: OperationState::Cancelled,
                     done: index as u64,
@@ -100,7 +118,14 @@ impl OperationRunner {
                 steps: vec![step.clone()],
                 conflicts: Vec::new(),
             };
-            match self.backend.apply(&step_plan, wrapped.clone()) {
+            let options = ApplyOptions {
+                resolution: resolution_for(step, decisions),
+                cancel: cancel.clone(),
+            };
+            match self
+                .backend
+                .apply_with_options(&step_plan, wrapped, options)
+            {
                 Ok(token) => tokens.push(token),
                 Err(CoreError::Cancelled) => {
                     sink(Progress {
@@ -153,6 +178,81 @@ impl OperationRunner {
             }
         }
         Ok(())
+    }
+}
+
+pub fn resolve_plan(plan: &Plan, decisions: &[ConflictDecision]) -> Plan {
+    let steps = plan
+        .steps
+        .iter()
+        .filter_map(|step| {
+            let destination = operation_path(step);
+            let decision = decisions
+                .iter()
+                .find(|decision| destination.as_ref() == Some(&decision.path));
+            match decision {
+                Some(decision) if decision.action == ConflictAction::Skip => None,
+                Some(decision) if decision.action == ConflictAction::Rename => {
+                    let name = decision.rename_to.clone().unwrap_or_default();
+                    Some(with_destination(step, decision.path.with_file_name(name)))
+                }
+                _ => Some(step.clone()),
+            }
+        })
+        .collect();
+    Plan {
+        operation: plan.operation.clone(),
+        steps,
+        conflicts: Vec::new(),
+    }
+}
+
+fn resolution_for(step: &Operation, decisions: &[ConflictDecision]) -> ConflictResolution {
+    let destination = operation_path(step);
+    decisions
+        .iter()
+        .find(|decision| destination.as_ref() == Some(&decision.path))
+        .map(|decision| decision.action.resolution())
+        .unwrap_or_default()
+}
+
+fn with_destination(operation: &Operation, to: PathBuf) -> Operation {
+    match operation {
+        Operation::CreateFolder { .. } => Operation::CreateFolder { path: to },
+        Operation::Rename { from, .. } => Operation::Rename {
+            from: from.clone(),
+            to,
+        },
+        Operation::Copy { from, .. } => Operation::Copy {
+            from: from.clone(),
+            to,
+        },
+        Operation::Move { from, .. } => Operation::Move {
+            from: from.clone(),
+            to,
+        },
+        Operation::RestoreFromTrash { from, .. } => Operation::RestoreFromTrash {
+            from: from.clone(),
+            to,
+        },
+        Operation::Trash { paths } => {
+            let mut paths = paths.clone();
+            if let Some(first) = paths.first_mut() {
+                *first = to;
+            } else {
+                paths.push(to);
+            }
+            Operation::Trash { paths }
+        }
+        Operation::Delete { paths } => {
+            let mut paths = paths.clone();
+            if let Some(first) = paths.first_mut() {
+                *first = to;
+            } else {
+                paths.push(to);
+            }
+            Operation::Delete { paths }
+        }
     }
 }
 

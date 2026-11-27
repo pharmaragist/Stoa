@@ -49,8 +49,9 @@ fn track(pending: &mut HashMap<PathBuf, ChangeKind>, path: PathBuf, kind: Change
     }
 }
 
-fn record(pending: &mut HashMap<PathBuf, ChangeKind>, event: Event) {
+fn record(pending: &mut HashMap<PathBuf, ChangeKind>, event: Event) -> bool {
     let paths = event.paths;
+    let relevant = !matches!(&event.kind, EventKind::Access(_) | EventKind::Other);
     match event.kind {
         EventKind::Create(_) => {
             for path in paths {
@@ -90,6 +91,7 @@ fn record(pending: &mut HashMap<PathBuf, ChangeKind>, event: Event) {
         }
         EventKind::Access(_) | EventKind::Other => {}
     }
+    relevant
 }
 
 fn flush(pending: &mut HashMap<PathBuf, ChangeKind>, sink: &WatchSink) {
@@ -132,8 +134,7 @@ fn run(_watcher: RecommendedWatcher, receiver: Receiver<Signal>, sink: WatchSink
             Ok(Signal::Stop) => break,
             Ok(Signal::Event(Ok(event))) => {
                 let received_at = Instant::now();
-                record(&mut pending, event);
-                if !pending.is_empty() {
+                if record(&mut pending, event) {
                     first_at.get_or_insert(received_at);
                     last_at = Some(received_at);
                 }

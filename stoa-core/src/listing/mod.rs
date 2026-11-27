@@ -63,13 +63,20 @@ fn folder_rank(kind: EntryKind) -> u8 {
     if kind == EntryKind::Directory { 0 } else { 1 }
 }
 
-struct NameKey<'a> {
+struct SortFields<'a> {
     folder: u8,
     name: &'a OsStr,
     path: &'a Path,
+    kind: EntryKind,
+    size: u64,
+    modified: i64,
 }
 
-fn compare_name_parts(a: NameKey<'_>, b: NameKey<'_>, direction: SortDirection) -> Ordering {
+fn compare_name_parts(
+    a: &SortFields<'_>,
+    b: &SortFields<'_>,
+    direction: SortDirection,
+) -> Ordering {
     a.folder
         .cmp(&b.folder)
         .then_with(|| {
@@ -88,43 +95,53 @@ fn compare_name_parts(a: NameKey<'_>, b: NameKey<'_>, direction: SortDirection) 
         })
 }
 
-fn compare_entries(a: &Entry, b: &Entry, options: &ListOptions) -> Ordering {
-    match options.sort_key {
-        SortKey::Name => compare_name_parts(
-            NameKey {
-                folder: folder_rank(a.kind),
-                name: &a.name,
-                path: &a.path,
-            },
-            NameKey {
-                folder: folder_rank(b.kind),
-                name: &b.name,
-                path: &b.path,
-            },
-            options.sort_direction,
-        ),
-        _ => folder_rank(a.kind)
-            .cmp(&folder_rank(b.kind))
-            .then_with(|| {
-                let key_order = match options.sort_key {
-                    SortKey::Name => unreachable!(),
-                    SortKey::Size => a.size.cmp(&b.size),
-                    SortKey::Modified => a.modified.cmp(&b.modified),
-                    SortKey::Kind => a.kind.cmp(&b.kind),
-                };
-                match options.sort_direction {
-                    SortDirection::Ascending => key_order,
-                    SortDirection::Descending => key_order.reverse(),
-                }
-            })
-            .then_with(|| a.name.as_bytes().cmp(b.name.as_bytes()))
-            .then_with(|| {
-                a.path
-                    .as_os_str()
-                    .as_bytes()
-                    .cmp(b.path.as_os_str().as_bytes())
-            }),
+fn compare_fields(a: &SortFields<'_>, b: &SortFields<'_>, options: &ListOptions) -> Ordering {
+    if options.sort_key == SortKey::Name {
+        return compare_name_parts(a, b, options.sort_direction);
     }
+    a.folder
+        .cmp(&b.folder)
+        .then_with(|| {
+            let key_order = match options.sort_key {
+                SortKey::Name => unreachable!(),
+                SortKey::Size => a.size.cmp(&b.size),
+                SortKey::Modified => a.modified.cmp(&b.modified),
+                SortKey::Kind => a.kind.cmp(&b.kind),
+            };
+            match options.sort_direction {
+                SortDirection::Ascending => key_order,
+                SortDirection::Descending => key_order.reverse(),
+            }
+        })
+        .then_with(|| a.name.as_bytes().cmp(b.name.as_bytes()))
+        .then_with(|| {
+            a.path
+                .as_os_str()
+                .as_bytes()
+                .cmp(b.path.as_os_str().as_bytes())
+        })
+}
+
+fn compare_entries(a: &Entry, b: &Entry, options: &ListOptions) -> Ordering {
+    compare_fields(
+        &SortFields {
+            folder: folder_rank(a.kind),
+            name: &a.name,
+            path: &a.path,
+            kind: a.kind,
+            size: a.size,
+            modified: a.modified,
+        },
+        &SortFields {
+            folder: folder_rank(b.kind),
+            name: &b.name,
+            path: &b.path,
+            kind: b.kind,
+            size: b.size,
+            modified: b.modified,
+        },
+        options,
+    )
 }
 
 pub fn list(path: &Path, options: &ListOptions) -> CoreResult<Vec<Entry>> {
@@ -150,26 +167,26 @@ pub fn list(path: &Path, options: &ListOptions) -> CoreResult<Vec<Entry>> {
     Ok(entries)
 }
 
-struct EntryKey {
+struct WindowKey {
     name: OsString,
     path: PathBuf,
     kind: EntryKind,
+    size: u64,
+    modified: i64,
+    metadata: Option<std::fs::Metadata>,
 }
 
-fn compare_keys(a: &EntryKey, b: &EntryKey, direction: SortDirection) -> Ordering {
-    compare_name_parts(
-        NameKey {
-            folder: folder_rank(a.kind),
-            name: &a.name,
-            path: &a.path,
-        },
-        NameKey {
-            folder: folder_rank(b.kind),
-            name: &b.name,
-            path: &b.path,
-        },
-        direction,
-    )
+impl WindowKey {
+    fn fields(&self) -> SortFields<'_> {
+        SortFields {
+            folder: folder_rank(self.kind),
+            name: &self.name,
+            path: &self.path,
+            kind: self.kind,
+            size: self.size,
+            modified: self.modified,
+        }
+    }
 }
 
 pub fn list_window(
@@ -178,17 +195,13 @@ pub fn list_window(
     offset: usize,
     limit: usize,
 ) -> CoreResult<Vec<Entry>> {
-    if options.sort_key != SortKey::Name {
-        let entries = list(path, options)?;
-        return Ok(entries.into_iter().skip(offset).take(limit).collect());
-    }
-
     let directory =
         std::fs::read_dir(path).map_err(|error| crate::error::classify_io(path, error))?;
     if limit == 0 {
         return Ok(Vec::new());
     }
 
+    let needs_metadata = matches!(options.sort_key, SortKey::Size | SortKey::Modified);
     let mut keys = Vec::new();
     for item in directory {
         let item = item.map_err(|error| crate::error::classify_io(path, error))?;
@@ -198,25 +211,45 @@ pub fn list_window(
         }
 
         let entry_path: PathBuf = item.path();
-        let kind = match item.file_type() {
-            Ok(file_type) => kind_from_file_type(file_type),
-            Err(_) => match metadata_for(&entry_path)? {
-                Some(metadata) => kind_for(&metadata),
-                None => continue,
-            },
+        let (kind, size, modified, metadata) = if needs_metadata {
+            let Some(metadata) = metadata_for(&entry_path)? else {
+                continue;
+            };
+            (
+                kind_for(&metadata),
+                metadata.len(),
+                modified_seconds(&metadata),
+                Some(metadata),
+            )
+        } else {
+            let kind = match item.file_type() {
+                Ok(file_type) => kind_from_file_type(file_type),
+                Err(_) => match metadata_for(&entry_path)? {
+                    Some(metadata) => kind_for(&metadata),
+                    None => continue,
+                },
+            };
+            (kind, 0, 0, None)
         };
-        keys.push(EntryKey {
+        keys.push(WindowKey {
             name,
             path: entry_path,
             kind,
+            size,
+            modified,
+            metadata,
         });
     }
 
-    keys.sort_by(|a, b| compare_keys(a, b, options.sort_direction));
+    keys.sort_by(|a, b| compare_fields(&a.fields(), &b.fields(), options));
     let mut entries = Vec::new();
     for key in keys.into_iter().skip(offset).take(limit) {
-        let Some(metadata) = metadata_for(&key.path)? else {
-            continue;
+        let metadata = match key.metadata {
+            Some(metadata) => metadata,
+            None => match metadata_for(&key.path)? {
+                Some(metadata) => metadata,
+                None => continue,
+            },
         };
         entries.push(make_entry(key.name, key.path, &metadata));
     }

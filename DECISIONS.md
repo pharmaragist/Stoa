@@ -1,0 +1,58 @@
+# Stoa — Supervisor decision record
+
+## 2026-11-27 — M0 clipboard (S3 / `spike/clipboard`, `1a8cb09`)
+
+**Verdict: go with workarounds.**
+
+- `arboard` with `wayland-data-control` writes and reads `text/uri-list`. Verified both directions against an independent Wayland peer using `wl-copy` / `wl-paste`.
+- Keep the pinned `arboard` decision. Its transitive `x11rb` is pure Rust and adds no X11 linkage or headers, so it does not violate the Wayland-only constraint as written.
+- Before M1, paste parsing must not rely on `arboard::Get::file_list`: it drops non-UTF-8 paths and paths that fail `canonicalize()`. Parse raw `text/uri-list` with `wl-clipboard-rs`, percent-decode to `OsString`, and operate on exact paths.
+- Clipboard ownership must be held by the long-lived app process, or by `SetExtLinux::wait()` for a helper. A short-lived writer loses ownership.
+- Literal Dolphin-to-Stoa and Stoa-to-Dolphin copy/paste remains unverified: Dolphin is not installed in the spike environment. The MIME contract is verified; end-to-end interop must be repeated on a KDE machine during integration.
+- Drag and drop is informational only and unverified. Wayland DND uses `wl_data_source` / `wl_data_offer`, not the clipboard path; recorded steps in `spikes/clipboard/DRAG_AND_DROP.md` will be used during integration.
+- Runtime libs for the spike binary: `libgcc_s.so.1`, `libc.so.6`, `ld-linux-x86-64.so.2` (max `GLIBC_2.39`), no X11/Wayland/EGL/fontconfig/dbus linkage. The full GPUI runtime-library measurement still belongs to S1.
+- No `stoa-core::api` contract change requested. Branch stays unmerged until the M0 decision pass.
+
+## 2026-11-27 — M3 token source
+
+- The user-pointed path is `/home/pharmaracist/.config/matugen/templates/applications` (plural). A2 must model token role names on matugen's `colors.<role>.default.hex` vocabulary as used in `luciole.toml`, `zed.json`, and `opencode.json`.
+- Noon's `Colors.m3.*` names (`m3surface`, `m3onSurfaceVariant`, `m3secondaryContainer`, etc.) are a vocabulary reference only. Noon's QML `AGENTS.md` does not apply to Stoa's Rust code.
+- Use matugen role names DIRECTLY, exactly as in `luciole.toml`, in Rust token structs and any TOML/JSON token file: `primary`, `on_primary`, `primary_container`, `on_primary_container`, `secondary`, `on_secondary`, `secondary_container`, `on_secondary_container`, `tertiary`, `on_tertiary`, `tertiary_container`, `on_tertiary_container`, `error`, `on_error`, `error_container`, `on_error_container`, `surface`, `on_surface`, `on_surface_variant`, `surface_container_low`, `surface_container`, `surface_container_high`, `surface_container_highest`, `outline_variant`, `shadow`, `scrim`, `hover`, `on_hover`.
+- No aliases such as `m3surface` or `primaryColor`. Extra roles must use the same matugen snake_case naming and be documented in A2's handoff. Raw color literals remain confined to the theme module.
+
+## 2026-11-27 — Agent build discipline
+
+- No speculative builds. Subagents may run `cargo build/check/clippy/fmt/test` only to validate a concrete change they just made or an explicit gate in their brief.
+- Prefer targeted `-p <crate>` commands and filtered tests over repeated workspace-wide runs.
+- Explicit release-build gates remain allowed: S1 frame-time measurement and C7 perf harness.
+
+## 2026-11-27 — Q1 review and contract v2
+
+Q1 reviewed HEAD `772c628` read-only. `cargo fmt --all --check` passed; workspace Clippy was **unverified** because the environment hit disk quota while writing rmeta, with no code diagnostics emitted. No build retry per build-discipline rule.
+
+Accepted contract v2 changes, announced to all affected agents:
+- `INVALID_UNDO_TOKEN = 0`; undo is LIFO-only, stale tokens return `CoreError::Invalid`, and the token is removed only after all reversal steps succeed.
+- `CancelHandle` plus `ApplyOptions { resolution, cancel }` and additive `Backend::apply_with_options`; `ConflictResolution` covers skip/overwrite/rename for A5.
+- `Operation::RestoreFromTrash { from, to }` for faithful trash undo; `OperationKind::RestoreFromTrash` added.
+- `Plan.steps` are the ordered executable steps; C2/C3 must honor them rather than only `plan.operation`.
+- `LocalBackend` keeps a `Vec<WatchGuard>` so a second watch does not drop the first.
+- `FakeBackend` no longer emits progress while holding its entries mutex, emits `SameFile`, and preserves undo tokens across failed reversal.
+
+Still deferred with explicit risk ownership:
+- `Change` has no old path for renames; C1 must coalesce by current path and record any rename semantics in its handoff.
+- `CoreError::Io` remains pathless by construction; `error::classify_io` must be used everywhere.
+- Preflight guarantees that undo failure changes nothing remain best-effort until C4/C6 prove behavior on the matrix.
+- M0 gates still require S1/S2 handoffs; S3 is recorded as go-with-workarounds.
+
+## 2026-11-27 — C5 merged
+
+- `core-planning-errors` merged fast-forward as `f9773cb` after contract v2 adaptation; only `stoa-core/src/error.rs` and `stoa-core/src/plan/mod.rs` changed.
+- C5's own validation: 15 tests passed, fmt clean, Clippy clean with `-D warnings`.
+- Supervisor gate rerun was blocked by **disk full** (`No space left on device`) while rebuilding dependencies, not by code. The main `target/` was removed to recover space; no retry per build-discipline rule. Workspace Clippy remains unverified for environmental reasons.
+
+## 2026-11-27 — C2 merged
+
+- `core-copy-move` merged cleanly; only `stoa-core/src/ops/copy_move.rs` changed relative to main.
+- C2 validation: 13 tests passed, fmt clean, Clippy clean with `-D warnings`; used a separate target dir because the shared disk hit quota.
+- Delivers temp-then-rename copy with blake3 verification, recursive symlink-safe copy, cross-device rejection, ordered `Plan.steps`, Skip/Overwrite/Rename resolution, cancellation cleanup, byte-count progress, and inverse operations.
+- No contract or seam changes requested.

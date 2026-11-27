@@ -26,6 +26,11 @@ impl UndoStack {
         token
     }
 
+    pub fn peek(&self, token: UndoToken) -> CoreResult<Vec<Operation>> {
+        let _ = token;
+        todo!()
+    }
+
     pub fn pop(&mut self, token: UndoToken) -> CoreResult<Vec<Operation>> {
         if self.entries.last().map(|(last, _)| *last) != Some(token) {
             return Err(CoreError::Invalid("stale undo token".into()));

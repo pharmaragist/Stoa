@@ -3,7 +3,9 @@ use std::time::{Duration, Instant};
 
 use stoa_core::api::{CoreResult, Entry, EntryId, ListOptions};
 
-use super::{Debounce, filter_and_order, filter_entries, order_entries};
+use super::matching::filter_entries;
+use super::ordering::order_entries;
+use super::{Debounce, filter_and_order};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SelectionSnapshot {

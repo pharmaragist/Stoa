@@ -104,7 +104,7 @@ pub fn resolve_location(
     home: Option<&Path>,
 ) -> Option<PathBuf> {
     let trimmed = trim_input(input.as_ref());
-    let trimmed = trimmed.as_ref();
+    let trimmed: &OsStr = trimmed.as_ref();
     if trimmed.is_empty() {
         return Some(base.to_path_buf());
     }

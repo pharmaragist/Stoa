@@ -138,7 +138,7 @@ macro_rules! color_roles {
         }
 
         impl ColorRoles {
-            fn light() -> Self {
+            pub(crate) fn light() -> Self {
                 Self {
                     primary: color(hex::LIGHT_PRIMARY),
                     on_primary: color(hex::LIGHT_ON_PRIMARY),
@@ -171,7 +171,7 @@ macro_rules! color_roles {
                 }
             }
 
-            fn dark() -> Self {
+            pub(crate) fn dark() -> Self {
                 Self {
                     primary: color(hex::DARK_PRIMARY),
                     on_primary: color(hex::DARK_ON_PRIMARY),

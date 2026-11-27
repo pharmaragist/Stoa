@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, Subscription, Task, Window, div,
+    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, Window,
+    div,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::input::{Escape, Input, InputEvent, InputState};

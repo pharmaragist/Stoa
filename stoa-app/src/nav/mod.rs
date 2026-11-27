@@ -11,5 +11,3 @@ pub use history::History;
 pub use location::{LocationBar, resolve_location};
 pub use state::{NavController, NavEvent, NavSource};
 pub use view::NavBar;
-
-pub(crate) use crate::actions::GoToParent as GoParent;

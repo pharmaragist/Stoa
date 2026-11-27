@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, ClickEvent, Context, Entity, FocusHandle, Focusable as _, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, Styled as _, Window, div,
+    Action, App, AppContext as _, ClickEvent, Context, Entity, FocusHandle, Focusable as _,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _, Window, div,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::FocusTrapElement as _;
@@ -32,6 +32,14 @@ use crate::dialogs::state::{
 
 fn lossy_name(value: &impl AsRef<OsStr>) -> String {
     value.as_ref().to_string_lossy().into_owned()
+}
+
+fn action_listener<A, F>(handler: Rc<F>) -> impl Fn(&A, &mut Window, &mut App) + 'static
+where
+    A: Action,
+    F: Fn(&A, &mut Window, &mut App) + 'static,
+{
+    move |action, window, cx| handler(action, window, cx)
 }
 
 pub fn open_conflict_dialog(
@@ -156,13 +164,13 @@ pub fn open_conflict_dialog(
                     .id("conflict-dialog-content")
                     .track_focus(&scope_focus)
                     .key_context(DIALOG_CONTEXT)
-                    .on_action(on_confirm.clone())
-                    .on_action(on_cancel.clone())
-                    .on_action(on_cancel_operation.clone())
-                    .on_action(on_skip.clone())
-                    .on_action(on_overwrite.clone())
-                    .on_action(on_rename.clone())
-                    .on_action(on_apply_to_all.clone())
+                    .on_action(action_listener(on_confirm.clone()))
+                    .on_action(action_listener(on_cancel.clone()))
+                    .on_action(action_listener(on_cancel_operation.clone()))
+                    .on_action(action_listener(on_skip.clone()))
+                    .on_action(action_listener(on_overwrite.clone()))
+                    .on_action(action_listener(on_rename.clone()))
+                    .on_action(action_listener(on_apply_to_all.clone()))
                     .child(div().child(match current {
                         Some(conflict) => {
                             format!("{}: {:?}", conflict.path.to_string_lossy(), conflict.reason)
@@ -188,13 +196,13 @@ pub fn open_conflict_dialog(
                 div()
                     .id("conflict-dialog-footer")
                     .key_context(DIALOG_CONTEXT)
-                    .on_action(on_confirm.clone())
-                    .on_action(on_cancel.clone())
-                    .on_action(on_cancel_operation.clone())
-                    .on_action(on_skip.clone())
-                    .on_action(on_overwrite.clone())
-                    .on_action(on_rename.clone())
-                    .on_action(on_apply_to_all.clone())
+                    .on_action(action_listener(on_confirm.clone()))
+                    .on_action(action_listener(on_cancel.clone()))
+                    .on_action(action_listener(on_cancel_operation.clone()))
+                    .on_action(action_listener(on_skip.clone()))
+                    .on_action(action_listener(on_overwrite.clone()))
+                    .on_action(action_listener(on_rename.clone()))
+                    .on_action(action_listener(on_apply_to_all.clone()))
                     .child(
                         DialogFooter::new()
                             .child(
@@ -227,11 +235,14 @@ pub fn open_conflict_dialog(
                                     .when(action == ConflictAction::Rename, |button| {
                                         button.with_variant(ButtonVariant::Primary)
                                     })
-                                    .on_click(move |_, window, cx| {
-                                        select_rename.update(cx, |current, _| {
-                                            current.set_action(ConflictAction::Rename)
-                                        });
-                                        input.focus_handle(cx).focus(window, cx);
+                                    .on_click({
+                                        let focus_input = input.clone();
+                                        move |_, window, cx| {
+                                            select_rename.update(cx, |current, _| {
+                                                current.set_action(ConflictAction::Rename)
+                                            });
+                                            focus_input.focus_handle(cx).focus(window, cx);
+                                        }
                                     }),
                             )
                             .child(
@@ -337,8 +348,8 @@ pub fn open_delete_confirmation(
                     .id("delete-confirmation-content")
                     .track_focus(&scope_focus)
                     .key_context(DIALOG_CONTEXT)
-                    .on_action(on_confirm.clone())
-                    .on_action(on_cancel.clone())
+                    .on_action(action_listener(on_confirm.clone()))
+                    .on_action(action_listener(on_cancel.clone()))
                     .child(format!("Permanently delete {count} item(s):"))
                     .children(lines.into_iter().map(|line| div().child(line))),
             )
@@ -346,8 +357,8 @@ pub fn open_delete_confirmation(
                 div()
                     .id("delete-confirmation-footer")
                     .key_context(DIALOG_CONTEXT)
-                    .on_action(on_confirm.clone())
-                    .on_action(on_cancel.clone())
+                    .on_action(action_listener(on_confirm.clone()))
+                    .on_action(action_listener(on_cancel.clone()))
                     .child(
                         DialogFooter::new()
                             .child(
@@ -409,16 +420,16 @@ pub fn open_error_dialog(window: &mut Window, cx: &mut App, failure: OperationFa
                     .id("error-dialog-content")
                     .track_focus(&scope_focus)
                     .key_context(DIALOG_CONTEXT)
-                    .on_action(on_confirm.clone())
-                    .on_action(on_cancel.clone())
+                    .on_action(action_listener(on_confirm.clone()))
+                    .on_action(action_listener(on_cancel.clone()))
                     .child(failure.to_string()),
             )
             .footer(
                 div()
                     .id("error-dialog-footer")
                     .key_context(DIALOG_CONTEXT)
-                    .on_action(on_confirm.clone())
-                    .on_action(on_cancel.clone())
+                    .on_action(action_listener(on_confirm.clone()))
+                    .on_action(action_listener(on_cancel.clone()))
                     .child(
                         DialogFooter::new().child(
                             Button::new("error-close")

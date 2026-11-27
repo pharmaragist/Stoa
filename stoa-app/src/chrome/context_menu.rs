@@ -247,7 +247,7 @@ pub fn menu_entries(shortcuts: &dyn ShortcutProvider) -> Vec<MenuEntry> {
 }
 
 pub fn with_context_menu<E>(
-    element: E,
+    mut element: E,
     bindings: ContextMenuBindings,
 ) -> ContextMenu<gpui::Stateful<E>>
 where

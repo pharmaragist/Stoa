@@ -595,7 +595,7 @@ mod tests {
     fn non_utf8_selection_survives_sort_refresh_and_rename() {
         use std::os::unix::ffi::OsStringExt;
 
-        let raw = OsString::from_vec(vec![b'z', 0xff, b'.txt']);
+        let raw = OsString::from_vec(vec![b'z', 0xff, b'.', b't', b'x', b't']);
         let plain = entry(1, "a.txt", EntryKind::File, 10, 10);
         let odd = Entry {
             id: 2,
@@ -636,7 +636,7 @@ mod tests {
             entries[1].path.as_os_str().as_encoded_bytes()
         );
 
-        let renamed = OsString::from_vec(vec![b'y', 0xfe, b'.txt']);
+        let renamed = OsString::from_vec(vec![b'y', 0xfe, b'.', b't', b'x', b't']);
         let mut renamed_entries = refreshed.clone();
         renamed_entries[1].name = renamed.clone();
         renamed_entries[1].path = PathBuf::from("/root").join(&renamed);

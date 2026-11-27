@@ -1,0 +1,51 @@
+version = 1
+
+[global]
+"ctrl-c" = "stoa::Copy"
+"ctrl-x" = "stoa::Cut"
+"ctrl-v" = "stoa::Paste"
+"ctrl-z" = "stoa::Undo"
+"ctrl-a" = "stoa::SelectAll"
+"ctrl-l" = "stoa::OpenLocation"
+"ctrl-f" = "stoa::StartFilter"
+"ctrl-h" = "stoa::ToggleHidden"
+"ctrl-shift-n" = "stoa::CreateFolder"
+"ctrl-shift-1" = "stoa::SortByName"
+"ctrl-shift-2" = "stoa::SortBySize"
+"ctrl-shift-3" = "stoa::SortByDate"
+"ctrl-shift-4" = "stoa::SortByType"
+"ctrl-shift-s" = "stoa::ToggleSortDirection"
+"f2" = "stoa::Rename"
+"delete" = "stoa::Trash"
+"shift-delete" = "stoa::DeletePermanently"
+"alt-up" = "stoa::GoToParent"
+"alt-left" = "stoa::GoBack"
+"alt-right" = "stoa::GoForward"
+"shift-f10" = "stoa::ShowContextMenu"
+
+[list]
+"enter" = "stoa::Open"
+"backspace" = "stoa::GoToParent"
+"j" = "stoa::MoveDown"
+"down" = "stoa::MoveDown"
+"k" = "stoa::MoveUp"
+"up" = "stoa::MoveUp"
+"h" = "stoa::GoToParent"
+"left" = "stoa::MoveLeft"
+"l" = "stoa::Open"
+"right" = "stoa::MoveRight"
+"shift-up" = "stoa::ExtendSelectionUp"
+"shift-down" = "stoa::ExtendSelectionDown"
+"space" = "stoa::TogglePreview"
+
+[search]
+"enter" = "stoa::ApplyFilter"
+"escape" = "stoa::ClearFilter"
+
+[location]
+"enter" = "stoa::ConfirmLocation"
+"escape" = "stoa::CancelLocation"
+
+[dialog]
+"enter" = "stoa::Confirm"
+"escape" = "stoa::Cancel"

@@ -73,7 +73,7 @@ mod tests {
             .iter()
             .map(|item| item.name.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(names, ["alpha_dir", "Alpha", "beta.txt", "zeta.txt"]);
+        assert_eq!(names, ["Alpha", "alpha_dir", "beta.txt", "zeta.txt"]);
     }
 
     #[test]

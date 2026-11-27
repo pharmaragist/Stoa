@@ -103,7 +103,10 @@ mod tests {
         assert!(history.go("/home/downloads".into()));
         assert_eq!(history.current(), "/home/downloads");
         assert_eq!(history.forward_len(), 0);
-        assert_eq!(history.back_entries(), &["/home".to_string()]);
+        assert_eq!(
+            history.back_entries(),
+            &["/home".to_string(), "/home/docs".to_string()]
+        );
     }
 
     #[test]

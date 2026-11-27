@@ -105,7 +105,7 @@ mod tests {
         );
         assert_eq!(
             resolve_location("  ../downloads  ", base, None),
-            Some(Path::new("/home/user/docs/downloads").to_path_buf())
+            Some(Path::new("/home/user/downloads").to_path_buf())
         );
     }
 

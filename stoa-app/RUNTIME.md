@@ -10,6 +10,10 @@ Status: the M0 Binary/runtime-library gate is **unverified**. No `stoa` release 
 - The S1 spike graph on `spike/window` (`spikes/window/Cargo.lock`) contains `gpui-pre-platform`, `gpui-pre-linux`, `gpui-pre-wgpu`, `wayland-client`, `wayland-backend`, `wayland-sys`, `wayland-cursor`, `wayland-protocols`, `xkbcommon`, `wgpu`, `ash`, `khronos-egl`, `zed-font-kit`, `freetype-sys`, and `yeslogic-fontconfig-sys`. It contains no `arboard`, `x11`, `x11rb`, `xcb`, `scap`, or `zed-scap` package.
 - The current workspace lockfile does not yet list `wl-clipboard-rs` or `gpui-pre-platform` after the edit-only scaffolding, and `stoa-app/Cargo.toml` has no `[[bin]]` target. Re-resolve and confirm a real `stoa` binary target before treating any of the expectations below as measurements.
 
+## Theme token input for live reload tests
+
+Stoa reads `~/.config/stoa/tokens.toml`. The matugen template is `~/.config/matugen/templates/applications/stoa.toml` (tracked in the Noon dotfiles as `dots/shared/home/.config/matugen/templates/applications/stoa.toml`) and is registered as `[templates.stoa]` in matugen's config. It emits partial `[light.colors]` and `[dark.colors]` overrides using the exact luciole/M3 role names; typography, spacing, shape, elevation, and motion stay at bundled defaults. A generated file from source color `#90cef3` is in place for hot-reload testing. To regenerate only Stoa without reloading the rest of the desktop palette, use a minimal matugen config pointing at that template and the same output path.
+
 ## Expected runtime libraries for a Wayland-only GPUI `stoa`
 
 These are **expectations**, not measured results for `stoa`.

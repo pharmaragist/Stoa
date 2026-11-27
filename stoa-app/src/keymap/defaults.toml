@@ -37,6 +37,7 @@ version = 1
 "shift-up" = "stoa::ExtendSelectionUp"
 "shift-down" = "stoa::ExtendSelectionDown"
 "space" = "stoa::TogglePreview"
+"/" = "stoa::StartFilter"
 
 [search]
 "enter" = "stoa::ApplyFilter"
@@ -49,3 +50,8 @@ version = 1
 [dialog]
 "enter" = "stoa::Confirm"
 "escape" = "stoa::Cancel"
+"alt-s" = "stoa::SkipConflict"
+"alt-o" = "stoa::OverwriteConflict"
+"alt-r" = "stoa::RenameConflict"
+"alt-a" = "stoa::ApplyToAll"
+"alt-c" = "stoa::CancelOperation"

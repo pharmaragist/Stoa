@@ -4,13 +4,15 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AsyncApp, Context, IntoElement, ParentElement, Render, RenderOnce, SharedString, Styled,
-    WeakEntity, Window, div,
+    App, AppContext as _, AsyncApp, Context, Entity, IntoElement, ParentElement, Render, RenderOnce,
+    SharedString, Styled, WeakEntity, Window, div,
 };
 use gpui_component::status_bar::StatusBar;
 use gpui_component::{ActiveTheme as _, h_flex};
 use humansize::{BINARY, format_size};
-use stoa_core::api::Entry;
+use stoa_core::api::{Backend, Entry, ListOptions};
+
+use crate::list::Selection;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StatusSnapshot {
@@ -18,6 +20,7 @@ pub struct StatusSnapshot {
     pub selected_bytes: u64,
     pub free_bytes: Option<u64>,
     pub error: Option<String>,
+    pub free_space_error: Option<String>,
 }
 
 impl StatusSnapshot {
@@ -37,6 +40,7 @@ impl StatusSnapshot {
             selected_bytes,
             free_bytes,
             error,
+            free_space_error: None,
         }
     }
 
@@ -57,6 +61,17 @@ impl StatusSnapshot {
             None => "Free space unavailable".to_owned(),
         }
     }
+
+    pub fn error_text(&self) -> Option<String> {
+        match (&self.error, &self.free_space_error) {
+            (Some(error), Some(free_error)) => {
+                Some(format!("{error} · free space: {free_error}"))
+            }
+            (Some(error), None) => Some(error.clone()),
+            (None, Some(free_error)) => Some(format!("free space: {free_error}")),
+            (None, None) => None,
+        }
+    }
 }
 
 pub fn format_bytes(bytes: u64) -> String {
@@ -64,46 +79,67 @@ pub fn format_bytes(bytes: u64) -> String {
 }
 
 pub trait FreeSpaceProvider: Send + Sync {
-    fn free_bytes(&self, path: &Path) -> Option<u64>;
+    fn free_bytes(&self, path: &Path) -> Result<u64, String>;
 }
 
 #[derive(Default)]
 pub struct SystemFreeSpace;
 
 impl FreeSpaceProvider for SystemFreeSpace {
-    fn free_bytes(&self, path: &Path) -> Option<u64> {
+    fn free_bytes(&self, path: &Path) -> Result<u64, String> {
         let output = Command::new("df")
             .arg("--block-size=1")
             .arg("--output=avail")
             .arg(path)
             .output()
-            .ok()?;
+            .map_err(|error| format!("df could not start: {error}"))?;
         if !output.status.success() {
-            return None;
+            return Err(format!("df failed: {}", output.status));
         }
-        String::from_utf8_lossy(&output.stdout)
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let field = stdout
             .lines()
-            .nth(1)?
-            .split_whitespace()
-            .next()?
+            .nth(1)
+            .and_then(|line| line.split_whitespace().next())
+            .ok_or_else(|| "df returned no available count".to_owned())?;
+        field
             .parse::<u64>()
-            .ok()
+            .map_err(|error| format!("invalid df output: {error}"))
     }
 }
 
 pub struct StatusView {
+    backend: Arc<dyn Backend>,
     snapshot: StatusSnapshot,
     directory: Option<PathBuf>,
     free_space: Arc<dyn FreeSpaceProvider>,
 }
 
 impl StatusView {
-    pub fn new(free_space: Arc<dyn FreeSpaceProvider>) -> Self {
+    pub fn new(backend: Arc<dyn Backend>, free_space: Arc<dyn FreeSpaceProvider>) -> Self {
         Self {
+            backend,
             snapshot: StatusSnapshot::default(),
             directory: None,
             free_space,
         }
+    }
+
+    pub fn mount(
+        backend: Arc<dyn Backend>,
+        free_space: Arc<dyn FreeSpaceProvider>,
+        directory: &Path,
+        selection: &Selection,
+        entries: &[Entry],
+        cx: &mut App,
+    ) -> Entity<Self> {
+        let directory = directory.to_path_buf();
+        cx.new(move |cx| {
+            let mut view = Self::new(backend, free_space);
+            view.set_selection(selection, entries, cx);
+            view.set_directory(&directory, cx);
+            view
+        })
     }
 
     pub fn snapshot(&self) -> &StatusSnapshot {
@@ -114,15 +150,44 @@ impl StatusView {
         self.directory.as_deref()
     }
 
-    pub fn set_selection(&mut self, entries: &[Entry], cx: &mut Context<Self>) {
-        self.snapshot.selected_count = entries.len();
-        self.snapshot.selected_bytes = entries.iter().map(|entry| entry.size).sum();
+    pub fn set_selection(
+        &mut self,
+        selection: &Selection,
+        entries: &[Entry],
+        cx: &mut Context<Self>,
+    ) {
+        let selected = selection.selected_entries(entries);
+        self.snapshot.selected_count = selected.len();
+        self.snapshot.selected_bytes = selected.iter().map(|entry| entry.size).sum();
+        cx.notify();
+    }
+
+    pub fn refresh_selection(&mut self, selection: &Selection, cx: &mut Context<Self>) {
+        let Some(directory) = self.directory.clone() else {
+            self.snapshot.selected_count = 0;
+            self.snapshot.selected_bytes = 0;
+            cx.notify();
+            return;
+        };
+        match self.backend.list(&directory, &ListOptions::default()) {
+            Ok(entries) => {
+                let selected = selection.selected_entries(&entries);
+                self.snapshot.selected_count = selected.len();
+                self.snapshot.selected_bytes = selected.iter().map(|entry| entry.size).sum();
+            }
+            Err(error) => {
+                self.snapshot.selected_count = 0;
+                self.snapshot.selected_bytes = 0;
+                self.snapshot.error = Some(format!("selection unavailable: {error}"));
+            }
+        }
         cx.notify();
     }
 
     pub fn set_directory(&mut self, path: &Path, cx: &mut Context<Self>) {
         self.directory = Some(path.to_path_buf());
         self.snapshot.free_bytes = None;
+        self.snapshot.free_space_error = None;
         cx.notify();
         let provider = self.free_space.clone();
         let path = path.to_path_buf();
@@ -130,13 +195,22 @@ impl StatusView {
             let mut cx = cx.clone();
             let active_path = path.clone();
             async move {
-                let free_bytes = cx
+                let free_space = cx
                     .background_executor()
                     .spawn(async move { provider.free_bytes(&path) })
                     .await;
                 let _ = this.update(&mut cx, |this, cx| {
                     if this.directory.as_deref() == Some(active_path.as_path()) {
-                        this.snapshot.free_bytes = free_bytes;
+                        match free_space {
+                            Ok(bytes) => {
+                                this.snapshot.free_bytes = Some(bytes);
+                                this.snapshot.free_space_error = None;
+                            }
+                            Err(error) => {
+                                this.snapshot.free_bytes = None;
+                                this.snapshot.free_space_error = Some(error);
+                            }
+                        }
                         cx.notify();
                     }
                 });
@@ -174,7 +248,7 @@ pub struct StatusBarElement {
 
 impl RenderOnce for StatusBarElement {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let error = self.snapshot.error.clone();
+        let error = self.snapshot.error_text();
         StatusBar::new()
             .left(self.snapshot.selection_text())
             .child(h_flex().when_some(error, |this, error| {
@@ -202,8 +276,16 @@ mod tests {
     struct FixedFreeSpace(u64);
 
     impl FreeSpaceProvider for FixedFreeSpace {
-        fn free_bytes(&self, _path: &Path) -> Option<u64> {
-            Some(self.0)
+        fn free_bytes(&self, _path: &Path) -> Result<u64, String> {
+            Ok(self.0)
+        }
+    }
+
+    struct FailingFreeSpace;
+
+    impl FreeSpaceProvider for FailingFreeSpace {
+        fn free_bytes(&self, _path: &Path) -> Result<u64, String> {
+            Err("df unavailable".to_owned())
         }
     }
 
@@ -258,6 +340,36 @@ mod tests {
         assert_eq!(snapshot.free_text(), "Free space unavailable");
 
         let provider = FixedFreeSpace(2048);
-        assert_eq!(provider.free_bytes(Path::new("/")), Some(2048));
+        assert_eq!(provider.free_bytes(Path::new("/")), Ok(2048));
+    }
+
+    #[test]
+    fn selection_state_supplies_count_and_size() {
+        let entries = vec![entry("a", 1024), entry("b", 512)];
+        let mut selection = Selection::default();
+        selection.select_all(&entries);
+        let snapshot =
+            StatusSnapshot::from_entries(&selection.selected_entries(&entries), None, None);
+
+        assert_eq!(snapshot.selected_count, 2);
+        assert_eq!(snapshot.selected_bytes, 1536);
+        assert_eq!(snapshot.selection_text(), "2 selected · 1.50 KiB");
+    }
+
+    #[test]
+    fn free_space_failure_is_explicit_and_non_fatal() {
+        let mut snapshot = StatusSnapshot::from_entries(&[entry("a", 1024)], Some(2048), None);
+        snapshot.free_space_error = Some("df unavailable".to_owned());
+
+        assert_eq!(snapshot.selection_text(), "1 selected · 1 KiB");
+        assert_eq!(snapshot.free_text(), "2 KiB free");
+        assert_eq!(
+            snapshot.error_text().as_deref(),
+            Some("free space: df unavailable")
+        );
+        assert_eq!(
+            FailingFreeSpace.free_bytes(Path::new("/")),
+            Err("df unavailable".to_owned())
+        );
     }
 }

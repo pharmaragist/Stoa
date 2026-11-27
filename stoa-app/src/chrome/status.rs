@@ -195,7 +195,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use stoa_core::FakeBackend;
-    use stoa_core::api::{Entry, EntryKind, ListOptions};
+    use stoa_core::api::{Backend as _, Entry, EntryKind, ListOptions};
 
     use super::*;
 

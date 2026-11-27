@@ -56,3 +56,11 @@ Still deferred with explicit risk ownership:
 - C2 validation: 13 tests passed, fmt clean, Clippy clean with `-D warnings`; used a separate target dir because the shared disk hit quota.
 - Delivers temp-then-rename copy with blake3 verification, recursive symlink-safe copy, cross-device rejection, ordered `Plan.steps`, Skip/Overwrite/Rename resolution, cancellation cleanup, byte-count progress, and inverse operations.
 - No contract or seam changes requested.
+
+## 2026-11-27 — C3 merged
+
+- `core-create-rename-delete` merged cleanly; only `stoa-core/src/ops/fs_basic.rs` changed relative to main.
+- C3 validation: 10 `fs_basic` tests passed, fmt and Clippy clean with `-D warnings`.
+- Delivers create folder, exact-byte rename, freedesktop trash, permanent delete with symlink safety, `RestoreFromTrash` inverse execution with `.trashinfo` cleanup, and `ApplyOptions` cancellation.
+- `ApplyOptions::resolution` is accepted but create/rename/trash/delete still report collisions as typed errors; conflict choices are relevant to copy/move (C2) and the dialog layer (A5).
+- C3's note that C5's planner was a stub was stale; C5 had already merged to main before this merge.

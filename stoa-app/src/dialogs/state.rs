@@ -1,4 +1,4 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -121,12 +121,9 @@ impl ConflictChoiceState {
 
     fn rename_target(&self, path: &Path) -> OsString {
         if self.apply_to_all && self.rename_to.trim().is_empty() {
-            let name = path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
-            OsString::from(format!("{name} (copy)"))
+            let mut name = path.file_name().unwrap_or_default().to_os_string();
+            name.push(" (copy)");
+            name
         } else {
             OsString::from(self.rename_to.trim())
         }
@@ -179,48 +176,144 @@ impl DeleteConfirmation {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RenameCommit {
+    Unchanged(PathBuf),
+    Replacement { from: PathBuf, to: PathBuf },
+}
+
+impl RenameCommit {
+    pub fn target(&self) -> &Path {
+        match self {
+            Self::Unchanged(path) => path,
+            Self::Replacement { to, .. } => to,
+        }
+    }
+
+    pub fn source(&self) -> &Path {
+        match self {
+            Self::Unchanged(path) => path,
+            Self::Replacement { from, .. } => from,
+        }
+    }
+
+    pub fn is_replacement(&self) -> bool {
+        matches!(self, Self::Replacement { .. })
+    }
+
+    pub fn operation(&self) -> Option<Operation> {
+        match self {
+            Self::Unchanged(_) => None,
+            Self::Replacement { from, to } => Some(Operation::Rename {
+                from: from.clone(),
+                to: to.clone(),
+            }),
+        }
+    }
+}
+
+impl AsRef<Path> for RenameCommit {
+    fn as_ref(&self) -> &Path {
+        self.target()
+    }
+}
+
+impl PartialEq<PathBuf> for RenameCommit {
+    fn eq(&self, other: &PathBuf) -> bool {
+        self.target() == other.as_path()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InlineRenameState {
     pub original: PathBuf,
+    pub original_name: OsString,
     pub value: String,
     pub error: Option<String>,
     pub confirmed: bool,
     pub cancelled: bool,
 }
 
+impl Default for InlineRenameState {
+    fn default() -> Self {
+        Self {
+            original: PathBuf::new(),
+            original_name: OsString::new(),
+            value: String::new(),
+            error: None,
+            confirmed: false,
+            cancelled: false,
+        }
+    }
+}
+
 impl InlineRenameState {
     pub fn new(original: PathBuf) -> Self {
-        let value = original
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
+        let original_name = original.file_name().unwrap_or_default().to_os_string();
+        let value = original_name.to_string_lossy().into_owned();
         Self {
             original,
+            original_name,
             value,
             ..Self::default()
         }
     }
 
-    pub fn target(&self) -> Option<PathBuf> {
+    pub fn original_name(&self) -> &OsStr {
+        self.original_name.as_os_str()
+    }
+
+    pub fn set_value(&mut self, value: impl Into<String>) {
+        self.value = value.into();
+        self.error = None;
+    }
+
+    pub fn is_changed(&self) -> bool {
+        self.value.as_str() != &*self.original_name.to_string_lossy()
+    }
+
+    fn edited_name(&self) -> Option<&str> {
         let name = self.value.trim();
         if name.is_empty() || name.contains(std::path::MAIN_SEPARATOR) {
-            return None;
+            None
+        } else {
+            Some(name)
+        }
+    }
+
+    pub fn target(&self) -> Option<PathBuf> {
+        let name = self.edited_name()?;
+        if !self.is_changed() {
+            return Some(self.original.clone());
         }
         Some(self.original.with_file_name(OsString::from(name)))
     }
 
-    pub fn confirm(&mut self) -> Result<PathBuf, String> {
+    pub fn commit(&mut self) -> Result<RenameCommit, String> {
         if self.cancelled || self.confirmed {
             return Err("Rename is already resolved".to_owned());
         }
-        let Some(target) = self.target() else {
+        if self.edited_name().is_none() {
             self.error = Some("Enter a valid name".to_owned());
             return Err(self.error.clone().unwrap_or_default());
-        };
+        }
+        let replacement = self
+            .edited_name()
+            .filter(|_| self.is_changed())
+            .map(|name| self.original.with_file_name(OsString::from(name)));
         self.error = None;
         self.confirmed = true;
-        Ok(target)
+        match replacement {
+            Some(to) => Ok(RenameCommit::Replacement {
+                from: self.original.clone(),
+                to,
+            }),
+            None => Ok(RenameCommit::Unchanged(self.original.clone())),
+        }
+    }
+
+    pub fn confirm(&mut self) -> Result<RenameCommit, String> {
+        self.commit()
     }
 
     pub fn fail(&mut self, reason: impl Into<String>) {
@@ -416,5 +509,71 @@ impl ProgressState {
             OperationState::Failed => "Failed",
             OperationState::Done => "Done",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::ffi::OsStringExt;
+
+    use super::*;
+
+    fn non_utf8_path() -> PathBuf {
+        PathBuf::from(OsString::from_vec(b"a\xffb".to_vec()))
+    }
+
+    #[test]
+    fn unchanged_inline_rename_keeps_exact_name() {
+        let original = non_utf8_path();
+        let mut state = InlineRenameState::new(original.clone());
+        assert_eq!(state.value, "a\u{FFFD}b");
+        let commit = state.commit().expect("unchanged commit");
+        assert!(!commit.is_replacement());
+        assert_eq!(commit.target(), original.as_path());
+        assert_eq!(commit.operation(), None);
+    }
+
+    #[test]
+    fn typed_inline_rename_is_an_explicit_replacement() {
+        let original = non_utf8_path();
+        let mut state = InlineRenameState::new(original.clone());
+        state.set_value("typed");
+        let commit = state.commit().expect("typed commit");
+        assert!(commit.is_replacement());
+        assert_eq!(commit.target(), Path::new("typed"));
+        assert_eq!(
+            commit.operation(),
+            Some(Operation::Rename {
+                from: original,
+                to: PathBuf::from("typed"),
+            })
+        );
+    }
+
+    #[test]
+    fn cancelled_inline_rename_keeps_exact_name() {
+        let original = non_utf8_path();
+        let mut state = InlineRenameState::new(original.clone());
+        state.set_value("typed");
+        state.cancel();
+        let expected_name = OsString::from_vec(b"a\xffb".to_vec());
+        assert_eq!(state.original_name(), expected_name.as_os_str());
+        assert_eq!(state.original, original);
+        assert!(state.commit().is_err());
+    }
+
+    #[test]
+    fn conflict_copy_rename_keeps_exact_name() {
+        let path = non_utf8_path();
+        let mut state = ConflictChoiceState::new(vec![Conflict {
+            path,
+            reason: ConflictReason::Exists,
+        }]);
+        state.set_action(ConflictAction::Rename);
+        state.set_apply_to_all(true);
+        let decisions = state.confirm().expect("rename decisions");
+        let mut expected = OsString::from_vec(b"a\xffb".to_vec());
+        expected.push(" (copy)");
+        assert_eq!(decisions[0].rename_to.as_deref(), Some(expected.as_os_str()));
     }
 }

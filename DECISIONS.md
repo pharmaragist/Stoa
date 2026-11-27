@@ -97,3 +97,11 @@ Still deferred with explicit risk ownership:
 - C4 validation: 6 focused tests, 34 `stoa-core` tests passed, fmt clean, scoped and workspace Clippy clean with `-D warnings` (workspace used `/dev/shm` cache after default tmpfs quota).
 - Delivers monotonic tokens from 1, strict LIFO `pop`, non-mutating `peek`, `INVALID_UNDO_TOKEN = 0`, stale/replayed/empty rejection without mutation, and preservation of `RestoreFromTrash` inverses.
 - Accepted risk: `LocalBackend::undo` locks the stack separately for `peek` and `pop`; two concurrent undos with the same token could both execute reversals before one `pop` fails. Undo invocations must be serialized at the app seam until a transactional stack API is added; Q1 should re-check.
+
+## 2026-11-27 — C1 windowed listing re-dispatch merged
+
+- `core-listing` merged cleanly; only `stoa-core/src/listing/mod.rs` changed relative to main.
+- C1 validation: fmt clean, targeted Clippy clean with `-D warnings`, 27 `stoa-core` tests passed.
+- Adds `list_window(path, options, offset, limit)`. Name sort defers metadata and ID hashing to requested rows using `DirEntry::file_type()`; Size/Modified/Kind delegate to `list` and slice. No cache was added.
+- Accepted tradeoff: in the Name fast path, metadata errors on entries outside the requested window are not observed until those rows are requested. Directory errors and errors on window entries remain typed.
+- Not wired into `Backend`, `FakeBackend`, `LocalBackend`, `stoa-app`, or `bench`. C7 is re-dispatched to measure the open metric through `list_window` and rerun the gate once.

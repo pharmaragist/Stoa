@@ -4,12 +4,15 @@ use std::time::Duration;
 
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, Subscription, Task, Window, div,
+    IntoElement, ParentElement as _, Render, SharedString, Subscription, Task, Window, div,
 };
+use gpui_component::ActiveTheme as _;
 use gpui_component::input::{Escape, Input, InputEvent, InputState};
 use stoa_core::api::{Entry, ListOptions};
 
-use super::{ClearFilter, FilterBackend, FilterController, FilterEvent, SelectionSnapshot};
+use crate::actions::{ApplyFilter, ClearFilter, StartFilter};
+use crate::theme::theme_element_id;
+use super::{FilterBackend, FilterController, FilterEvent, SelectionSnapshot};
 
 pub struct FilterBar {
     controller: FilterController,
@@ -17,6 +20,9 @@ pub struct FilterBar {
     backend: Arc<dyn FilterBackend>,
     pending: Option<Task<()>>,
     list_focus: Option<FocusHandle>,
+    selection: Option<SelectionSnapshot>,
+    editing: bool,
+    error: Option<SharedString>,
     _subscription: Subscription,
 }
 
@@ -42,6 +48,9 @@ impl FilterBar {
             backend,
             pending: None,
             list_focus: None,
+            selection: None,
+            editing: false,
+            error: None,
             _subscription: subscription,
         }
     }
@@ -58,8 +67,16 @@ impl FilterBar {
         self.controller.is_active()
     }
 
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
     pub fn set_list_focus(&mut self, handle: FocusHandle) {
         self.list_focus = Some(handle);
+    }
+
+    pub fn set_selection_snapshot(&mut self, selection: SelectionSnapshot) {
+        self.selection = Some(selection);
     }
 
     pub fn set_entries(&mut self, entries: Vec<Entry>, cx: &mut Context<Self>) {
@@ -76,6 +93,9 @@ impl FilterBar {
         cx: &mut Context<Self>,
     ) {
         self.pending = None;
+        self.selection = None;
+        self.editing = false;
+        self.error = None;
         self.controller.set_directory(path, options, entries);
         self.input
             .update(cx, |input, cx| input.set_value(String::new(), window, cx));
@@ -88,6 +108,9 @@ impl FilterBar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.selection = Some(selection.clone());
+        self.editing = true;
+        self.error = None;
         self.controller.begin(selection);
         let query = self.input.read(cx).value().to_string();
         if !query.is_empty() {
@@ -98,16 +121,42 @@ impl FilterBar {
         cx.notify();
     }
 
+    pub fn accept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing = false;
+        self.focus_list(window, cx);
+        cx.notify();
+    }
+
     pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(selection) = self.controller.clear() else {
-            return;
-        };
         self.pending = None;
+        self.editing = false;
+        self.error = None;
         self.input
             .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+        let Some(selection) = self.controller.clear() else {
+            self.focus_list(window, cx);
+            cx.notify();
+            return;
+        };
+        self.selection = Some(selection.clone());
         self.focus_list(window, cx);
         cx.emit(FilterEvent::Cleared { selection });
         cx.notify();
+    }
+
+    fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing {
+            self.input.update(cx, |input, cx| input.focus(window, cx));
+            return;
+        }
+        if self.is_active() {
+            self.editing = true;
+            self.input.update(cx, |input, cx| input.focus(window, cx));
+            cx.notify();
+            return;
+        }
+        let selection = self.selection.clone().unwrap_or_default();
+        self.begin(selection, window, cx);
     }
 
     fn focus_list(&self, window: &mut Window, cx: &mut App) {
@@ -123,6 +172,7 @@ impl FilterBar {
         else {
             return;
         };
+        self.error = None;
         cx.emit(FilterEvent::Changed {
             query: request.query.clone(),
         });
@@ -139,10 +189,32 @@ impl FilterBar {
                 .background_executor()
                 .spawn(async move { backend.filter(&path, &filter_query, &options) })
                 .await;
-            let _ = this.update(cx, |this, cx| {
-                this.controller.apply_remote(generation, &query, result);
+            let outcome = this.update(cx, |this, cx| {
+                if generation != this.controller.generation() || query != this.controller.query() {
+                    return;
+                }
+                match result {
+                    Ok(entries) => {
+                        if !this
+                            .controller
+                            .apply_remote(generation, &query, Ok(entries))
+                        {
+                            return;
+                        }
+                        this.error = None;
+                    }
+                    Err(error) => {
+                        this.error = Some(SharedString::from(format!(
+                            "Filter {:?} failed: {}",
+                            query, error
+                        )));
+                    }
+                }
                 cx.notify();
             });
+            if let Err(error) = outcome {
+                tracing::warn!("filter update for {:?} was dropped: {}", query, error);
+            }
         }));
     }
 }
@@ -151,18 +223,52 @@ impl EventEmitter<FilterEvent> for FilterBar {}
 
 impl Render for FilterBar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.is_active() {
-            return div();
+        let tokens = cx.theme().semantic_tokens();
+        let mut root = div()
+            .id(theme_element_id("filter-bar"))
+            .flex()
+            .flex_col()
+            .on_action(cx.listener(|this: &mut Self, _: &StartFilter, window, cx| {
+                this.start(window, cx);
+            }));
+
+        if self.editing {
+            root = root
+                .key_context("search")
+                .bg(tokens.colors.surface)
+                .text_color(tokens.colors.foreground)
+                .text_size(tokens.typography.sm.size)
+                .px(tokens.spacing.xs)
+                .py(tokens.spacing.xxs)
+                .on_action(cx.listener(|this: &mut Self, _: &Escape, window, cx| {
+                    this.clear(window, cx);
+                }))
+                .on_action(cx.listener(|this: &mut Self, _: &ClearFilter, window, cx| {
+                    this.clear(window, cx);
+                }))
+                .on_action(cx.listener(|this: &mut Self, _: &ApplyFilter, window, cx| {
+                    this.accept(window, cx);
+                }))
+                .child(
+                    div()
+                        .id(theme_element_id("filter-input"))
+                        .child(Input::new(&self.input)),
+                );
+        } else {
+            root = root.key_context("list");
         }
 
-        div()
-            .key_context("search")
-            .on_action(cx.listener(|this: &mut Self, _: &Escape, window, cx| {
-                this.clear(window, cx);
-            }))
-            .on_action(cx.listener(|this: &mut Self, _: &ClearFilter, window, cx| {
-                this.clear(window, cx);
-            }))
-            .child(Input::new(&self.input))
+        if let Some(error) = &self.error {
+            root = root.child(
+                div()
+                    .id(theme_element_id("filter-error"))
+                    .py(tokens.spacing.xxs)
+                    .text_color(tokens.colors.destructive)
+                    .text_size(tokens.typography.xs.size)
+                    .child(error.clone()),
+            );
+        }
+
+        root
     }
 }

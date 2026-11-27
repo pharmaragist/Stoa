@@ -64,3 +64,11 @@ Still deferred with explicit risk ownership:
 - Delivers create folder, exact-byte rename, freedesktop trash, permanent delete with symlink safety, `RestoreFromTrash` inverse execution with `.trashinfo` cleanup, and `ApplyOptions` cancellation.
 - `ApplyOptions::resolution` is accepted but create/rename/trash/delete still report collisions as typed errors; conflict choices are relevant to copy/move (C2) and the dialog layer (A5).
 - C3's note that C5's planner was a stub was stale; C5 had already merged to main before this merge.
+
+## 2026-11-27 — C1 merged
+
+- `core-listing` merged cleanly; only `stoa-core/src/listing/mod.rs` and `stoa-core/src/watch/mod.rs` changed relative to main.
+- C1 validation: fmt clean, targeted Clippy clean with `-D warnings`, 24 `stoa-core` tests passed post-merge. Workspace Clippy was still in flight and previously blocked by tmpfs quota; no retry.
+- Listing uses raw-byte hidden filtering, stable BLAKE3 path IDs, symlink-safe metadata, folders-first sorting, and typed errors.
+- Watch uses a `Send` guard with a stop channel and worker thread, dedupe precedence `Removed > Renamed > Created > Modified`, 50 ms quiet window, 250 ms burst cap, and no post-drop events.
+- Rename limitation accepted: `Change` has no old path, so old path is emitted as `Removed` and new path as `Renamed` in one batch; callers cannot pair them from `Change` alone.

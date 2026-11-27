@@ -24,6 +24,11 @@ impl UndoStack {
         todo!()
     }
 
+    pub fn peek(&self, token: UndoToken) -> CoreResult<Vec<Operation>> {
+        let _ = token;
+        todo!()
+    }
+
     pub fn pop(&mut self, token: UndoToken) -> CoreResult<Vec<Operation>> {
         let _ = token;
         todo!()

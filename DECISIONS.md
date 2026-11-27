@@ -25,3 +25,21 @@
 - No speculative builds. Subagents may run `cargo build/check/clippy/fmt/test` only to validate a concrete change they just made or an explicit gate in their brief.
 - Prefer targeted `-p <crate>` commands and filtered tests over repeated workspace-wide runs.
 - Explicit release-build gates remain allowed: S1 frame-time measurement and C7 perf harness.
+
+## 2026-11-27 — Q1 review and contract v2
+
+Q1 reviewed HEAD `772c628` read-only. `cargo fmt --all --check` passed; workspace Clippy was **unverified** because the environment hit disk quota while writing rmeta, with no code diagnostics emitted. No build retry per build-discipline rule.
+
+Accepted contract v2 changes, announced to all affected agents:
+- `INVALID_UNDO_TOKEN = 0`; undo is LIFO-only, stale tokens return `CoreError::Invalid`, and the token is removed only after all reversal steps succeed.
+- `CancelHandle` plus `ApplyOptions { resolution, cancel }` and additive `Backend::apply_with_options`; `ConflictResolution` covers skip/overwrite/rename for A5.
+- `Operation::RestoreFromTrash { from, to }` for faithful trash undo; `OperationKind::RestoreFromTrash` added.
+- `Plan.steps` are the ordered executable steps; C2/C3 must honor them rather than only `plan.operation`.
+- `LocalBackend` keeps a `Vec<WatchGuard>` so a second watch does not drop the first.
+- `FakeBackend` no longer emits progress while holding its entries mutex, emits `SameFile`, and preserves undo tokens across failed reversal.
+
+Still deferred with explicit risk ownership:
+- `Change` has no old path for renames; C1 must coalesce by current path and record any rename semantics in its handoff.
+- `CoreError::Io` remains pathless by construction; `error::classify_io` must be used everywhere.
+- Preflight guarantees that undo failure changes nothing remain best-effort until C4/C6 prove behavior on the matrix.
+- M0 gates still require S1/S2 handoffs; S3 is recorded as go-with-workarounds.

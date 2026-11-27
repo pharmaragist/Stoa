@@ -1,0 +1,389 @@
+use std::ffi::OsString;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use stoa_core::api::{Conflict, ConflictReason, CoreError, Operation, OperationState, Progress};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ConflictAction {
+    #[default]
+    Skip,
+    Overwrite,
+    Rename,
+}
+
+impl ConflictAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Skip => "Skip",
+            Self::Overwrite => "Overwrite",
+            Self::Rename => "Rename",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictDecision {
+    pub path: PathBuf,
+    pub action: ConflictAction,
+    pub rename_to: Option<OsString>,
+    pub apply_to_all: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConflictChoiceState {
+    pub conflicts: Vec<Conflict>,
+    pub cursor: usize,
+    pub action: ConflictAction,
+    pub rename_to: String,
+    pub apply_to_all: bool,
+    pub error: Option<String>,
+    pub cancelled: bool,
+}
+
+impl ConflictChoiceState {
+    pub fn new(conflicts: Vec<Conflict>) -> Self {
+        Self {
+            conflicts,
+            ..Self::default()
+        }
+    }
+
+    pub fn current(&self) -> Option<&Conflict> {
+        self.conflicts.get(self.cursor)
+    }
+
+    pub fn has_next(&self) -> bool {
+        self.cursor < self.conflicts.len()
+    }
+
+    pub fn set_action(&mut self, action: ConflictAction) {
+        self.action = action;
+        self.error = None;
+    }
+
+    pub fn set_rename_to(&mut self, name: impl Into<String>) {
+        self.rename_to = name.into();
+        self.error = None;
+    }
+
+    pub fn set_apply_to_all(&mut self, apply_to_all: bool) {
+        self.apply_to_all = apply_to_all;
+    }
+
+    pub fn confirm(&mut self) -> Option<Vec<ConflictDecision>> {
+        if self.cancelled || !self.has_next() {
+            return None;
+        }
+        if self.action == ConflictAction::Rename && self.rename_to.trim().is_empty() {
+            self.error = Some("Enter a new name".to_owned());
+            return None;
+        }
+        let count = if self.apply_to_all {
+            self.conflicts.len() - self.cursor
+        } else {
+            1
+        };
+        let end = self.cursor + count;
+        let decisions = self.conflicts[self.cursor..end]
+            .iter()
+            .map(|conflict| ConflictDecision {
+                path: conflict.path.clone(),
+                action: self.action,
+                rename_to: (self.action == ConflictAction::Rename)
+                    .then(|| self.rename_target(&conflict.path)),
+                apply_to_all: self.apply_to_all,
+            })
+            .collect();
+        self.cursor = end;
+        self.error = None;
+        Some(decisions)
+    }
+
+    pub fn cancel(&mut self) {
+        self.cancelled = true;
+        self.cursor = self.conflicts.len();
+        self.error = None;
+    }
+
+    fn rename_target(&self, path: &Path) -> OsString {
+        if self.apply_to_all && self.rename_to.trim().is_empty() {
+            let name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            OsString::from(format!("{name} (copy)"))
+        } else {
+            OsString::from(self.rename_to.trim())
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeleteRequest {
+    Trash(Operation),
+    Confirm(Operation),
+}
+
+pub fn delete_request(paths: Vec<PathBuf>, permanent: bool) -> DeleteRequest {
+    if permanent {
+        DeleteRequest::Confirm(Operation::Delete { paths })
+    } else {
+        DeleteRequest::Trash(Operation::Trash { paths })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeleteConfirmation {
+    pub paths: Vec<PathBuf>,
+    pub permanent: bool,
+    pub confirmed: bool,
+    pub cancelled: bool,
+}
+
+impl DeleteConfirmation {
+    pub fn new(paths: Vec<PathBuf>, permanent: bool) -> Self {
+        Self {
+            paths,
+            permanent,
+            ..Self::default()
+        }
+    }
+
+    pub fn confirm(&mut self) -> Option<Operation> {
+        if self.cancelled || self.confirmed || !self.permanent || self.paths.is_empty() {
+            return None;
+        }
+        self.confirmed = true;
+        Some(Operation::Delete {
+            paths: self.paths.clone(),
+        })
+    }
+
+    pub fn cancel(&mut self) {
+        self.cancelled = true;
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InlineRenameState {
+    pub original: PathBuf,
+    pub value: String,
+    pub error: Option<String>,
+    pub confirmed: bool,
+    pub cancelled: bool,
+}
+
+impl InlineRenameState {
+    pub fn new(original: PathBuf) -> Self {
+        let value = original
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        Self {
+            original,
+            value,
+            ..Self::default()
+        }
+    }
+
+    pub fn target(&self) -> Option<PathBuf> {
+        let name = self.value.trim();
+        if name.is_empty() || name.contains(std::path::MAIN_SEPARATOR) {
+            return None;
+        }
+        Some(self.original.with_file_name(OsString::from(name)))
+    }
+
+    pub fn confirm(&mut self) -> Result<PathBuf, String> {
+        if self.cancelled || self.confirmed {
+            return Err("Rename is already resolved".to_owned());
+        }
+        let Some(target) = self.target() else {
+            self.error = Some("Enter a valid name".to_owned());
+            return Err(self.error.clone().unwrap_or_default());
+        };
+        self.error = None;
+        self.confirmed = true;
+        Ok(target)
+    }
+
+    pub fn fail(&mut self, reason: impl Into<String>) {
+        self.error = Some(reason.into());
+    }
+
+    pub fn cancel(&mut self) {
+        self.cancelled = true;
+        self.error = None;
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OperationFailure {
+    pub operation: String,
+    pub path: Option<PathBuf>,
+    pub reason: String,
+}
+
+impl OperationFailure {
+    pub fn new(
+        operation: impl Into<String>,
+        path: Option<PathBuf>,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            operation: operation.into(),
+            path,
+            reason: reason.into(),
+        }
+    }
+
+    pub fn from_core(operation: &Operation, error: &CoreError) -> Self {
+        Self::new(operation_label(operation), operation_path(operation), error)
+    }
+
+    pub fn from_conflict(operation: &Operation, reason: &ConflictReason, path: &Path) -> Self {
+        Self::new(
+            operation_label(operation),
+            Some(path.to_path_buf()),
+            format!("conflict: {reason:?}"),
+        )
+    }
+}
+
+impl fmt::Display for OperationFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.path {
+            Some(path) => write!(
+                formatter,
+                "{} failed at {}: {}",
+                self.operation,
+                path.to_string_lossy(),
+                self.reason
+            ),
+            None => write!(formatter, "{} failed: {}", self.operation, self.reason),
+        }
+    }
+}
+
+pub fn operation_label(operation: &Operation) -> String {
+    match operation {
+        Operation::CreateFolder { .. } => "Create folder".to_owned(),
+        Operation::Rename { .. } => "Rename".to_owned(),
+        Operation::Copy { .. } => "Copy".to_owned(),
+        Operation::Move { .. } => "Move".to_owned(),
+        Operation::Trash { .. } => "Move to trash".to_owned(),
+        Operation::Delete { .. } => "Delete permanently".to_owned(),
+    }
+}
+
+pub fn operation_path(operation: &Operation) -> Option<PathBuf> {
+    match operation {
+        Operation::CreateFolder { path }
+        | Operation::Rename { to: path, .. }
+        | Operation::Copy { to: path, .. }
+        | Operation::Move { to: path, .. } => Some(path.clone()),
+        Operation::Trash { paths } | Operation::Delete { paths } => paths.first().cloned(),
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProgressState {
+    pub state: OperationState,
+    pub done: u64,
+    pub total: u64,
+    pub path: Option<PathBuf>,
+    pub failure: Option<OperationFailure>,
+}
+
+impl ProgressState {
+    pub fn new(total: u64) -> Self {
+        Self {
+            state: OperationState::Queued,
+            total: total.max(1),
+            ..Self::default()
+        }
+    }
+
+    pub fn update(&mut self, progress: Progress) -> bool {
+        if self.is_terminal() {
+            return false;
+        }
+        let previous = self.clone();
+        match progress.state {
+            OperationState::Queued => {}
+            OperationState::Running => {
+                self.state = OperationState::Running;
+                self.done = progress.done.min(self.total);
+                self.path = progress.path;
+            }
+            OperationState::Cancelled => {
+                self.state = OperationState::Cancelled;
+                self.done = progress.done.min(self.total);
+            }
+            OperationState::Failed => {
+                self.state = OperationState::Failed;
+                self.failure.get_or_insert_with(|| {
+                    OperationFailure::new("Operation", progress.path, "failed")
+                });
+            }
+            OperationState::Done => {
+                self.state = OperationState::Done;
+                self.done = self.total;
+                self.path = progress.path;
+            }
+        }
+        *self != previous
+    }
+
+    pub fn cancel(&mut self) -> bool {
+        if self.is_terminal() {
+            return false;
+        }
+        self.state = OperationState::Cancelled;
+        true
+    }
+
+    pub fn fail(&mut self, failure: OperationFailure) {
+        if self.is_terminal() {
+            return;
+        }
+        self.state = OperationState::Failed;
+        self.failure = Some(failure);
+    }
+
+    pub fn finish(&mut self) -> bool {
+        if self.is_terminal() {
+            return false;
+        }
+        self.state = OperationState::Done;
+        self.done = self.total;
+        true
+    }
+
+    pub fn percent(&self) -> f32 {
+        if self.total == 0 {
+            return 0.0;
+        }
+        (self.done as f32 / self.total as f32) * 100.0
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self.state,
+            OperationState::Done | OperationState::Cancelled | OperationState::Failed
+        )
+    }
+
+    pub fn state_label(&self) -> &'static str {
+        match self.state {
+            OperationState::Queued => "Queued",
+            OperationState::Running => "Running",
+            OperationState::Cancelled => "Cancelled",
+            OperationState::Failed => "Failed",
+            OperationState::Done => "Done",
+        }
+    }
+}

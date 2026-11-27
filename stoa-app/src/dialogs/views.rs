@@ -27,7 +27,7 @@ use crate::dialogs::actions::DIALOG_CONTEXT;
 use crate::dialogs::cancel::{CancelOperation, OperationId, request_cancel};
 use crate::dialogs::state::{
     ConflictAction, ConflictChoiceState, ConflictDecision, DeleteConfirmation, InlineRenameState,
-    OperationFailure, ProgressState,
+    OperationFailure, ProgressState, RenameCommit,
 };
 
 fn lossy_name(value: &impl AsRef<OsStr>) -> String {
@@ -543,19 +543,20 @@ impl InlineRenameView {
     fn confirm(&mut self, _: &ConfirmDialogAction, _: &mut Window, cx: &mut Context<Self>) {
         let typed = self.input.read(cx).value().to_string();
         self.state.set_value(typed);
-        let commit = match self.state.confirm() {
-            Ok(commit) => commit,
+        match self.state.confirm() {
+            Ok(RenameCommit::Unchanged(_)) => {
+                (self.on_cancel)();
+                cx.notify();
+            }
+            Ok(RenameCommit::Replacement { to, .. }) => match (self.validate)(&to) {
+                Ok(()) => (self.on_commit)(to),
+                Err(failure) => {
+                    self.state.fail(failure.reason);
+                    cx.notify();
+                }
+            },
             Err(reason) => {
                 self.state.fail(reason);
-                cx.notify();
-                return;
-            }
-        };
-        let target = commit.target().to_path_buf();
-        match (self.validate)(&target) {
-            Ok(()) => (self.on_commit)(target),
-            Err(failure) => {
-                self.state.fail(failure.reason);
                 cx.notify();
             }
         }

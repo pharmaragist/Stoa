@@ -1,16 +1,40 @@
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+
 use stoa_core::api::Entry;
 
+fn contains_folded(text: &str, needle: &str) -> bool {
+    text.to_lowercase().contains(needle)
+}
+
+fn contains_in_name(name: &OsStr, needle: &str) -> bool {
+    let mut bytes = name.as_bytes();
+    loop {
+        match std::str::from_utf8(bytes) {
+            Ok(text) => return contains_folded(text, needle),
+            Err(error) => {
+                let valid = error.valid_up_to();
+                if valid > 0 {
+                    let text = std::str::from_utf8(&bytes[..valid]).expect("valid utf-8 prefix");
+                    if contains_folded(text, needle) {
+                        return true;
+                    }
+                }
+                match error.error_len() {
+                    Some(len) => bytes = &bytes[valid + len..],
+                    None => return false,
+                }
+            }
+        }
+    }
+}
+
 pub fn matches(entry: &Entry, query: &str) -> bool {
-    let needle = query.trim();
+    let needle = query.trim().to_lowercase();
     if needle.is_empty() {
         return true;
     }
-    let needle = needle.to_lowercase();
-    entry
-        .name
-        .to_string_lossy()
-        .to_lowercase()
-        .contains(&needle)
+    contains_in_name(&entry.name, &needle)
 }
 
 pub fn filter_entries(entries: &[Entry], query: &str) -> Vec<Entry> {

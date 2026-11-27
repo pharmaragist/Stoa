@@ -1,14 +1,23 @@
 use std::cmp::Ordering;
+use std::os::unix::ffi::OsStrExt;
 
 use stoa_core::api::{Entry, EntryKind, ListOptions, SortDirection, SortKey};
 
-use super::filter_entries;
+use super::matching::filter_entries;
 
 fn rank(entry: &Entry) -> u8 {
     match entry.kind {
         EntryKind::Directory => 0,
         _ => 1,
     }
+}
+
+fn name_order(a: &Entry, b: &Entry) -> Ordering {
+    a.name.as_bytes().cmp(b.name.as_bytes())
+}
+
+fn path_order(a: &Entry, b: &Entry) -> Ordering {
+    a.path.as_os_str().as_bytes().cmp(b.path.as_os_str().as_bytes())
 }
 
 pub fn order_entries(entries: &mut [Entry], options: &ListOptions) {
@@ -19,7 +28,7 @@ pub fn order_entries(entries: &mut [Entry], options: &ListOptions) {
         }
 
         let by_key = match options.sort_key {
-            SortKey::Name => a.name.cmp(&b.name),
+            SortKey::Name => name_order(a, b),
             SortKey::Size => a.size.cmp(&b.size),
             SortKey::Modified => a.modified.cmp(&b.modified),
             SortKey::Kind => a.kind.cmp(&b.kind),
@@ -29,7 +38,8 @@ pub fn order_entries(entries: &mut [Entry], options: &ListOptions) {
             SortDirection::Descending => by_key.reverse(),
         };
         directed
-            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| name_order(a, b))
+            .then_with(|| path_order(a, b))
             .then_with(|| a.id.cmp(&b.id))
     });
 }

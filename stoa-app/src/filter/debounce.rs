@@ -8,7 +8,7 @@ pub struct Debounce<T> {
     generation: u64,
 }
 
-impl<T: Clone> Debounce<T> {
+impl<T> Debounce<T> {
     pub fn new(interval: Duration) -> Self {
         Self {
             interval,
@@ -42,11 +42,12 @@ impl<T: Clone> Debounce<T> {
     }
 
     pub fn poll(&mut self, now: Instant) -> Option<(u64, T)> {
-        if !self.is_pending() || self.deadline.is_none_or(|deadline| now < deadline) {
+        if self.deadline.is_none_or(|deadline| now < deadline) {
             return None;
         }
+        let value = self.pending.take()?;
         self.deadline = None;
-        Some((self.generation, self.pending.take()?))
+        Some((self.generation, value))
     }
 
     pub fn cancel(&mut self) {

@@ -81,3 +81,12 @@ Still deferred with explicit risk ownership:
 - The harness reports `stoa-perf/1` JSON on stdout, p95 thresholds of 100 ms for 10k open, 100 ms for 100k open, 100 ms for filter, and 16 ms for the CPU-only keypress-to-frame proxy, and exits non-zero on failures.
 - C7 could not validate thresholds because `list()` was still `todo!()` in its worktree. With C1 now merged, the post-merge release performance gate is running with default runs/warmup; no pass is claimed until it reports.
 - Filter remains an in-memory substring over cached entries and "open to first rows" measures 50 rows from the full `Vec`; both are explicit proxies over the frozen `list()` API until a streaming or filter API is added.
+
+## 2026-11-27 — Post-C1 perf gate FAILED
+
+- Release gate with `runs=21`, `warmup=3`, fixture root `/dev/shm/stoa-bench-LqfNPP` (tmpfs because the shared `/tmp` cache was under quota) exited `1`.
+- 10k open p95 **211.761 ms** / 100 ms **FAIL**; 100k open p95 **1533.063 ms** / 100 ms **FAIL**; filter p95 **81.645 ms** / 100 ms PASS; keypress proxy p95 **0.002 ms** / 16 ms PASS.
+- The failure is structural: frozen `Backend::list` returns a full sorted `Vec`, while criterion 1 requires first rows under 100 ms. The harness measures 50 rows from that full `Vec`.
+- The `/dev/shm` fixture location is an environmental caveat, but the miss is large enough to treat as a code/API issue, not a quota artifact.
+- Re-dispatched to C1 under Wave 3: add a streaming first-rows/window path in C1-owned listing code without editing `stoa-core::api`. C7 will retarget the open metric only after that lands.
+- No threshold pass is claimed. Full evidence is in `/tmp/opencode/stoa-perf-gate.json` and `/tmp/opencode/stoa-perf-gate.human`.

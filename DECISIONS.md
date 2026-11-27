@@ -12,3 +12,15 @@
 - Drag and drop is informational only and unverified. Wayland DND uses `wl_data_source` / `wl_data_offer`, not the clipboard path; recorded steps in `spikes/clipboard/DRAG_AND_DROP.md` will be used during integration.
 - Runtime libs for the spike binary: `libgcc_s.so.1`, `libc.so.6`, `ld-linux-x86-64.so.2` (max `GLIBC_2.39`), no X11/Wayland/EGL/fontconfig/dbus linkage. The full GPUI runtime-library measurement still belongs to S1.
 - No `stoa-core::api` contract change requested. Branch stays unmerged until the M0 decision pass.
+
+## 2026-11-27 — M3 token source
+
+- The user-pointed path is `/home/pharmaracist/.config/matugen/templates/applications` (plural). A2 must model token role names on matugen's `colors.<role>.default.hex` vocabulary as used in `luciole.toml`, `zed.json`, and `opencode.json`.
+- Noon's `Colors.m3.*` names (`m3surface`, `m3onSurfaceVariant`, `m3secondaryContainer`, etc.) are a vocabulary reference only. Noon's QML `AGENTS.md` does not apply to Stoa's Rust code.
+- Rust structs stay snake_case semantic tokens; raw color values remain confined to the theme module.
+
+## 2026-11-27 — Agent build discipline
+
+- No speculative builds. Subagents may run `cargo build/check/clippy/fmt/test` only to validate a concrete change they just made or an explicit gate in their brief.
+- Prefer targeted `-p <crate>` commands and filtered tests over repeated workspace-wide runs.
+- Explicit release-build gates remain allowed: S1 frame-time measurement and C7 perf harness.

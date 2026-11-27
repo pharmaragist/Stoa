@@ -1,98 +1,135 @@
-# Stoa runtime libraries and remaining M0 workarounds
+# Stoa runtime evidence and remaining M0 boundaries
 
-Status: the M0 Binary/runtime-library gate is **unverified**. No `stoa` release binary exists on this branch, so no `ldd`, `readelf`, clean-machine, KDE window, real 100k GPUI frame, live input, or live hot-reload timing result is claimed here. This file records what is known and what the supervisor still has to run.
+Status: M0 verdict is **no-go**. This file records measured evidence only. It does not claim KDE Plasma acceptance, clean-machine launch, real 100k GPUI frame time, live input, live hot reload, Dolphin clipboard interop, DND observation, or live correctness of the latest UI/feature changes.
 
-## Evidence used
+## Evidence base
 
-- `SCOPE.md` lines 22-39 define the M0 gates. The Binary gate requires a release binary that runs on a clean machine and a list of its runtime libraries.
-- `DECISIONS.md` lines 3-14 record S3's clipboard result. The only measured dynamic dependencies are from the throwaway `spikes/clipboard` release binary `target/release/uri-list`, not from a GPUI window.
-- `DECISIONS.md` lines 109-123 record that S1's release build was killed by an external SIGTERM, leaving the Wayland window, 100k virtual-list runtime, and frame-time p95 unverified. Lines 140-149 record strict Wayland-only feature selection and the C7 release perf pass.
-- The S1 spike graph on `spike/window` (`spikes/window/Cargo.lock`) contains `gpui-pre-platform`, `gpui-pre-linux`, `gpui-pre-wgpu`, `wayland-client`, `wayland-backend`, `wayland-sys`, `wayland-cursor`, `wayland-protocols`, `xkbcommon`, `wgpu`, `ash`, `khronos-egl`, `zed-font-kit`, `freetype-sys`, and `yeslogic-fontconfig-sys`. It contains no `arboard`, `x11`, `x11rb`, `xcb`, `scap`, or `zed-scap` package.
-- The current workspace lockfile does not yet list `wl-clipboard-rs` or `gpui-pre-platform` after the edit-only scaffolding, and `stoa-app/Cargo.toml` has no `[[bin]]` target. Re-resolve and confirm a real `stoa` binary target before treating any of the expectations below as measurements.
+- `SCOPE.md` M0 gates define the pass conditions, including a KDE Plasma Wayland window, 16 ms frame p95, Dolphin clipboard interop, hot reload under 100 ms, and a clean-machine release binary with a runtime-library list.
+- `DECISIONS.md` records Q1's exact rule: `go-with-workarounds` only if every workaround is recorded and accepted; otherwise `no-go`. None of the eight workarounds has M0 acceptance.
+- Integration is complete on `main`; the recorded head after the UX/reentrancy fixes is `22a77fa`.
+- Serialized gates at `22a77fa` all pass: `cargo fmt --all --check`, `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`. The final test run reports **237 passed, 0 failed**. Builds used `CARGO_BUILD_JOBS=$(nproc)` with a `/dev/shm` target, one gate at a time.
+- `/dev/shm/c7-perf.json` is the C7 perf evidence.
+- `/dev/shm/stoa-window-target/release/stoa` is the measured release binary.
+- After the user's explicit `stop messing with my workspaces` instruction, no further live compositor launch, focus/input injection, screenshot, or workspace change is permitted without explicit permission. No such evidence has been generated since that instruction.
 
-## Theme token input for live reload tests
+## Configuration and theme token input
 
-Stoa reads `~/.config/stoa/tokens.toml`. The matugen template is `~/.config/matugen/templates/applications/stoa.toml` (tracked in the Noon dotfiles as `dots/shared/home/.config/matugen/templates/applications/stoa.toml`) and is registered as `[templates.stoa]` in matugen's config. It emits partial `[light.colors]` and `[dark.colors]` overrides using the exact luciole/M3 role names; typography, spacing, shape, elevation, and motion stay at bundled defaults. A generated file from source color `#90cef3` is in place for hot-reload testing. To regenerate only Stoa without reloading the rest of the desktop palette, use a minimal matugen config pointing at that template and the same output path.
+Stoa reads configuration from `~/.config/stoa/`. `tokens.toml` may set a top-level `mode = "dark" | "light"`; the default is dark. Color overrides use the exact luciole/M3 role names and are merged into bundled tokens. Raw hex values belong only in `stoa-app/src/theme/tokens.rs`; no raw px nudges are allowed in component code.
 
-## Expected runtime libraries for a Wayland-only GPUI `stoa`
+The matugen template is `~/.config/matugen/templates/applications/stoa.toml` (tracked in the Noon dotfiles as `dots/shared/home/.config/matugen/templates/applications/stoa.toml`) and is registered as `[templates.stoa]` in matugen's config. It emits partial `[light.colors]` and `[dark.colors]` overrides; typography, spacing, shape, elevation, and motion stay at bundled defaults. A generated file from source color `#90cef3` is in place for hot-reload testing. To regenerate only Stoa without reloading the rest of the desktop palette, use a minimal matugen config pointing at that template and the same output path.
 
-These are **expectations**, not measured results for `stoa`.
+## Binary and linkage — measured, not clean-machine accepted
 
-| Library | Basis | Status for `stoa` |
+| Item | Evidence | Boundary |
 |---|---|---|
-| `libc.so.6`, `libgcc_s.so.1`, `/lib64/ld-linux-x86-64.so.2` | Directly measured `NEEDED` entries for the S3 `uri-list` release binary. | Expected baseline. `readelf --version-info` on that spike required at most `GLIBC_2.39`; the full binary may require the same or a newer symbol version. |
-| `libwayland-client.so.0` | S1 graph: `gpui-pre-linux` depends on `wayland-client` / `wayland-backend` / `wayland-sys`. | Expected once a real Wayland window is linked. Absent from the clipboard-only spike because that binary opens no window. `wayland-sys` can load dynamically, so it may appear in `LD_DEBUG=libs` output but not in `readelf -d`. |
-| `libxkbcommon.so.0` | S1 graph: `gpui-pre-linux` depends on `xkbcommon`. | Expected for keyboard mapping in a real window. Not measured. |
-| `libfontconfig.so.1`, `libfreetype.so.6` | S1 graph: `gpui-pre-wgpu` depends on `zed-font-kit`, which depends on `yeslogic-fontconfig-sys` and `freetype-sys`. | Expected for text shaping and font discovery. Not measured. |
-| `libEGL.so.1`, `libGLESv2.so.2`, and/or `libvulkan.so.1` | S1 graph: `wgpu`, `khronos-egl`, and `ash` are present. | Renderer-backend dependent. These may be `dlopen`ed at runtime and therefore absent from `ldd` / `readelf -d`; confirm with `LD_DEBUG=libs`. |
-| No `libX11.so*`, `libxcb.so*`, `libXext.so*`, `libXcursor.so*`, `libXrandr.so*`, `libXi.so*` | Strict Wayland-only graph: patched `gpui-pre` features are `default`, `font-kit`, `wayland`, `windows-manifest`; `x11` is declared but unselected. No X11 package in the S1 graph. | Expected absent. Any appearance is a regression and must block the gate. |
-| No `libdbus-1.so*`, `libssl.so*`, `libcrypto.so*` in the recorded graph | `zbus` is pure Rust and no OpenSSL package is present in the S1 lockfile. | Expected absent, but still check the final binary. |
+| Binary path | `/dev/shm/stoa-window-target/release/stoa` | Release binary exists; clean-machine run not performed |
+| ELF type | `readelf -h`: `Type: DYN (Position-Independent Executable file)` | Linkage evidence only |
+| `NEEDED` entries | `libxkbcommon.so.0`, `libgcc_s.so.1`, `libm.so.6`, `libc.so.6`, `ld-linux-x86-64.so.2` | Exact `readelf -d` result for this binary; no X11, D-Bus, or OpenSSL `NEEDED` entries |
+| `ldd` | Resolves all listed libraries; no `not found` | Local machine only; does not prove a clean machine |
+| glibc symbols | `readelf --version-info` requires up to `GLIBC_2.43` | Clean machine must provide at least `GLIBC_2.43` |
+| Forbidden linkage | No NEEDED entry matching X11, xcb, D-Bus, OpenSSL, or SSL | Absence from `NEEDED` does not rule out every runtime `dlopen`; use `LD_DEBUG` as below |
+| Runtime-loaded libraries | `LD_DEBUG=libs` showed `libwayland-client`, `libxkbcommon`, `libvulkan`, `libEGL` | These may be runtime-loaded and absent from `NEEDED`; observed on this machine, not a clean-machine pass |
 
-Clean-machine prerequisites from the S3 record: Linux x86-64 with glibc providing at least `GLIBC_2.39`, `libgcc_s.so.1`, and the loader; a live Wayland compositor socket with `WAYLAND_DISPLAY` and `XDG_RUNTIME_DIR` set; no X11 server or X11 headers. Clipboard interop additionally needs a compositor data-control protocol such as `zwlr_data_control_v1`; do not accept an X11 fallback. The clean-machine run itself is still pending.
+## Window and visual evidence
 
-## Exact remaining M0 workarounds
+- Real Niri Wayland window captures exist at:
+  - `/tmp/opencode/stoa-startup-focused.png`
+  - `/tmp/opencode/stoa-fixed-click.png`
+- These are evidence that a real `stoa` window was opened on Niri. They are **not** evidence of KDE Plasma acceptance.
+- The earlier spike evidence recorded `WINDOW_STATE decorations=Ok(Server) rows=100000` with `/tmp/opencode/stoa-spike.png`; it remains spike evidence, not integrated-app acceptance.
+- A limited smoke run on a pre-inline-create build found fresh launch/no panic, startup listing, and new-folder creation PASS. Double-click open, keyboard matrix, and hot reload were UNVERIFIED. The current inline-create behavior has no live smoke result.
+- Malformed local font warnings garble OCR captures. Do not use OCR text from these screenshots as evidence of labels or shortcuts; record visual state from the window itself or fix the font source first.
+- Any future visual testing must use an explicitly invoked isolated Wayland harness and must not touch the user's workspaces. See `stoa-app/MONITOR.md` for the opt-in policy once that document is present. Agents must not launch it during normal development.
 
-1. **KDE window smoke test — unverified.** S1's release build was killed externally and the spike environment used Niri, not KDE Plasma. Workaround: on a KDE Plasma Wayland session, start the release `stoa` binary with `DISPLAY` unset and record that a window opens and that decorations are acceptable. A pass requires a KDE session record; decorations may be server-side or client-side if they look right.
-2. **Real 100k draw p95 — unverified.** C7's recorded pass is a CPU-only proxy: `keypress_to_frame_proxy` p95 0.001 ms against 16 ms, with open metrics using `list_window(offset 0, limit 50)` and no GPUI frame. Workaround: instrument a release GPUI run with 100,000 rows on KDE Plasma Wayland, collect frame-time p95 over repeated runs after warmup, and compare with the 16 ms gate. Do not substitute the C7 proxy value for the real frame measurement. The S1 spike used `FrameTimingCollector` with `WARMUP_FRAMES = 30` and `PHASE_FRAMES = 180`; reuse that protocol if possible.
-3. **Composition and runtime input — unverified.** S2 used simulated keys and injected marked text through `ElementInputHandler` in a test context. Workaround: on the live KDE Wayland window, check typing, backspace, selection, and an IME composition commit in `Input`; record the IME and compositor used. Test-context composition is not a pass of real input.
-4. **Hot-reload timing — unmeasured.** `stoa-app/src/theme/mod.rs` watches the token file and calls `cx.refresh_windows()` after a change; a keymap poll test fits its budget. No live-window measurement exists, and the code calls `refresh_windows()` while `SCOPE.md` names `refresh_all_windows()`. Workaround: edit the active token file in a running release window and time the visible update; record the measured latency against the 100 ms gate. Do not claim the gate from code inspection or unit tests.
-5. **Dolphin clipboard interop — deferred.** S3 verified the `text/uri-list` MIME contract with `wl-copy` / `wl-paste`, but Dolphin was not installed. Strict Wayland-only remediation removed `arboard` and requires `wl-clipboard-rs`; the old `arboard::Get::file_list` path drops non-UTF-8 and canonicalization-failing paths. Workaround before M1: parse raw `text/uri-list` to exact `OsString` paths, keep clipboard ownership in the long-lived app, and repeat Stoa-to-Dolphin and Dolphin-to-Stoa copy/paste on a KDE machine with Dolphin. Until then, MIME-contract evidence is not end-to-end interop evidence.
-6. **Drag and drop — informational only.** No DND implementation is in scope for v0.1 and no drag was observed in the spike environment. Workaround: follow the recorded raw `wl_data_source` / `wl_data_offer` observer steps for drags to and from Dolphin on a KDE machine, log MIME types and source actions, and record behavior. This is not a pass/fail gate.
-7. **Binary and clean-machine run — pending.** The only measured `ldd` result is the S3 `uri-list` spike with `libgcc_s.so.1`, `libc.so.6`, and the loader. Workaround: once a release `stoa` binary exists, run the verification commands below, then copy only that binary to a clean x86-64 Linux machine with the declared runtime libraries and a Wayland session and start it there. Record the full `NEEDED` list, maximum glibc symbol version, and clean-machine result.
+## Performance evidence — passing proxies only
 
-## Commands for the supervisor
+| Metric | p95 | Threshold | Result | Scope |
+|---|---:|---:|---|---|
+| 10k directory open to first rows | 4.848 ms | 100 ms | PASS | `list_window(offset 0, limit 50)`, release, 21 runs, 3 warmup |
+| 100k directory open to first rows | 64.559 ms | 100 ms | PASS | Core/CPU proxy using `list_window(offset 0, limit 50)`; no full-list read; not a GPUI frame |
+| 100k filter result | 11.709 ms | 100 ms | PASS | C7 in-memory filter proxy |
+| Keypress-to-frame proxy | 0.001 ms | 16 ms | PASS | Explicit `proxy: true`, CPU-only selection walk; not GPUI draw p95 |
 
-Run compiler commands only under the serialized policy recorded in `DECISIONS.md`: `CARGO_BUILD_JOBS=1`, `CARGO_INCREMENTAL=0`, one shared target directory, and no parallel validation. No compiler command was run by the agent that wrote this file.
+The C7 JSON reports overall `pass: true`. This does **not** satisfy the real 16 ms GPUI frame gate.
 
-Precondition: a `stoa` binary target must exist. The current `stoa-app` crate has no `[[bin]]`, so use the S1 spike binary path instead if the supervisor has not added the target, and record that substitution.
+## Unverified boundaries
+
+| Boundary | Status | Required evidence |
+|---|---|---|
+| KDE Plasma Wayland window | Unverified | Real release `stoa` window on KDE Plasma Wayland with `DISPLAY` unset; decorations acceptable |
+| Clean-machine runtime | Unverified | Copy the binary to a clean x86-64 Linux machine with glibc at least 2.43, `libxkbcommon`, `libgcc_s`, `libm`, `libc`, loader, and a Wayland session; launch successfully |
+| Real 100k GPUI draw p95 | Unmeasured | Instrument release GPUI frame time over repeated warmup runs; compare p95 with 16 ms |
+| Hot reload under 100 ms | Unmeasured | Edit active token file in a running release window and time edit-to-visible-redraw |
+| Live keyboard, focus, composition, and right-click menu | Unverified | Full keyboard matrix and context-switch smoke; Wayland virtual-input workaround is available because `ydotool` is unusable due to uinput permission and socket failures |
+| Dolphin clipboard interop | Unverified | Stoa-to-Dolphin and Dolphin-to-Stoa `text/uri-list` copy/paste on KDE with Dolphin installed |
+| DND | Informational but unrecorded | Observe drags to and from Dolphin; record MIME types and source actions |
+| Rename pairing | Known limitation | Frozen `Change` emits `Removed(old)` plus `Renamed(new)`; callers cannot pair from `Change` alone; contract v3 or explicit acceptance required |
+| Latest UI/feature changes | Unverified live | Post-fix gates pass, but no live interaction evidence after the inline-create/reentrancy changes or the pending sidebar/settings/properties drafts |
+
+## Live smoke results
+
+Fill these entries only with explicit permission, from an isolated session, using the current release binary and recording the exact binary hash/path used. Do not touch the user's workspaces.
+
+| Check | Result |
+|---|---|
+| New folder creation: `Ctrl+Shift+N`, inline editor default `New folder`, typed name, `Enter`, and collision retry | `[LIVE SMOKE PENDING]` |
+| Escape during inline create creates nothing | `[LIVE SMOKE PENDING]` |
+| Double-click open on a file row | `[LIVE SMOKE PENDING]` |
+| Keyboard matrix: `j/k/h/l`, `/`, `Esc`, `Enter`, `F2`, `Alt+Up/Left/Right`, `Ctrl+Z`, `Ctrl+C/X/V` | `[LIVE SMOKE PENDING]` |
+| Text input: typing, backspace, selection, composition commit | `[LIVE SMOKE PENDING]` |
+| Right-click context menu and grouped headings/shortcuts | `[LIVE SMOKE PENDING]` |
+| Sidebar Places/Drives/Pinned navigation and Feedback row | `[LIVE SMOKE PENDING]` |
+| Settings popup: icons, thumbnails, icon scale | `[LIVE SMOKE PENDING]` |
+| Properties popup: single and multi-selection | `[LIVE SMOKE PENDING]` |
+| 100k-row startup and real GPUI frame p95 | `[LIVE SMOKE PENDING]` |
+| Token-file edit to visible redraw latency | `[LIVE SMOKE PENDING]` |
+| Dolphin clipboard copy/paste in both directions | `[LIVE SMOKE PENDING]` |
+| DND observations in both directions | `[LIVE SMOKE PENDING]` |
+| Clean-machine launch | `[LIVE SMOKE PENDING]` |
+
+## Evidence collection protocol
+
+Run compiler commands under the serialized policy recorded in `DECISIONS.md`: one gate at a time, `CARGO_BUILD_JOBS=$(nproc)`, and a `/dev/shm` target. Do not run 100 concurrent compiler or subagent processes; that pattern previously caused a machine emergency and disk-quota failure. No compiler command should be run while another gate is active.
+
+Verify the measured binary:
 
 ```sh
-export CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0
-export CARGO_TARGET_DIR=/tmp/opencode/stoa-shared-target
-export STOA_BIN="$CARGO_TARGET_DIR/release/stoa"
-cargo build --release -p stoa-app --bins
-test -x "$STOA_BIN" || printf 'stoa binary target missing\n'
-```
-
-Verify runtime libraries once `$STOA_BIN` is executable:
-
-```sh
+STOA_BIN=/dev/shm/stoa-window-target/release/stoa
 ldd "$STOA_BIN"
+readelf -h "$STOA_BIN" | grep 'Type:'
 readelf -d "$STOA_BIN" | grep NEEDED
 readelf --version-info "$STOA_BIN" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 1
-readelf -h "$STOA_BIN" | grep 'Type:'
 ```
 
-Check for forbidden X11 or missing-library linkage:
+Forbidden linkage check; any output is a failure, and empty output is meaningful only after the preceding commands succeeded:
 
 ```sh
+readelf -d "$STOA_BIN" | grep NEEDED | grep -E 'libX11|libxcb|libXext|libXcursor|libXrandr|libXi|libSM|libICE|libdbus|libssl|libcrypto'
 ldd "$STOA_BIN" | grep 'not found'
-readelf -d "$STOA_BIN" | grep NEEDED | grep -E 'libX11|libxcb|libXext|libXcursor|libXrandr|libXi|libSM|libICE'
 ```
 
-Any output from those two checks is a failure. Empty output is only meaningful after the preceding `ldd` and `readelf` commands succeeded.
-
-Check runtime-loaded renderer and platform libraries; `ldd` and `readelf -d` do not show `dlopen`ed libraries:
+Runtime-loaded platform/renderer libraries; use a timeout because the app stays open:
 
 ```sh
-LD_DEBUG=libs "$STOA_BIN" 2>&1 | grep -Ei 'wayland|xkbcommon|EGL|GLES|vulkan|fontconfig|freetype'
+timeout 5s env -u DISPLAY LD_DEBUG=libs "$STOA_BIN" 2>&1 |
+  grep -Ei 'wayland|xkbcommon|EGL|GLES|vulkan|fontconfig|freetype'
 ```
 
-KDE window smoke test and clean-machine run:
+KDE Plasma smoke check; run only with explicit user permission, in a real KDE Wayland session, and record `WAYLAND_DISPLAY` if it is not inherited:
 
 ```sh
-printf '%s %s\n' "$XDG_SESSION_TYPE" "$WAYLAND_DISPLAY"
+printf '%s %s %s\n' "$XDG_SESSION_TYPE" "$XDG_SESSION_ID" "$WAYLAND_DISPLAY"
 loginctl show-session "$XDG_SESSION_ID" -p Type
-install -Dm755 "$STOA_BIN" /tmp/stoa-clean/stoa
-env -u DISPLAY XDG_SESSION_TYPE=wayland XDG_RUNTIME_DIR=/run/user/$(id -u) /tmp/stoa-clean/stoa
+env -u DISPLAY XDG_SESSION_TYPE=wayland "$STOA_BIN"
 ```
 
-The last command must be run in a KDE Plasma Wayland session (or on the clean Wayland machine) and record whether the window opens. Set `WAYLAND_DISPLAY` explicitly if it is not inherited.
+Clean-machine check: copy only the release binary plus the measured runtime prerequisites, then launch with a Wayland compositor and no X11 fallback. Record the machine, glibc version, `ldd` output, and whether the window opens.
 
-Recheck the C7 proxy without treating it as the real GPUI frame measurement:
+C7 proxy recheck, without treating it as GPUI frame evidence:
 
 ```sh
-TMPDIR=/dev/shm cargo run --release -p stoa-bench -- --runs 21 --warmup 3 > /tmp/opencode/stoa-perf-recheck.json
+TMPDIR=/dev/shm cargo run --release -p stoa-bench -- --runs 21 --warmup 3 \
+  > /tmp/opencode/stoa-perf-recheck.json
 ```
 
-Manual checks still required on KDE with Dolphin installed: real 100k GPUI frame p95; typed/backspaced/selected/IME-composed input; token-file edit to visible window latency under 100 ms; Stoa-to-Dolphin and Dolphin-to-Stoa `text/uri-list` copy/paste; and DND observer runs in both directions. Record each as verified with evidence or leave it explicitly unverified.
+Re-verdict rule: if every item in the `DECISIONS.md` workaround ledger is accepted, the outcome may become `go-with-workarounds`. If any row remains unaccepted, M0 remains `no-go`.

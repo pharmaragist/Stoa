@@ -148,21 +148,56 @@ Still deferred with explicit risk ownership:
 - Strict Wayland-only feature verification: current `gpui-pre` fingerprints from the patched vendored crate show `features = ["default", "font-kit", "wayland", "windows-manifest"]`, with no `x11`. No `arboard`, `x11rb`, `xcb`, or `zed-scap` artifacts exist in the current target dirs. `x11` still appears only as an unselected declared feature in `gpui-pre`.
 - C7 release perf gate passed at `runs=21`, `warmup=3`, `TMPDIR=/dev/shm`, `CARGO_TARGET_DIR=/dev/shm/stoa-perf-release-target`: 10k open p95 **4.848 ms** / 100 ms, 100k open p95 **64.559 ms** / 100 ms, filter p95 **11.709 ms** / 100 ms, keypress proxy p95 **0.001 ms** / 16 ms; overall **PASS**. Evidence: `/dev/shm/c7-perf.json` and `/dev/shm/c7-perf.err`. Open metrics use `list_window(offset 0, limit 50)` with no full-list read.
 
-## 2026-11-27 — Q1 final verdict and exact M0 workarounds
+## 2026-11-27 — Final M0 verdict: NO-GO
 
-Q1's final read-only review was at `c3fa823`. Verdict: **not a clean go**. M0 is **go-with-workarounds only** if every workaround below is recorded and accepted; otherwise it is **no-go**. Q1 sign-off covers mechanical gates (fmt, Clippy, tests, C7 perf) only. Full merge/v0.1 acceptance sign-off remains withheld until the P0/P1 findings are either accepted under these workarounds or fixed and verified end to end.
+**Verdict: `no-go`.**
 
-The P0 findings at Q1 time were: no integrated `stoa` binary/app shell, action namespaces disagreeing with the keymap (`stoa::*` vs `nav::*` / `filter::*` / `stoa_rename::*`), and no clipboard after the strict Wayland-only removal of `arboard`. The P1 findings were: no app caller of `Backend::watch`, full-list filtering where a windowed path was possible, concurrent same-token undo, lossy non-UTF-8 rename commits, silently skipped newly arising conflicts, and an unproduction-wired context menu.
+M0 is not a clean go. It is also not `go-with-workarounds`. Q1's rule is exact: `go-with-workarounds` is allowed only if every recorded workaround is **accepted**; otherwise the outcome is `no-go`. In the ledger below, none of the eight Q1 workarounds has an accepted M0 sign-off. KDE Plasma acceptance, real 100k GPUI frame time, live input, hot-reload latency, Dolphin clipboard interop, DND observation, clean-machine launch, and rename pairing remain open. Therefore the M0 decision is `no-go`.
 
-Exact workarounds and remaining evidence boundaries:
+Q1's mechanical sign-off still stands for the gates recorded at that time. It does not cover live acceptance or workaround acceptance.
 
-- **KDE Plasma Wayland window smoke test:** the 100k-row M0 spike has now opened on `/run/user/1000/wayland-1` with server-side decorations (`WINDOW_STATE decorations=Ok(Server) rows=100000`) and screenshot `/tmp/opencode/stoa-spike.png`. This is spike evidence, not real-`stoa` acceptance. The real `stoa` window must still be opened and inspected on KDE Plasma Wayland before sign-off.
-- **Real 100k draw p95:** the passing 64.559 ms figure is C7's CPU/core `list_window` proxy, not a GPUI frame-time measurement. GPUI draw p95 for 100k rows remains unmeasured; do not claim the visual gate passes from C7 alone.
-- **Composition and real input:** spike construction and keymap wiring are verified in code, but live composition, focus, typed actions, right-click menu behavior, and real keyboard/mouse input in the integrated app remain unverified until the binary is run.
-- **Hot reload `<100 ms`:** code paths use notify → channel → `reload` → `cx.refresh_windows()` with no debounce, but no wall-clock measurement was taken. Treat the `<100 ms` gate as unmeasured; time a token/keymap file edit to first redraw before claiming it.
-- **Clipboard interop:** `wl-clipboard-rs` owns `text/uri-list` in the long-lived app process and percent-decodes to exact `OsString`. Dolphin is absent from this environment, so literal Dolphin↔Stoa copy/cut round-tripping is deferred/unverified; S3 used `wl-copy`/`wl-paste` as a peer only. Cut hints use de facto GNOME/KDE MIME conventions and are best-effort.
-- **DND:** drag-and-drop is informational/out of scope for v0.1 acceptance; do not treat it as passing.
-- **Clean-machine runtime library run:** only spike `ldd` evidence and the compiled dependency graph exist. The full `stoa` binary runtime library list, clean-machine launch, and absence of X11/dbus/OpenSSL runtime linkage remain pending; see `stoa-app/RUNTIME.md` for the exact commands.
-- **Rename pairing:** with frozen `Change`, a rename is still emitted as `Removed(old)` + `Renamed(new)`; callers cannot pair them from `Change` alone. Fixing this needs contract v3 (old-path field or paired event). Watch coalescing is hardened but this limitation is explicit.
+### Evidence recorded since Q1
 
-Integration status after Q1: 29 of 30 UI work packages have merged; `stoa-core`/`stoa-app` library code compiles cleanly after the serialized integration fix commit `4e4d2b7`, and the lockfile now includes `wl-clipboard-rs`. The app-shell branch is still pending. Final fmt, Clippy, workspace tests, and any perf rerun must happen only after that binary lands.
+- **Integration complete:** all 30 UI branches merged. `main` HEAD after the recorded fixes is `22a77fa` (`Fix UI layout, startup, inline create, and operation reentrancy`).
+- **Serialized gates pass at `22a77fa`:** `cargo fmt --all --check`, `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` all pass. The final test run reports **237 passed, 0 failed**. Builds used `CARGO_BUILD_JOBS=$(nproc)` with a `/dev/shm` target.
+- **C7 release perf gate passed with scope limits:** `/dev/shm/c7-perf.json` reports `schema: stoa-perf/1`, `platform: linux-wayland`, `profile: release`, `runs: 21`, `warmup: 3`, overall `pass: true`.
+  - 10k directory open to first rows: p95 **4.848 ms** / 100 ms PASS.
+  - 100k directory open to first rows: p95 **64.559 ms** / 100 ms PASS, using `list_window(offset 0, limit 50)`; this is a core/CPU proxy, not a GPUI frame measurement.
+  - 100k filter result: p95 **11.709 ms** / 100 ms PASS.
+  - Keypress-to-frame proxy: p95 **0.001 ms** / 16 ms PASS, explicitly `proxy: true` and CPU-only.
+  - The 16 ms frame gate is **not** proven by this JSON. Real 100k GPUI draw p95 remains unmeasured.
+- **Release binary and linkage measured:** `/dev/shm/stoa-window-target/release/stoa` exists and is a PIE (`Type: DYN`). `readelf -d` `NEEDED` entries are exactly `libxkbcommon.so.0`, `libgcc_s.so.1`, `libm.so.6`, `libc.so.6`, and `ld-linux-x86-64.so.2`. No X11, D-Bus, or OpenSSL `NEEDED` entries are present. `ldd` reports no `not found`. `readelf --version-info` requires up to **GLIBC_2.43**. `LD_DEBUG=libs` showed runtime loading of `libwayland-client`, `libxkbcommon`, `libvulkan`, and `libEGL`.
+- **Window evidence measured but not accepted:** real Niri Wayland window captures exist at `/tmp/opencode/stoa-startup-focused.png` and `/tmp/opencode/stoa-fixed-click.png`. The M0 gate requires KDE Plasma Wayland, so this is evidence of a real window, not KDE acceptance. The earlier spike record (`WINDOW_STATE decorations=Ok(Server) rows=100000`, `/tmp/opencode/stoa-spike.png`) remains spike-only evidence.
+- **Live smoke boundary:** a limited smoke run on a pre-inline-create build found fresh launch/no panic, startup listing, and new-folder creation PASS. Double-click open, keyboard matrix, and hot reload were UNVERIFIED. The current inline-create behavior has no live smoke result.
+- **Stop-workspaces constraint:** after the user's explicit instruction, no further live Wayland focus/input, screenshot, compositor launch, or workspace changes are allowed without explicit permission. No such evidence has been generated since that instruction.
+
+### Q1 workaround ledger
+
+| Workaround | Why needed | Evidence | Accepted? (yes/no) |
+|---|---|---|---|
+| Use real Niri window screenshots as interim window evidence | M0 requires a window on KDE Plasma Wayland; the release build was killed externally and current live evidence is Niri-only | `/tmp/opencode/stoa-startup-focused.png` and `/tmp/opencode/stoa-fixed-click.png`; earlier spike `decorations=Ok(Server) rows=100000`; no KDE Plasma session record | no |
+| Substitute C7 CPU/core metrics for the 16 ms frame gate | C7 does not render GPUI frames; the gate is keypress-to-frame p95 | `/dev/shm/c7-perf.json`: 10k 4.848 ms, 100k 64.559 ms, filter 11.709 ms, keypress proxy 0.001 ms; `proxy: true` on keypress; no GPUI frame capture | no |
+| Use simulated/test-context input and a Wayland virtual-input path for live input | Full keyboard and composition matrix is unverified; `ydotool` is unusable here because of uinput permission and socket failures | Code-level keymap/action wiring only; Wayland virtual-input workaround exists but has no recorded full-matrix result; `[LIVE SMOKE PENDING]` | no |
+| Treat hot reload as code-inspected rather than timed | M0 requires token edit to visible window change in under 100 ms | Watch path `notify` to channel to reload to `cx.refresh_windows()` is recorded; no wall-clock measurement; code uses `refresh_windows()` while `SCOPE.md` names `refresh_all_windows()` | no |
+| Use `wl-clipboard-rs` raw `text/uri-list` peer evidence in place of Dolphin interop | Dolphin is absent; strict Wayland-only removed `arboard`; gate requires literal Stoa-to-Dolphin and Dolphin-to-Stoa copy/paste | `wl-copy` / `wl-paste` MIME-contract evidence only; long-lived ownership and exact `OsString` parsing are required; no Dolphin round-trip | no |
+| Record DND behavior from protocol notes instead of observed drags | Q1 says DND is informational but still requires behavior to and from Dolphin to be recorded | Observer notes in `spikes/clipboard/DRAG_AND_DROP.md`; no observed drag; Dolphin absent | no |
+| Use `ldd`, `readelf`, and `LD_DEBUG` evidence instead of a clean-machine launch | M0 requires the release binary to run on a clean machine; linkage inspection does not prove that | `NEEDED` list above, no forbidden `NEEDED`, max `GLIBC_2.43`, `LD_DEBUG` showed `libwayland-client`, `libxkbcommon`, `libvulkan`, `libEGL`; clean-machine run pending | no |
+| Accept the frozen `Change` rename-pairing limitation | A rename is emitted as `Removed(old)` plus `Renamed(new)`; callers cannot pair them from `Change` alone | C1 merge record and Q1 record both state the limitation; fixing it needs contract v3; no v0.1/M0 acceptance recorded | no |
+
+### Required before re-decision
+
+1. Open the real release `stoa` on KDE Plasma Wayland with `DISPLAY` unset; record decorations and a live screenshot. Any live/compositor work requires explicit user permission under the stop-workspaces constraint.
+2. Fill all `[LIVE SMOKE PENDING]` entries in `stoa-app/RUNTIME.md`, especially current inline new-folder creation, double-click open, and the keyboard matrix.
+3. Measure real 100k GPUI draw p95 after warmup; do not reuse the C7 proxy.
+4. Time token-file edit to visible redraw and prove under 100 ms.
+5. Verify Stoa-to-Dolphin and Dolphin-to-Stoa clipboard round-trips on a KDE machine with Dolphin.
+6. Record DND observations in both directions, even as informational evidence.
+7. Run the release binary on a clean machine with glibc at least 2.43 and the measured runtime libraries present.
+8. Resolve or explicitly accept the rename-pairing limitation; contract v3 is needed for a true paired event.
+
+Until every ledger row is accepted by the supervisor/Q1, `go-with-workarounds` is unavailable and the M0 outcome remains `no-go`.
+
+### Build and delegation discipline
+
+- Compiler and test gates are serialized. A prior attempt with 100 concurrent compiler/subagent runs caused a machine emergency; do not repeat it. Work is being batched into small, isolated file ownership with serialized gates.
+- Feature drafts for sidebar, settings, properties, and the visual-monitor harness are isolated to new files only. They do not touch existing files, workspaces, windows, or live input.

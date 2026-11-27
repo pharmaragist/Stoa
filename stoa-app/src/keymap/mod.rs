@@ -128,9 +128,10 @@ impl Keymap {
     }
 
     pub fn load(path: &Path) -> Result<Self, KeymapError> {
+        let defaults = Self::defaults();
         match fs::read_to_string(path) {
-            Ok(source) => Self::from_toml(&source),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::defaults()),
+            Ok(source) => Ok(Self::merged(&defaults, &Self::from_toml(&source)?)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(defaults),
             Err(error) => Err(KeymapError::Read {
                 path: path.to_path_buf(),
                 source: error,

@@ -143,6 +143,10 @@ fn reload_tracks_file_changes_and_keeps_last_good_map() {
         keymap.shortcut_label("stoa::Copy", KeymapContext::Global),
         Some("Ctrl+C".into())
     );
+    assert_eq!(
+        keymap.shortcut_label("stoa::Open", KeymapContext::List),
+        Some("Enter".into())
+    );
 
     fs::write(&path, SECOND_KEYMAP).unwrap();
     assert!(keymap.reload_from_path(&path).unwrap());

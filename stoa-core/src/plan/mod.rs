@@ -13,7 +13,10 @@ pub fn plan(operation: &Operation) -> CoreResult<Plan> {
         Operation::CreateFolder { path } => plan_create(path, &mut conflicts)?,
         Operation::Rename { from, to }
         | Operation::Copy { from, to }
-        | Operation::Move { from, to } => plan_transfer(operation, from, to, &mut conflicts)?,
+        | Operation::Move { from, to }
+        | Operation::RestoreFromTrash { from, to } => {
+            plan_transfer(operation, from, to, &mut conflicts)?
+        }
         Operation::Trash { paths } | Operation::Delete { paths } => {
             for path in paths {
                 plan_removal(path, &mut conflicts)?;
@@ -63,7 +66,9 @@ fn plan_transfer(
     if destination.is_some() {
         push_conflict(conflicts, to, ConflictReason::Exists);
     }
-    if source.is_dir() && destination_inside_source(from, to) {
+    if (source.is_dir() || matches!(operation, Operation::RestoreFromTrash { .. }))
+        && destination_inside_source(from, to)
+    {
         push_conflict(conflicts, to, ConflictReason::DestinationInsideSource);
     }
 
@@ -362,6 +367,67 @@ mod tests {
                 item.path == missing && item.reason == ConflictReason::MissingSource
             })
         );
+    }
+
+    #[test]
+    fn detects_restore_from_trash_conflicts() {
+        let dir = TempDir::new().unwrap();
+        let trash = dir.path().join("trash");
+        fs::create_dir(&trash).unwrap();
+
+        let missing = trash.join("missing");
+        let missing_operation = Operation::RestoreFromTrash {
+            from: missing.clone(),
+            to: dir.path().join("restored-missing"),
+        };
+        let missing_plan = plan(&missing_operation).unwrap();
+        assert_eq!(missing_plan.steps, vec![missing_operation]);
+        assert!(
+            missing_plan.conflicts.iter().any(|item| {
+                item.path == missing && item.reason == ConflictReason::MissingSource
+            })
+        );
+
+        let file = trash.join("file");
+        fs::write(&file, b"data").unwrap();
+        let identical = plan(&Operation::RestoreFromTrash {
+            from: file.clone(),
+            to: file.clone(),
+        })
+        .unwrap();
+        assert!(
+            identical
+                .conflicts
+                .iter()
+                .any(|item| { item.path == file && item.reason == ConflictReason::SameFile })
+        );
+        assert!(!has_conflict(&identical, ConflictReason::Exists));
+
+        let taken = dir.path().join("taken");
+        fs::write(&taken, b"taken").unwrap();
+        let exists = plan(&Operation::RestoreFromTrash {
+            from: file,
+            to: taken.clone(),
+        })
+        .unwrap();
+        assert!(
+            exists
+                .conflicts
+                .iter()
+                .any(|item| { item.path == taken && item.reason == ConflictReason::Exists })
+        );
+
+        let folder = trash.join("folder");
+        fs::create_dir_all(folder.join("nested")).unwrap();
+        let inside = folder.join("nested/restored");
+        let inside_plan = plan(&Operation::RestoreFromTrash {
+            from: folder,
+            to: inside.clone(),
+        })
+        .unwrap();
+        assert!(inside_plan.conflicts.iter().any(|item| {
+            item.path == inside && item.reason == ConflictReason::DestinationInsideSource
+        }));
     }
 
     #[test]

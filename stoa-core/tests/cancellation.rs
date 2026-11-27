@@ -1,15 +1,15 @@
 use std::fs;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
-use std::time::Duration;
 
-use stoa_core::api::{Backend, Operation, OperationState, Plan, ProgressSink};
+use stoa_core::api::{
+    ApplyOptions, Backend, ConflictResolution, Operation, OperationState, Plan, ProgressSink,
+};
 use stoa_core::local::LocalBackend;
 
 mod common;
 
-use common::{applied, assert_cancelled, call, plan, progress};
+use common::{applied, applied_with, assert_cancelled, call, options, progress};
 
 #[test]
 fn cancel_mid_copy_stops_before_the_batch_finishes() {
@@ -29,12 +29,12 @@ fn cancel_mid_copy_stops_before_the_batch_finishes() {
         });
     }
 
-    let backend = Arc::new(LocalBackend::new());
+    let backend = LocalBackend::new();
     let batch = Operation::Copy {
         from: source.clone(),
         to: destination.clone(),
     };
-    let Some(planned) = plan(&backend, &batch, "plan batch copy") else {
+    let Some(planned) = common::plan(&backend, &batch, "plan batch copy") else {
         return;
     };
     let plan = Plan {
@@ -43,29 +43,28 @@ fn cancel_mid_copy_stops_before_the_batch_finishes() {
     };
     let plan = Plan { steps, ..plan };
 
+    let cancel = Arc::new(AtomicBool::new(false));
     let saw_running = Arc::new(AtomicBool::new(false));
     let progress_flag = Arc::clone(&saw_running);
-    let progress_backend = Arc::clone(&backend);
+    let progress_cancel = Arc::clone(&cancel);
     let sink: ProgressSink = Arc::new(move |update| {
         if update.state == OperationState::Running {
             progress_flag.store(true, Ordering::SeqCst);
-            progress_backend.cancel();
+            progress_cancel.store(true, Ordering::SeqCst);
         }
     });
+    let apply_options = ApplyOptions {
+        resolution: ConflictResolution::Skip,
+        cancel: Arc::clone(&cancel),
+    };
 
-    let cancel_backend = Arc::clone(&backend);
-    let canceller = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(5));
-        cancel_backend.cancel();
-    });
-
-    let Some(result) = call("apply cancelled copy", || backend.apply(&plan, sink)) else {
-        let _ = canceller.join();
+    let Some(result) = call("apply cancelled copy", || {
+        backend.apply_with_options(&plan, sink, apply_options)
+    }) else {
         return;
     };
-    let _ = canceller.join();
 
-    if !saw_running.load(Ordering::SeqCst) {
+    if !saw_running.load(Ordering::SeqCst) || !cancel.load(Ordering::SeqCst) {
         eprintln!("SKIP cancellation: backend emitted no Running progress before completion");
         return;
     }
@@ -80,7 +79,38 @@ fn cancel_mid_copy_stops_before_the_batch_finishes() {
 }
 
 #[test]
-fn apply_resets_a_stale_cancellation_flag() {
+fn a_pre_set_cancel_handle_stops_copy_before_it_writes() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.txt");
+    let destination = temp.path().join("copy.txt");
+    common::write_file(&source, b"payload");
+
+    let backend = LocalBackend::new();
+    let operation = Operation::Copy {
+        from: source.clone(),
+        to: destination.clone(),
+    };
+    let Some(plan) = common::plan(&backend, &operation, "plan pre-cancelled copy") else {
+        return;
+    };
+    let apply_options = ApplyOptions {
+        resolution: ConflictResolution::Skip,
+        cancel: Arc::new(AtomicBool::new(true)),
+    };
+
+    let Some(result) = call("apply pre-cancelled copy", || {
+        backend.apply_with_options(&plan, progress(), apply_options)
+    }) else {
+        return;
+    };
+    assert_cancelled(&result.unwrap_err());
+    assert!(!destination.exists());
+    assert_eq!(fs::read(&source).unwrap(), b"payload");
+    assert!(backend.is_undo_empty());
+}
+
+#[test]
+fn a_new_operation_with_a_fresh_handle_still_works() {
     let temp = tempfile::tempdir().unwrap();
     let backend = LocalBackend::new();
 
@@ -88,19 +118,56 @@ fn apply_resets_a_stale_cancellation_flag() {
     let create = Operation::CreateFolder {
         path: folder.clone(),
     };
-    let Some(folder_plan) = plan(&backend, &create, "plan operation after cancellation") else {
+    let Some(folder_plan) = common::plan(&backend, &create, "plan operation after cancellation")
+    else {
         return;
     };
-    backend.cancel();
-    let Some(token) = applied(&backend, &folder_plan, "apply after stale cancellation") else {
+    let Some(token) = applied(&backend, &folder_plan, "apply after cancellation") else {
         return;
     };
     assert!(token > 0);
     assert!(folder.is_dir());
 
-    let Some(result) = call("undo after stale cancellation", || backend.undo(token)) else {
+    let Some(result) = call("undo after cancellation", || backend.undo(token)) else {
         return;
     };
     assert!(result.is_ok());
     assert!(!folder.exists());
+}
+
+#[test]
+fn progress_reaches_done_for_an_uncancelled_copy() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.txt");
+    let destination = temp.path().join("copy.txt");
+    common::write_file(&source, b"payload");
+
+    let backend = LocalBackend::new();
+    let operation = Operation::Copy {
+        from: source.clone(),
+        to: destination.clone(),
+    };
+    let Some(plan) = common::plan(&backend, &operation, "plan uncancelled copy") else {
+        return;
+    };
+
+    let saw_done = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&saw_done);
+    let sink: ProgressSink = Arc::new(move |update| {
+        if update.state == OperationState::Done {
+            flag.store(true, Ordering::SeqCst);
+        }
+    });
+    let Some(token) = applied_with(
+        &backend,
+        &plan,
+        sink,
+        options(ConflictResolution::Skip),
+        "apply uncancelled copy",
+    ) else {
+        return;
+    };
+    assert!(token > 0);
+    assert!(saw_done.load(Ordering::SeqCst));
+    assert_eq!(fs::read(&destination).unwrap(), b"payload");
 }

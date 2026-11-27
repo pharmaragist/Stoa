@@ -3,12 +3,12 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 
-use stoa_core::api::{Backend, EntryKind, ListOptions, Operation};
+use stoa_core::api::{EntryKind, ListOptions, Operation};
 use stoa_core::local::LocalBackend;
 
 mod common;
 
-use common::{XdgDataHomeGuard, applied, call, list, plan, progress, write_file};
+use common::{XdgDataHomeGuard, applied, list, plan, write_file};
 
 #[test]
 fn copy_symlink_preserves_the_link() {

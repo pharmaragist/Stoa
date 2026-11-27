@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use std::any::Any;
 use std::ffi::{OsStr, OsString};
 use std::fs::{OpenOptions, Permissions};
@@ -7,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use stoa_core::api::{
-    Backend, ConflictReason, CoreError, Entry, EntryKind, ListOptions, Operation, Plan,
-    ProgressSink, UndoToken,
+    ApplyOptions, Backend, ConflictReason, ConflictResolution, CoreError, Entry, EntryKind,
+    ListOptions, Operation, Plan, ProgressSink, UndoToken,
 };
 
 pub fn call<T, F>(label: &str, function: F) -> Option<T>
@@ -69,6 +71,29 @@ pub fn applied<B: Backend>(backend: &B, plan: &Plan, label: &str) -> Option<Undo
     match result {
         Ok(token) => Some(token),
         Err(error) => panic!("apply failed: {error:?}"),
+    }
+}
+
+pub fn options(resolution: ConflictResolution) -> ApplyOptions {
+    ApplyOptions {
+        resolution,
+        ..ApplyOptions::default()
+    }
+}
+
+pub fn applied_with<B: Backend>(
+    backend: &B,
+    plan: &Plan,
+    sink: ProgressSink,
+    apply_options: ApplyOptions,
+    label: &str,
+) -> Option<UndoToken> {
+    let result = call(label, || {
+        backend.apply_with_options(plan, sink.clone(), apply_options.clone())
+    })?;
+    match result {
+        Ok(token) => Some(token),
+        Err(error) => panic!("apply_with_options failed: {error:?}"),
     }
 }
 

@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::os::unix::fs::symlink;
 use std::time::{Duration, SystemTime};
 
-use stoa_core::api::{Backend, Entry, EntryKind, ListOptions, SortDirection, SortKey};
+use stoa_core::api::{Entry, EntryKind, ListOptions, SortDirection, SortKey};
 use stoa_core::local::LocalBackend;
 
 mod common;

@@ -1,9 +1,12 @@
 use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
-use gpui::{App, InteractiveElement, ParentElement, SharedString, Styled, div};
+use gpui::{Action, App, InteractiveElement, ParentElement, SharedString, Styled, div};
 use gpui_component::menu::{ContextMenu, ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_component::{ActiveTheme as _, h_flex};
+
+use crate::actions;
+use crate::keymap::{Keymap, KeymapContext};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ChromeAction {
@@ -89,6 +92,40 @@ impl ChromeAction {
             Self::SortByKind => "Sort by type",
         }
     }
+
+    pub fn action_name(self) -> &'static str {
+        match self {
+            Self::Open => "stoa::Open",
+            Self::Parent => "stoa::GoToParent",
+            Self::HistoryBack => "stoa::GoBack",
+            Self::HistoryForward => "stoa::GoForward",
+            Self::LocationBar => "stoa::OpenLocation",
+            Self::Search => "stoa::StartFilter",
+            Self::FocusNext => "stoa::MoveDown",
+            Self::FocusPrevious => "stoa::MoveUp",
+            Self::SelectAll => "stoa::SelectAll",
+            Self::ToggleSelection => "stoa::ToggleSelection",
+            Self::NewFolder => "stoa::CreateFolder",
+            Self::Rename => "stoa::Rename",
+            Self::Copy => "stoa::Copy",
+            Self::Cut => "stoa::Cut",
+            Self::Paste => "stoa::Paste",
+            Self::Trash => "stoa::Trash",
+            Self::Delete => "stoa::DeletePermanently",
+            Self::Undo => "stoa::Undo",
+            Self::ToggleHidden => "stoa::ToggleHidden",
+            Self::Preview => "stoa::TogglePreview",
+            Self::SortByName => "stoa::SortByName",
+            Self::SortBySize => "stoa::SortBySize",
+            Self::SortByDate => "stoa::SortByDate",
+            Self::SortByKind => "stoa::SortByType",
+        }
+    }
+
+    pub fn canonical_action(self) -> Box<dyn Action> {
+        actions::action_by_name(self.action_name())
+            .expect("ChromeAction maps to a canonical stoa action")
+    }
 }
 
 const NAVIGATION: &[ChromeAction] = &[
@@ -131,6 +168,32 @@ pub trait ShortcutProvider {
     fn shortcut(&self, action: ChromeAction) -> Option<String>;
 }
 
+pub struct KeymapShortcutProvider {
+    keymap: Keymap,
+    context: KeymapContext,
+}
+
+impl KeymapShortcutProvider {
+    pub fn new(keymap: &Keymap) -> Self {
+        Self::in_context(keymap, KeymapContext::List)
+    }
+
+    pub fn in_context(keymap: &Keymap, context: KeymapContext) -> Self {
+        Self {
+            keymap: keymap.clone(),
+            context,
+        }
+    }
+}
+
+impl ShortcutProvider for KeymapShortcutProvider {
+    fn shortcut(&self, action: ChromeAction) -> Option<String> {
+        self.keymap
+            .shortcut_label(action.action_name(), self.context)
+            .map(|label| label.to_string())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MenuEntry {
     Action {
@@ -145,12 +208,26 @@ type InvokeAction = Rc<dyn Fn(ChromeAction, &mut App)>;
 
 pub struct ContextMenuBindings {
     shortcuts: Rc<dyn ShortcutProvider>,
-    invoke: InvokeAction,
+    invoke: Option<InvokeAction>,
 }
 
 impl ContextMenuBindings {
     pub fn new(shortcuts: Rc<dyn ShortcutProvider>, invoke: InvokeAction) -> Self {
-        Self { shortcuts, invoke }
+        Self {
+            shortcuts,
+            invoke: Some(invoke),
+        }
+    }
+
+    pub fn from_provider(shortcuts: Rc<dyn ShortcutProvider>) -> Self {
+        Self {
+            shortcuts,
+            invoke: None,
+        }
+    }
+
+    pub fn from_keymap(keymap: &Keymap) -> Self {
+        Self::from_provider(Rc::new(KeymapShortcutProvider::new(keymap)))
     }
 }
 
@@ -176,28 +253,40 @@ pub fn with_context_menu<E>(
 where
     E: InteractiveElement + ParentElement + Styled,
 {
-    element
-        .id("stoa-context-menu")
-        .context_menu(move |menu, _, _| {
-            let entries = menu_entries(bindings.shortcuts.as_ref());
-            let mut menu = menu;
-            for entry in entries {
-                match entry {
-                    MenuEntry::Action {
-                        action,
-                        label,
-                        shortcut,
-                    } => {
-                        menu =
-                            append_action(menu, action, label, shortcut, bindings.invoke.clone());
-                    }
-                    MenuEntry::Separator => {
-                        menu = menu.separator();
-                    }
+    let id = element.interactivity().element_id.clone();
+    let element = match id {
+        Some(id) => element.id(id),
+        None => element.id("stoa-context-menu"),
+    };
+    element.context_menu(move |menu, _, _| {
+        let entries = menu_entries(bindings.shortcuts.as_ref());
+        let mut menu = menu;
+        for entry in entries {
+            match entry {
+                MenuEntry::Action {
+                    action,
+                    label,
+                    shortcut,
+                } => {
+                    menu = append_action(menu, action, label, shortcut, bindings.invoke.as_ref());
+                }
+                MenuEntry::Separator => {
+                    menu = menu.separator();
                 }
             }
-            menu
-        })
+        }
+        menu
+    })
+}
+
+pub fn with_keymap_context_menu<E>(
+    element: E,
+    keymap: &Keymap,
+) -> ContextMenu<gpui::Stateful<E>>
+where
+    E: InteractiveElement + ParentElement + Styled,
+{
+    with_context_menu(element, ContextMenuBindings::from_keymap(keymap))
 }
 
 fn append_action(
@@ -205,29 +294,34 @@ fn append_action(
     action: ChromeAction,
     label: String,
     shortcut: Option<String>,
-    invoke: InvokeAction,
+    invoke: Option<&InvokeAction>,
 ) -> PopupMenu {
     let label = SharedString::from(label);
     let shortcut = shortcut.map(SharedString::from);
-    menu.item(
-        PopupMenuItem::element(move |_, cx| {
-            h_flex()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .gap_4()
-                .child(label.clone())
-                .when_some(shortcut.clone(), |this, shortcut| {
-                    this.child(
-                        div()
-                            .flex_none()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(shortcut),
-                    )
-                })
-        })
-        .on_click(move |_, _, cx| invoke(action, cx)),
-    )
+    let item = PopupMenuItem::element(move |_, cx| {
+        h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .child(label.clone())
+            .when_some(shortcut.clone(), |this, shortcut| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(shortcut),
+                )
+            })
+    });
+    let item = match invoke {
+        Some(invoke) => {
+            let invoke = Rc::clone(invoke);
+            item.on_click(move |_, _, cx| invoke(action, cx))
+        }
+        None => item.action(action.canonical_action()),
+    };
+    menu.item(item)
 }
 
 #[cfg(test)]
@@ -312,5 +406,61 @@ mod tests {
 
         assert_eq!(copy, Some("Ctrl+C"));
         assert_eq!(rename, None);
+    }
+
+    #[test]
+    fn keymap_shortcuts_come_from_the_shared_keymap() {
+        let provider = KeymapShortcutProvider::new(&Keymap::defaults());
+        assert_eq!(
+            provider.shortcut(ChromeAction::Copy).as_deref(),
+            Some("Ctrl+C")
+        );
+        assert_eq!(
+            provider.shortcut(ChromeAction::Open).as_deref(),
+            Some("Enter")
+        );
+        assert_eq!(
+            provider.shortcut(ChromeAction::Rename).as_deref(),
+            Some("F2")
+        );
+    }
+
+    #[test]
+    fn keymap_shortcuts_follow_user_overrides() {
+        let keymap =
+            Keymap::from_toml("version = 1\n[global]\n\"ctrl-y\" = \"stoa::Copy\"\n")
+                .expect("valid keymap");
+        let provider = KeymapShortcutProvider::new(&keymap);
+        assert_eq!(
+            provider.shortcut(ChromeAction::Copy).as_deref(),
+            Some("Ctrl+Y")
+        );
+        assert_eq!(provider.shortcut(ChromeAction::Open), None);
+    }
+
+    #[test]
+    fn chrome_actions_dispatch_canonical_stoa_actions() {
+        for action in ChromeAction::ALL {
+            let name = action.action_name();
+            assert!(name.starts_with("stoa::"));
+            assert!(actions::ACTION_NAMES.contains(&name));
+            let bare = name.strip_prefix("stoa::").expect("canonical prefix");
+            assert_eq!(action.canonical_action().name(), bare);
+        }
+    }
+
+    #[test]
+    fn context_menu_uses_keymap_shortcut_labels() {
+        let provider = KeymapShortcutProvider::new(&Keymap::defaults());
+        let entries = menu_entries(&provider);
+        let copy = entries.iter().find_map(|entry| match entry {
+            MenuEntry::Action {
+                action: ChromeAction::Copy,
+                shortcut,
+                ..
+            } => shortcut.as_deref(),
+            _ => None,
+        });
+        assert_eq!(copy, Some("Ctrl+C"));
     }
 }

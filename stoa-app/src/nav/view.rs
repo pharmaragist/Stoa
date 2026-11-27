@@ -2,12 +2,17 @@ use std::path::{Path, PathBuf};
 
 use gpui::{
     App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Window, div,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
+    Window, div, rems,
 };
 use gpui_component::breadcrumb::{Breadcrumb, BreadcrumbItem};
 use gpui_component::input::{Enter, Escape, Input, InputState};
+use gpui_component::ActiveTheme as _;
 
-use super::{GoBack, GoForward, GoParent, NavController, NavEvent, OpenLocation};
+use super::{NavController, NavEvent};
+use crate::actions::{
+    CancelLocation, ConfirmLocation, GoBack, GoForward, GoToParent, NavigateToPath, OpenLocation,
+};
 
 pub struct NavBar {
     controller: NavController,
@@ -128,6 +133,7 @@ impl EventEmitter<NavEvent> for NavBar {}
 
 impl Render for NavBar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = cx.theme().semantic_tokens();
         let mut breadcrumbs = Breadcrumb::new();
         for segment in self.controller.breadcrumbs().segments {
             let path = segment.path.clone();
@@ -139,8 +145,19 @@ impl Render for NavBar {
         }
 
         let mut root = div()
-            .key_context("nav")
-            .on_action(cx.listener(|this: &mut Self, _: &GoParent, window, cx| {
+            .id("nav-bar")
+            .key_context("global")
+            .flex()
+            .items_center()
+            .gap(rems(0.25))
+            .px(rems(0.5))
+            .py(rems(0.25))
+            .bg(tokens.colors.surface)
+            .text_color(tokens.colors.foreground)
+            .text_size(tokens.typography.sm.size)
+            .border_b(tokens.spacing.xxs)
+            .border_color(tokens.colors.border)
+            .on_action(cx.listener(|this: &mut Self, _: &GoToParent, window, cx| {
                 this.go_parent(window, cx);
             }))
             .on_action(cx.listener(|this: &mut Self, _: &GoBack, window, cx| {
@@ -149,17 +166,30 @@ impl Render for NavBar {
             .on_action(cx.listener(|this: &mut Self, _: &GoForward, window, cx| {
                 this.go_forward(window, cx);
             }))
-            .on_action(
-                cx.listener(|this: &mut Self, _: &OpenLocation, window, cx| {
-                    this.open_location(window, cx);
-                }),
-            )
-            .child(breadcrumbs);
+            .on_action(cx.listener(|this: &mut Self, _: &OpenLocation, window, cx| {
+                this.open_location(window, cx);
+            }))
+            .on_action(cx.listener(|this: &mut Self, action: &NavigateToPath, window, cx| {
+                this.go_breadcrumb(&action.path, window, cx);
+            }))
+            .child(
+                div()
+                    .id("nav-breadcrumbs")
+                    .key_context("list")
+                    .child(breadcrumbs),
+            );
 
         if self.controller.location().is_open() {
             root = root.child(
                 div()
+                    .id("nav-location")
                     .key_context("location")
+                    .on_action(cx.listener(|this: &mut Self, _: &ConfirmLocation, window, cx| {
+                        this.commit_location(window, cx);
+                    }))
+                    .on_action(cx.listener(|this: &mut Self, _: &CancelLocation, window, cx| {
+                        this.cancel_location(window, cx);
+                    }))
                     .on_action(cx.listener(|this: &mut Self, _: &Enter, window, cx| {
                         this.commit_location(window, cx);
                     }))

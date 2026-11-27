@@ -1,14 +1,12 @@
-use super::tokens::{ColorRoles, EasingKind, Rem, TextStyle, TokenSet, TokenSets};
+use super::tokens::{
+    ColorRoles, EasingKind, Rem, SpacingTokens as MetricSpacing, TextStyle, TokenSet, TokenSets,
+};
 use gpui::{App, BoxShadow, Pixels, point, px, rems};
 use gpui_component::{
-    ColorTokens, MotionTokens, RadiusTokens, SemanticThemeTokens, ShadowTokens, TextStyleToken,
-    Theme, ThemeColor, ThemeMode, ThemeTokens,
+    ColorTokens, MotionTokens, RadiusTokens, SemanticThemeTokens, ShadowTokens, SpacingTokens,
+    TextStyleToken, Theme, ThemeColor, ThemeMode, ThemeTokens,
 };
 use std::time::Duration;
-
-pub fn set_mode(cx: &mut App, mode: ThemeMode) {
-    Theme::change(mode, None, cx);
-}
 
 pub fn mode(cx: &App) -> ThemeMode {
     if cx.has_global::<Theme>() {
@@ -19,7 +17,7 @@ pub fn mode(cx: &App) -> ThemeMode {
 }
 
 pub fn apply(cx: &mut App, sets: &TokenSets, theme_mode: ThemeMode) {
-    if !cx.has_global::<Theme>() {
+    if !cx.has_global::<Theme>() || Theme::global(cx).mode != theme_mode {
         Theme::change(theme_mode, None, cx);
     }
     let set = match theme_mode {
@@ -87,6 +85,7 @@ fn semantic_tokens(set: &TokenSet, to_px: &impl Fn(Rem) -> Pixels) -> SemanticTh
     radius.xl = to_px(set.shape.extra_large);
     radius.full = to_px(set.shape.full);
     tokens.radius = radius;
+    tokens.spacing = spacing(set.spacing, to_px);
     tokens.typography.xs = text_style(set.typography.label_small, to_px);
     tokens.typography.sm = text_style(set.typography.body_small, to_px);
     tokens.typography.md = text_style(set.typography.body_medium, to_px);
@@ -104,6 +103,18 @@ fn text_style(style: TextStyle, to_px: &impl Fn(Rem) -> Pixels) -> TextStyleToke
     token.line_height = to_px(style.line_height);
     token.weight = style.weight;
     token
+}
+
+fn spacing(values: MetricSpacing, to_px: &impl Fn(Rem) -> Pixels) -> SpacingTokens {
+    let mut tokens = SpacingTokens::default();
+    tokens.xxs = to_px(values.xxs);
+    tokens.xs = to_px(values.xs);
+    tokens.sm = to_px(values.sm);
+    tokens.md = to_px(values.md);
+    tokens.lg = to_px(values.lg);
+    tokens.xl = to_px(values.xl);
+    tokens.xxl = to_px(values.xxl);
+    tokens
 }
 
 fn elevations(set: &TokenSet, to_px: &impl Fn(Rem) -> Pixels) -> ShadowTokens {

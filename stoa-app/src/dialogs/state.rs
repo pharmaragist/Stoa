@@ -251,7 +251,11 @@ impl OperationFailure {
     }
 
     pub fn from_core(operation: &Operation, error: &CoreError) -> Self {
-        Self::new(operation_label(operation), operation_path(operation), error.to_string())
+        Self::new(
+            operation_label(operation),
+            operation_path(operation),
+            error.to_string(),
+        )
     }
 
     pub fn from_conflict(operation: &Operation, reason: &ConflictReason, path: &Path) -> Self {

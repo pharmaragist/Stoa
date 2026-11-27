@@ -185,7 +185,7 @@ pub fn open_delete_confirmation(
             .children(lines.into_iter().map(|line| div().child(line)))
             .on_ok(move |_, _, cx| {
                 let operation = on_ok_state.update(cx, |current, _| current.confirm());
-                match operation.flatten() {
+                match operation {
                     Some(operation) => {
                         on_ok_callback(operation);
                         true

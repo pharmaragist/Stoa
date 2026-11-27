@@ -175,10 +175,7 @@ fn conflict_state_cancel_leaves_no_decisions() {
 
 #[test]
 fn conflict_actions_map_to_contract_resolutions() {
-    assert_eq!(
-        ConflictAction::Skip.resolution(),
-        ConflictResolution::Skip
-    );
+    assert_eq!(ConflictAction::Skip.resolution(), ConflictResolution::Skip);
     assert_eq!(
         ConflictAction::Overwrite.resolution(),
         ConflictResolution::Overwrite
@@ -346,8 +343,7 @@ fn backend_conflicts_are_reported_before_apply() {
 fn apply_with_decisions_passes_resolution_and_cancel_handle() {
     let backend = Arc::new(RecordingBackend::default());
     let canceller = Arc::new(CancelRegistry::default());
-    let runner =
-        OperationRunner::new(backend.clone() as Arc<dyn Backend>, canceller.clone());
+    let runner = OperationRunner::new(backend.clone() as Arc<dyn Backend>, canceller.clone());
     let id = runner.next_operation_id();
     let operation = Operation::Copy {
         from: PathBuf::from("/source/a"),
@@ -371,7 +367,10 @@ fn apply_with_decisions_passes_resolution_and_cancel_handle() {
     let options = backend.options.lock().unwrap();
     assert_eq!(options.len(), 1);
     assert_eq!(options[0].resolution, ConflictResolution::Overwrite);
-    assert!(Arc::ptr_eq(&options[0].cancel, &canceller.cancel_handle(id)));
+    assert!(Arc::ptr_eq(
+        &options[0].cancel,
+        &canceller.cancel_handle(id)
+    ));
 }
 
 #[test]

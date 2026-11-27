@@ -4,8 +4,8 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 
 use stoa_core::api::{
-    ApplyOptions, Backend, ConflictResolution, CoreError, Operation, OperationState, Plan, Progress,
-    ProgressSink, UndoToken,
+    ApplyOptions, Backend, ConflictResolution, CoreError, Operation, OperationState, Plan,
+    Progress, ProgressSink, UndoToken,
 };
 
 use crate::dialogs::cancel::{CancelOperation, NoopCancel, OperationId, is_cancelled};
@@ -38,7 +38,10 @@ impl OperationRunner {
     }
 
     pub fn next_operation_id(&self) -> OperationId {
-        OperationId(self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+        OperationId(
+            self.next_id
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        )
     }
 
     pub fn plan(&self, operation: &Operation) -> Result<Plan, OperationFailure> {

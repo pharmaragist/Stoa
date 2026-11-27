@@ -5,13 +5,18 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    App, ClickEvent, Div, ElementId, EventEmitter, FocusHandle, Focusable, KeyDownEvent, Pixels,
-    ScrollStrategy, SharedString, Stateful, Window, div, px, rems, size,
+    App, ClickEvent, Div, ElementId, EventEmitter, FocusHandle, Focusable, Pixels, ScrollStrategy,
+    SharedString, Stateful, Window, div, size,
 };
-use gpui_component::{ActiveTheme, VirtualListScrollHandle, v_virtual_list};
+use gpui_component::{ActiveTheme, SpacingTokens, VirtualListScrollHandle, v_virtual_list};
 use stoa_core::api::{Backend, Entry, EntryKind, ListOptions, SortDirection, SortKey};
+use stoa_core::listing::list_window;
+
+use crate::actions::{ExtendSelectionDown, ExtendSelectionUp, MoveDown, MoveUp, Open, SelectAll};
 
 use super::selection::{EntryKey, Selection, display_name, sort_entries};
+
+const DEFAULT_FIRST_ROWS: usize = 50;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ListColumn {
@@ -40,12 +45,12 @@ impl ListColumn {
         }
     }
 
-    fn width_rems(self) -> Option<f32> {
+    fn width(self, spacing: &SpacingTokens) -> Option<Pixels> {
         match self {
             Self::Name => None,
-            Self::Size => Some(6.5),
-            Self::Modified => Some(11.5),
-            Self::Kind => Some(9.5),
+            Self::Size => Some(spacing.xl * 4),
+            Self::Modified => Some(spacing.xxl * 6),
+            Self::Kind => Some(spacing.xxl * 5),
         }
     }
 }
@@ -102,6 +107,10 @@ impl FileList {
         &self.selection
     }
 
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
     pub fn selected_entries(&self) -> Vec<Entry> {
         self.selection.selected_entries(&self.entries)
     }
@@ -115,21 +124,21 @@ impl FileList {
 
     pub fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.path = path;
-        self.load(cx);
+        self.load_first_rows(cx);
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.load(cx);
+        self.load_all(cx);
     }
 
     pub fn set_options(&mut self, options: ListOptions, cx: &mut Context<Self>) {
         self.options = options;
-        self.load(cx);
+        self.load_first_rows(cx);
     }
 
     pub fn set_show_hidden(&mut self, show_hidden: bool, cx: &mut Context<Self>) {
         self.options.show_hidden = show_hidden;
-        self.load(cx);
+        self.load_first_rows(cx);
     }
 
     pub fn set_sort_key(&mut self, sort_key: SortKey, cx: &mut Context<Self>) {
@@ -142,7 +151,7 @@ impl FileList {
             self.options.sort_key = sort_key;
             self.options.sort_direction = SortDirection::Ascending;
         }
-        self.load(cx);
+        self.load_first_rows(cx);
     }
 
     pub fn set_sort_column(&mut self, column: ListColumn, cx: &mut Context<Self>) {
@@ -154,7 +163,7 @@ impl FileList {
         sort_entries(&mut entries, &self.options);
         self.selection.reconcile(&entries);
         self.entries = entries;
-        self.item_sizes = Rc::new(vec![size(px(0.), self.row_height); self.entries.len()]);
+        self.item_sizes = Rc::new(vec![size(Pixels::ZERO, self.row_height); self.entries.len()]);
         self.error = None;
         cx.notify();
     }
@@ -204,62 +213,23 @@ impl FileList {
         }
     }
 
-    pub fn handle_key_down(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let key = event.keystroke.key.as_str();
-        let modifiers = event.keystroke.modifiers;
-        if modifiers.control
-            && !modifiers.alt
-            && !modifiers.platform
-            && key.eq_ignore_ascii_case("a")
-        {
-            window.prevent_default();
-            self.select_all(cx);
-            return;
-        }
-        if modifiers.alt || modifiers.platform || modifiers.control {
-            return;
-        }
-        let delta = match key {
-            "down" | "j" => 1,
-            "up" | "k" => -1,
-            _ => 0,
-        };
-        if delta != 0 {
-            window.prevent_default();
-            self.move_focus(delta, modifiers.shift, cx);
-            return;
-        }
-        if key == "enter" {
-            window.prevent_default();
-            self.activate_focused(cx);
-            return;
-        }
-        if key == "home" {
-            window.prevent_default();
-            self.move_to_index(0, modifiers.shift, cx);
-            return;
-        }
-        if key == "end" {
-            window.prevent_default();
-            self.move_to_index(self.entries.len().saturating_sub(1), modifiers.shift, cx);
+    fn load_first_rows(&mut self, cx: &mut Context<Self>) {
+        match list_window(&self.path, &self.options, 0, DEFAULT_FIRST_ROWS) {
+            Ok(entries) => self.set_entries(entries, cx),
+            Err(error) => self.set_error(error.to_string(), cx),
         }
     }
 
-    fn load(&mut self, cx: &mut Context<Self>) {
+    fn load_all(&mut self, cx: &mut Context<Self>) {
         match self.backend.list(&self.path, &self.options) {
             Ok(entries) => self.set_entries(entries, cx),
-            Err(error) => {
-                let message = error.to_string();
-                self.error = Some(message.clone());
-                cx.emit(FileListEvent::ListingFailed(message));
-                cx.notify();
-            }
+            Err(error) => self.set_error(error.to_string(), cx),
         }
+    }
+
+    fn set_error(&mut self, message: String, cx: &mut Context<Self>) {
+        self.error = Some(message);
+        cx.notify();
     }
 
     fn scroll_to_focus(&self) {
@@ -278,21 +248,13 @@ impl FileList {
         let row_height = Self::row_height(cx);
         if row_height != self.row_height {
             self.row_height = row_height;
-            self.item_sizes = Rc::new(vec![size(px(0.), row_height); self.entries.len()]);
+            self.item_sizes = Rc::new(vec![size(Pixels::ZERO, row_height); self.entries.len()]);
         }
-    }
-
-    fn on_key_down_event(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.handle_key_down(event, window, cx);
     }
 
     fn render_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
         let tokens = cx.theme().semantic_tokens();
+        let spacing = &tokens.spacing;
         let mut rows = Vec::with_capacity(range.end.saturating_sub(range.start));
         for index in range {
             let Some(entry) = self.entries.get(index) else {
@@ -319,7 +281,10 @@ impl FileList {
             let modified = format_modified(entry.modified);
             let kind = type_label(entry);
             let row = div()
-                .id(ElementId::named_usize("entry", index))
+                .id(ElementId::NamedInteger(
+                    SharedString::new_static("entry"),
+                    entry.id,
+                ))
                 .h(self.row_height)
                 .flex()
                 .items_center()
@@ -332,20 +297,20 @@ impl FileList {
                     let modifiers = event.modifiers();
                     this.click_index(index, modifiers.control, modifiers.shift, cx);
                 }))
-                .child(self.render_cell(ListColumn::Name, name))
-                .child(self.render_cell(ListColumn::Size, size))
-                .child(self.render_cell(ListColumn::Modified, modified))
-                .child(self.render_cell(ListColumn::Kind, kind));
+                .child(self.render_cell(ListColumn::Name, name, spacing))
+                .child(self.render_cell(ListColumn::Size, size, spacing))
+                .child(self.render_cell(ListColumn::Modified, modified, spacing))
+                .child(self.render_cell(ListColumn::Kind, kind, spacing));
             rows.push(row);
         }
         rows
     }
 
-    fn render_cell(&self, column: ListColumn, value: String) -> Div {
+    fn render_cell(&self, column: ListColumn, value: String, spacing: &SpacingTokens) -> Div {
         let cell = div().truncate().child(SharedString::from(value));
-        match column.width_rems() {
-            Some(width) => cell.w(rems(width)),
-            None => cell.flex_1().min_w(rems(8.)),
+        match column.width(spacing) {
+            Some(width) => cell.w(width),
+            None => cell.flex_1().min_w(spacing.xxl * 4),
         }
     }
 }
@@ -389,8 +354,8 @@ impl Render for FileList {
                 .id(("sort", column as usize))
                 .flex()
                 .items_center()
-                .gap(rems(0.25))
-                .px(rems(0.5))
+                .gap(tokens.spacing.xs)
+                .px(tokens.spacing.sm)
                 .text_size(tokens.typography.sm.size)
                 .text_color(if active {
                     tokens.colors.foreground
@@ -402,9 +367,9 @@ impl Render for FileList {
                 }))
                 .child(column.label())
                 .child(indicator.to_string());
-            cell = match column.width_rems() {
-                Some(width) => cell.w(rems(width)),
-                None => cell.flex_1().min_w(rems(8.)),
+            cell = match column.width(&tokens.spacing) {
+                Some(width) => cell.w(width),
+                None => cell.flex_1().min_w(tokens.spacing.xxl * 4),
             };
             header = header.child(cell);
         }
@@ -427,7 +392,24 @@ impl Render for FileList {
             .id("list-body")
             .key_context("list")
             .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(Self::on_key_down_event))
+            .on_action(cx.listener(|this: &mut Self, _: &MoveDown, _, cx| {
+                this.move_focus(1, false, cx);
+            }))
+            .on_action(cx.listener(|this: &mut Self, _: &MoveUp, _, cx| {
+                this.move_focus(-1, false, cx);
+            }))
+            .on_action(cx.listener(|this: &mut Self, _: &ExtendSelectionDown, _, cx| {
+                this.move_focus(1, true, cx);
+            }))
+            .on_action(cx.listener(|this: &mut Self, _: &ExtendSelectionUp, _, cx| {
+                this.move_focus(-1, true, cx);
+            }))
+            .on_action(cx.listener(|this: &mut Self, _: &SelectAll, _, cx| {
+                this.select_all(cx);
+            }))
+            .on_action(cx.listener(|this: &mut Self, _: &Open, _, cx| {
+                this.activate_focused(cx);
+            }))
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 this.focus_handle.focus(window, cx);
             }))
@@ -436,8 +418,8 @@ impl Render for FileList {
         if let Some(error) = &self.error {
             body = body.child(
                 div()
-                    .px(rems(0.5))
-                    .py(rems(0.25))
+                    .px(tokens.spacing.sm)
+                    .py(tokens.spacing.xs)
                     .text_color(tokens.colors.destructive)
                     .child(error.clone()),
             );

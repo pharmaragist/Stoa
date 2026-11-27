@@ -11,6 +11,8 @@ use stoa_core::api::{
 use crate::dialogs::cancel::{CancelOperation, NoopCancel, OperationId, is_cancelled};
 use crate::dialogs::state::{ConflictAction, ConflictDecision, OperationFailure, operation_path};
 
+static UNDO_LOCK: Mutex<()> = Mutex::new(());
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApplyOutcome {
     Done(Vec<UndoToken>),
@@ -48,6 +50,15 @@ impl OperationRunner {
         self.backend
             .plan(operation)
             .map_err(|error| OperationFailure::from_core(operation, &error))
+    }
+
+    pub fn undo(&self, token: UndoToken) -> Result<(), OperationFailure> {
+        let _guard = UNDO_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.backend
+            .undo(token)
+            .map_err(|error| OperationFailure::new("Undo", None, error.to_string()))
     }
 
     pub fn apply(
@@ -90,75 +101,101 @@ impl OperationRunner {
             });
             return Ok(ApplyOutcome::Cancelled);
         }
-        let mut tokens = Vec::new();
-        for (index, step) in resolved.steps.iter().enumerate() {
-            if is_cancelled(&cancel) {
+        if resolved.steps.is_empty() {
+            sink(Progress {
+                state: OperationState::Done,
+                done: total,
+                total,
+                path: None,
+            });
+            return Ok(ApplyOutcome::Done(Vec::new()));
+        }
+        self.check_resolved_steps(&resolved, decisions)?;
+        let options = ApplyOptions {
+            resolution: plan_resolution(decisions),
+            cancel: cancel.clone(),
+        };
+        let path = operation_path(&resolved.operation);
+        let last_done = Arc::new(AtomicU64::new(0));
+        let sink_path = path.clone();
+        let sink_last_done = last_done.clone();
+        let step_sink = sink.clone();
+        let wrapped: ProgressSink = Arc::new(move |update| {
+            let done = update.done.min(total);
+            sink_last_done.store(done, std::sync::atomic::Ordering::Relaxed);
+            let state = match update.state {
+                OperationState::Done => OperationState::Running,
+                other => other,
+            };
+            step_sink(Progress {
+                state,
+                done,
+                total,
+                path: update.path.or_else(|| sink_path.clone()),
+            });
+        });
+        match self.backend.apply_with_options(&resolved, wrapped, options) {
+            Ok(token) => {
+                sink(Progress {
+                    state: OperationState::Done,
+                    done: total,
+                    total,
+                    path: None,
+                });
+                Ok(ApplyOutcome::Done(vec![token]))
+            }
+            Err(CoreError::Cancelled) => {
                 sink(Progress {
                     state: OperationState::Cancelled,
-                    done: index as u64,
+                    done: last_done.load(std::sync::atomic::Ordering::Relaxed),
                     total,
-                    path: operation_path(step),
+                    path,
                 });
-                return Ok(ApplyOutcome::Cancelled);
+                Ok(ApplyOutcome::Cancelled)
             }
-            let base = index as u64;
-            let step_path = operation_path(step);
-            let path_for_sink = step_path.clone();
-            let step_sink = sink.clone();
-            let wrapped: ProgressSink = Arc::new(move |update| {
-                let state = match update.state {
-                    OperationState::Done => OperationState::Running,
-                    other => other,
-                };
-                step_sink(Progress {
-                    state,
-                    done: base + update.done.min(1),
+            Err(error) => {
+                let failure = OperationFailure::from_core(&resolved.operation, &error);
+                sink(Progress {
+                    state: OperationState::Failed,
+                    done: last_done.load(std::sync::atomic::Ordering::Relaxed),
                     total,
-                    path: update.path.or_else(|| path_for_sink.clone()),
+                    path,
                 });
-            });
-            let step_plan = Plan {
-                operation: step.clone(),
-                steps: vec![step.clone()],
-                conflicts: Vec::new(),
-            };
-            let options = ApplyOptions {
-                resolution: resolution_for(step, decisions),
-                cancel: cancel.clone(),
-            };
-            match self
-                .backend
-                .apply_with_options(&step_plan, wrapped, options)
-            {
-                Ok(token) => tokens.push(token),
-                Err(CoreError::Cancelled) => {
-                    sink(Progress {
-                        state: OperationState::Cancelled,
-                        done: base,
-                        total,
-                        path: step_path,
-                    });
-                    return Ok(ApplyOutcome::Cancelled);
-                }
-                Err(error) => {
-                    let failure = OperationFailure::from_core(step, &error);
-                    sink(Progress {
-                        state: OperationState::Failed,
-                        done: base,
-                        total,
-                        path: step_path,
-                    });
-                    return Err(failure);
-                }
+                Err(failure)
             }
         }
-        sink(Progress {
-            state: OperationState::Done,
-            done: total,
-            total,
-            path: None,
-        });
-        Ok(ApplyOutcome::Done(tokens))
+    }
+
+    fn check_resolved_steps(
+        &self,
+        resolved: &Plan,
+        decisions: &[ConflictDecision],
+    ) -> Result<(), OperationFailure> {
+        for step in &resolved.steps {
+            let fresh = self
+                .backend
+                .plan(step)
+                .map_err(|error| OperationFailure::from_core(step, &error))?;
+            for conflict in fresh.conflicts {
+                if !operation_paths(step).contains(&conflict.path) {
+                    continue;
+                }
+                if matches!(conflict.reason, stoa_core::api::ConflictReason::Exists)
+                    && decisions.iter().any(|decision| {
+                        decision.path == conflict.path
+                            && decision.action == ConflictAction::Overwrite
+                    })
+                {
+                    continue;
+                }
+                return Err(OperationFailure::from_conflict(
+                    &resolved.operation,
+                    &conflict.reason,
+                    &conflict.path,
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn check_rename(&self, from: &Path, to: &Path) -> Result<(), OperationFailure> {
@@ -211,13 +248,23 @@ pub fn resolve_plan(plan: &Plan, decisions: &[ConflictDecision]) -> Plan {
     }
 }
 
-fn resolution_for(step: &Operation, decisions: &[ConflictDecision]) -> ConflictResolution {
-    let destination = operation_path(step);
+fn plan_resolution(decisions: &[ConflictDecision]) -> ConflictResolution {
     decisions
         .iter()
-        .find(|decision| destination.as_ref() == Some(&decision.path))
+        .find(|decision| decision.action == ConflictAction::Overwrite)
         .map(|decision| decision.action.resolution())
         .unwrap_or_default()
+}
+
+fn operation_paths(operation: &Operation) -> Vec<PathBuf> {
+    match operation {
+        Operation::CreateFolder { path } => vec![path.clone()],
+        Operation::Rename { from, to }
+        | Operation::Copy { from, to }
+        | Operation::Move { from, to }
+        | Operation::RestoreFromTrash { from, to } => vec![from.clone(), to.clone()],
+        Operation::Trash { paths } | Operation::Delete { paths } => paths.clone(),
+    }
 }
 
 fn with_destination(operation: &Operation, to: PathBuf) -> Operation {

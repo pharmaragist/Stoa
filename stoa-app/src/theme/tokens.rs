@@ -1,0 +1,509 @@
+use anyhow::{Result, bail};
+use gpui::{App, FontWeight, Hsla, Rgba, px, rgb, rgba};
+use gpui_component::ActiveTheme as _;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Color(Hsla);
+
+impl Color {
+    pub fn parse(input: &str) -> Result<Self> {
+        let digits = input.strip_prefix('#').unwrap_or(input);
+        if !matches!(digits.len(), 3 | 4 | 6 | 8)
+            || !digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            bail!("invalid hex color: {input}");
+        }
+        let value = u32::from_str_radix(digits, 16)?;
+        let color = match digits.len() {
+            3 => {
+                let red = (value >> 8) & 0xf;
+                let green = (value >> 4) & 0xf;
+                let blue = value & 0xf;
+                rgb(((red * 17) << 16) | ((green * 17) << 8) | (blue * 17))
+            }
+            4 => {
+                let red = (value >> 12) & 0xf;
+                let green = (value >> 8) & 0xf;
+                let blue = (value >> 4) & 0xf;
+                let alpha = value & 0xf;
+                rgba(((red * 17) << 24) | ((green * 17) << 16) | ((blue * 17) << 8) | (alpha * 17))
+            }
+            6 => rgb(value),
+            8 => rgba(value),
+            _ => unreachable!(),
+        };
+        Ok(Self(Hsla::from(color)))
+    }
+
+    pub fn hsla(self) -> Hsla {
+        self.0
+    }
+
+    pub fn with_alpha(self, alpha: f32) -> Self {
+        Self(self.0.alpha(alpha))
+    }
+
+    pub fn to_hex(self) -> String {
+        let Rgba { r, g, b, a } = self.0.to_rgb();
+        let channel = |value: f32| (value.clamp(0., 1.) * 255.).round() as u8;
+        let alpha = channel(a);
+        if alpha == 255 {
+            format!("#{:02x}{:02x}{:02x}", channel(r), channel(g), channel(b))
+        } else {
+            format!(
+                "#{:02x}{:02x}{:02x}{:02x}",
+                channel(r),
+                channel(g),
+                channel(b),
+                alpha
+            )
+        }
+    }
+}
+
+impl From<Hsla> for Color {
+    fn from(value: Hsla) -> Self {
+        Self(value)
+    }
+}
+
+impl From<Color> for Hsla {
+    fn from(value: Color) -> Self {
+        value.0
+    }
+}
+
+impl Serialize for Color {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_hex())
+    }
+}
+
+impl<'de> Deserialize<'de> for Color {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Self::parse(&value).map_err(serde::de::Error::custom)
+    }
+}
+
+fn color(hex: &str) -> Color {
+    Color::parse(hex).expect("bundled token color")
+}
+
+macro_rules! color_roles {
+    ($($role:ident),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct ColorRoles {
+            $(pub $role: Color,)+
+        }
+
+        impl ColorRoles {
+            $(pub fn $role(&self) -> Hsla { self.$role.hsla() })+
+        }
+
+        impl ColorRoles {
+            fn light() -> Self {
+                Self {
+                    primary: color("#6750A4"),
+                    on_primary: color("#FFFFFF"),
+                    primary_container: color("#EADDFF"),
+                    on_primary_container: color("#21005D"),
+                    secondary: color("#625B71"),
+                    on_secondary: color("#FFFFFF"),
+                    secondary_container: color("#E8DEF8"),
+                    on_secondary_container: color("#1D192B"),
+                    tertiary: color("#7D5260"),
+                    on_tertiary: color("#FFFFFF"),
+                    tertiary_container: color("#FFD8E4"),
+                    on_tertiary_container: color("#31111D"),
+                    error: color("#B3261E"),
+                    on_error: color("#FFFFFF"),
+                    error_container: color("#F9DEDC"),
+                    on_error_container: color("#410E0B"),
+                    surface: color("#FFFBFE"),
+                    on_surface: color("#1C1B1F"),
+                    on_surface_variant: color("#49454F"),
+                    surface_container_low: color("#F7F2FA"),
+                    surface_container: color("#F3EDF7"),
+                    surface_container_high: color("#ECE6F0"),
+                    surface_container_highest: color("#E6E0E9"),
+                    outline_variant: color("#CAC4D0"),
+                    shadow: color("#000000"),
+                    scrim: color("#000000"),
+                    hover: color("#E8DEF8"),
+                    on_hover: color("#1D192B"),
+                }
+            }
+
+            fn dark() -> Self {
+                Self {
+                    primary: color("#D0BCFF"),
+                    on_primary: color("#381E72"),
+                    primary_container: color("#4F378B"),
+                    on_primary_container: color("#EADDFF"),
+                    secondary: color("#CCC2DC"),
+                    on_secondary: color("#332D41"),
+                    secondary_container: color("#4A4458"),
+                    on_secondary_container: color("#E8DEF8"),
+                    tertiary: color("#EFB8C8"),
+                    on_tertiary: color("#492532"),
+                    tertiary_container: color("#633B48"),
+                    on_tertiary_container: color("#FFD8E4"),
+                    error: color("#F2B8B5"),
+                    on_error: color("#601410"),
+                    error_container: color("#8C1D18"),
+                    on_error_container: color("#F9DEDC"),
+                    surface: color("#1C1B1F"),
+                    on_surface: color("#E6E1E5"),
+                    on_surface_variant: color("#CAC4D0"),
+                    surface_container_low: color("#1D1B20"),
+                    surface_container: color("#211F26"),
+                    surface_container_high: color("#2B2930"),
+                    surface_container_highest: color("#36343B"),
+                    outline_variant: color("#49454F"),
+                    shadow: color("#000000"),
+                    scrim: color("#000000"),
+                    hover: color("#4A4458"),
+                    on_hover: color("#E8DEF8"),
+                }
+            }
+        }
+    };
+}
+
+color_roles!(
+    primary,
+    on_primary,
+    primary_container,
+    on_primary_container,
+    secondary,
+    on_secondary,
+    secondary_container,
+    on_secondary_container,
+    tertiary,
+    on_tertiary,
+    tertiary_container,
+    on_tertiary_container,
+    error,
+    on_error,
+    error_container,
+    on_error_container,
+    surface,
+    on_surface,
+    on_surface_variant,
+    surface_container_low,
+    surface_container,
+    surface_container_high,
+    surface_container_highest,
+    outline_variant,
+    shadow,
+    scrim,
+    hover,
+    on_hover,
+);
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Rem(pub f32);
+
+impl Rem {
+    pub fn to_pixels(self, cx: &App) -> gpui::Pixels {
+        px(self.0 * cx.theme().font_size.as_f32())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TextStyle {
+    pub size: Rem,
+    pub line_height: Rem,
+    pub weight: FontWeight,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TypeScale {
+    pub display_large: TextStyle,
+    pub display_medium: TextStyle,
+    pub display_small: TextStyle,
+    pub headline_large: TextStyle,
+    pub headline_medium: TextStyle,
+    pub headline_small: TextStyle,
+    pub title_large: TextStyle,
+    pub title_medium: TextStyle,
+    pub title_small: TextStyle,
+    pub body_large: TextStyle,
+    pub body_medium: TextStyle,
+    pub body_small: TextStyle,
+    pub label_large: TextStyle,
+    pub label_medium: TextStyle,
+    pub label_small: TextStyle,
+}
+
+fn text_style(size: f32, line_height: f32, weight: FontWeight) -> TextStyle {
+    TextStyle {
+        size: Rem(size),
+        line_height: Rem(line_height),
+        weight,
+    }
+}
+
+impl TypeScale {
+    fn light() -> Self {
+        Self {
+            display_large: text_style(3.5625, 4., FontWeight::NORMAL),
+            display_medium: text_style(2.8125, 3.25, FontWeight::NORMAL),
+            display_small: text_style(2.25, 2.75, FontWeight::NORMAL),
+            headline_large: text_style(2., 2.5, FontWeight::NORMAL),
+            headline_medium: text_style(1.75, 2.25, FontWeight::NORMAL),
+            headline_small: text_style(1.5, 2., FontWeight::NORMAL),
+            title_large: text_style(1.375, 1.75, FontWeight::NORMAL),
+            title_medium: text_style(1., 1.5, FontWeight::MEDIUM),
+            title_small: text_style(0.875, 1.25, FontWeight::MEDIUM),
+            body_large: text_style(1., 1.5, FontWeight::NORMAL),
+            body_medium: text_style(0.875, 1.25, FontWeight::NORMAL),
+            body_small: text_style(0.75, 1., FontWeight::NORMAL),
+            label_large: text_style(0.875, 1.25, FontWeight::MEDIUM),
+            label_medium: text_style(0.75, 1., FontWeight::MEDIUM),
+            label_small: text_style(0.6875, 1., FontWeight::MEDIUM),
+        }
+    }
+
+    fn dark() -> Self {
+        Self::light()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShapeTokens {
+    pub none: Rem,
+    pub extra_small: Rem,
+    pub small: Rem,
+    pub medium: Rem,
+    pub large: Rem,
+    pub extra_large: Rem,
+    pub full: Rem,
+}
+
+impl ShapeTokens {
+    fn light() -> Self {
+        Self {
+            none: Rem(0.),
+            extra_small: Rem(0.25),
+            small: Rem(0.5),
+            medium: Rem(0.75),
+            large: Rem(1.),
+            extra_large: Rem(1.75),
+            full: Rem(9999.),
+        }
+    }
+
+    fn dark() -> Self {
+        Self::light()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Elevation {
+    pub offset_y: Rem,
+    pub blur: Rem,
+    pub spread: Rem,
+    pub opacity: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ElevationTokens {
+    pub level0: Elevation,
+    pub level1: Elevation,
+    pub level2: Elevation,
+    pub level3: Elevation,
+    pub level4: Elevation,
+    pub level5: Elevation,
+}
+
+fn elevation(offset_y: f32, blur: f32, spread: f32, opacity: f32) -> Elevation {
+    Elevation {
+        offset_y: Rem(offset_y),
+        blur: Rem(blur),
+        spread: Rem(spread),
+        opacity,
+    }
+}
+
+impl ElevationTokens {
+    fn light() -> Self {
+        Self {
+            level0: elevation(0., 0., 0., 0.),
+            level1: elevation(0.0625, 0.125, 0., 0.15),
+            level2: elevation(0.125, 0.25, -0.125, 0.18),
+            level3: elevation(0.25, 0.5, -0.25, 0.2),
+            level4: elevation(0.375, 0.75, -0.25, 0.22),
+            level5: elevation(0.5, 1., -0.25, 0.24),
+        }
+    }
+
+    fn dark() -> Self {
+        Self {
+            level0: elevation(0., 0., 0., 0.),
+            level1: elevation(0.0625, 0.125, 0., 0.3),
+            level2: elevation(0.125, 0.25, -0.125, 0.34),
+            level3: elevation(0.25, 0.5, -0.25, 0.38),
+            level4: elevation(0.375, 0.75, -0.25, 0.42),
+            level5: elevation(0.5, 1., -0.25, 0.46),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EasingKind {
+    Emphasized,
+    Standard,
+    StandardAccelerate,
+    StandardDecelerate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MotionTokens {
+    pub duration_short: u16,
+    pub duration_medium: u16,
+    pub duration_long: u16,
+    pub easing_enter: EasingKind,
+    pub easing_exit: EasingKind,
+    pub distance_short: Rem,
+    pub distance_medium: Rem,
+}
+
+impl MotionTokens {
+    fn light() -> Self {
+        Self {
+            duration_short: 100,
+            duration_medium: 250,
+            duration_long: 400,
+            easing_enter: EasingKind::Emphasized,
+            easing_exit: EasingKind::StandardAccelerate,
+            distance_short: Rem(0.25),
+            distance_medium: Rem(0.5),
+        }
+    }
+
+    fn dark() -> Self {
+        Self::light()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TokenSet {
+    pub colors: ColorRoles,
+    pub typography: TypeScale,
+    pub shape: ShapeTokens,
+    pub elevation: ElevationTokens,
+    pub motion: MotionTokens,
+}
+
+impl TokenSet {
+    pub fn light() -> Self {
+        Self {
+            colors: ColorRoles::light(),
+            typography: TypeScale::light(),
+            shape: ShapeTokens::light(),
+            elevation: ElevationTokens::light(),
+            motion: MotionTokens::light(),
+        }
+    }
+
+    pub fn dark() -> Self {
+        Self {
+            colors: ColorRoles::dark(),
+            typography: TypeScale::dark(),
+            shape: ShapeTokens::dark(),
+            elevation: ElevationTokens::dark(),
+            motion: MotionTokens::dark(),
+        }
+    }
+
+    pub fn hover(&self) -> Hsla {
+        self.colors.hover()
+    }
+
+    pub fn on_hover(&self) -> Hsla {
+        self.colors.on_hover()
+    }
+
+    pub fn surface(&self) -> Hsla {
+        self.colors.surface()
+    }
+
+    pub fn on_surface(&self) -> Hsla {
+        self.colors.on_surface()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TokenSets {
+    pub light: TokenSet,
+    pub dark: TokenSet,
+}
+
+impl Default for TokenSets {
+    fn default() -> Self {
+        Self {
+            light: TokenSet::light(),
+            dark: TokenSet::dark(),
+        }
+    }
+}
+
+impl TokenSets {
+    pub fn merge(self, patch: &toml::Value) -> Result<Self> {
+        let table = patch
+            .as_table()
+            .ok_or_else(|| anyhow::anyhow!("token overrides must be a table"))?;
+        for key in table.keys() {
+            if key != "light" && key != "dark" {
+                bail!("unknown token mode: {key}");
+            }
+        }
+        let mut light = toml::Value::try_from(&self.light)?;
+        if let Some(overrides) = table.get("light") {
+            merge_value(&mut light, overrides)?;
+        }
+        let mut dark = toml::Value::try_from(&self.dark)?;
+        if let Some(overrides) = table.get("dark") {
+            merge_value(&mut dark, overrides)?;
+        }
+        Ok(Self {
+            light: light.try_into()?,
+            dark: dark.try_into()?,
+        })
+    }
+}
+
+fn merge_value(base: &mut toml::Value, patch: &toml::Value) -> Result<()> {
+    if let (Some(base_table), Some(patch_table)) = (base.as_table_mut(), patch.as_table()) {
+        for (key, value) in patch_table {
+            match base_table.get_mut(key) {
+                Some(existing) if existing.is_table() && value.is_table() => {
+                    merge_value(existing, value)?;
+                }
+                _ => {
+                    base_table.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        return Ok(());
+    }
+    *base = patch.clone();
+    Ok(())
+}
+
+pub fn parse_token_overrides(input: &str) -> Result<TokenSets> {
+    let patch: toml::Value = toml::from_str(input)?;
+    TokenSets::default().merge(&patch)
+}

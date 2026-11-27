@@ -43,3 +43,65 @@ Still deferred with explicit risk ownership:
 - `CoreError::Io` remains pathless by construction; `error::classify_io` must be used everywhere.
 - Preflight guarantees that undo failure changes nothing remain best-effort until C4/C6 prove behavior on the matrix.
 - M0 gates still require S1/S2 handoffs; S3 is recorded as go-with-workarounds.
+
+## 2026-11-27 — C5 merged
+
+- `core-planning-errors` merged fast-forward as `f9773cb` after contract v2 adaptation; only `stoa-core/src/error.rs` and `stoa-core/src/plan/mod.rs` changed.
+- C5's own validation: 15 tests passed, fmt clean, Clippy clean with `-D warnings`.
+- Supervisor gate rerun was blocked by **disk full** (`No space left on device`) while rebuilding dependencies, not by code. The main `target/` was removed to recover space; no retry per build-discipline rule. Workspace Clippy remains unverified for environmental reasons.
+
+## 2026-11-27 — C2 merged
+
+- `core-copy-move` merged cleanly; only `stoa-core/src/ops/copy_move.rs` changed relative to main.
+- C2 validation: 13 tests passed, fmt clean, Clippy clean with `-D warnings`; used a separate target dir because the shared disk hit quota.
+- Delivers temp-then-rename copy with blake3 verification, recursive symlink-safe copy, cross-device rejection, ordered `Plan.steps`, Skip/Overwrite/Rename resolution, cancellation cleanup, byte-count progress, and inverse operations.
+- No contract or seam changes requested.
+
+## 2026-11-27 — C3 merged
+
+- `core-create-rename-delete` merged cleanly; only `stoa-core/src/ops/fs_basic.rs` changed relative to main.
+- C3 validation: 10 `fs_basic` tests passed, fmt and Clippy clean with `-D warnings`.
+- Delivers create folder, exact-byte rename, freedesktop trash, permanent delete with symlink safety, `RestoreFromTrash` inverse execution with `.trashinfo` cleanup, and `ApplyOptions` cancellation.
+- `ApplyOptions::resolution` is accepted but create/rename/trash/delete still report collisions as typed errors; conflict choices are relevant to copy/move (C2) and the dialog layer (A5).
+- C3's note that C5's planner was a stub was stale; C5 had already merged to main before this merge.
+
+## 2026-11-27 — C1 merged
+
+- `core-listing` merged cleanly; only `stoa-core/src/listing/mod.rs` and `stoa-core/src/watch/mod.rs` changed relative to main.
+- C1 validation: fmt clean, targeted Clippy clean with `-D warnings`, 24 `stoa-core` tests passed post-merge. Workspace Clippy later completed cleanly in C1's worktree after earlier tmpfs-quota failures; no code diagnostics.
+- Listing uses raw-byte hidden filtering, stable BLAKE3 path IDs, symlink-safe metadata, folders-first sorting, and typed errors.
+- Watch uses a `Send` guard with a stop channel and worker thread, dedupe precedence `Removed > Renamed > Created > Modified`, 50 ms quiet window, 250 ms burst cap, and no post-drop events.
+- Rename limitation accepted: `Change` has no old path, so old path is emitted as `Removed` and new path as `Renamed` in one batch; callers cannot pair them from `Change` alone.
+
+## 2026-11-27 — C7 merged
+
+- `perf-harness` merged cleanly; only `bench/src/fixtures.rs`, `bench/src/main.rs`, `bench/src/measure.rs`, and `bench/src/report.rs` changed relative to main.
+- C7 validation: `cargo fmt --all --check` clean, scoped `cargo clippy -p stoa-bench --all-targets -- -D warnings` clean, release `--help` and a short error-handling run passed.
+- Workspace `cargo clippy --workspace --all-targets -- -D warnings` passed in C7's worktree using an alternate `/dev/shm` cache, before C1 merged. Default `/tmp` cache hits tmpfs quota; no retry after the successful alternate-cache run.
+- The harness reports `stoa-perf/1` JSON on stdout, p95 thresholds of 100 ms for 10k open, 100 ms for 100k open, 100 ms for filter, and 16 ms for the CPU-only keypress-to-frame proxy, and exits non-zero on failures.
+- C7 could not validate thresholds because `list()` was still `todo!()` in its worktree. With C1 now merged, the post-merge release performance gate is running with default runs/warmup; no pass is claimed until it reports.
+- Filter remains an in-memory substring over cached entries and "open to first rows" measures 50 rows from the full `Vec`; both are explicit proxies over the frozen `list()` API until a streaming or filter API is added.
+
+## 2026-11-27 — Post-C1 perf gate FAILED
+
+- Release gate with `runs=21`, `warmup=3`, fixture root `/dev/shm/stoa-bench-LqfNPP` (tmpfs because the shared `/tmp` cache was under quota) exited `1`.
+- 10k open p95 **211.761 ms** / 100 ms **FAIL**; 100k open p95 **1533.063 ms** / 100 ms **FAIL**; filter p95 **81.645 ms** / 100 ms PASS; keypress proxy p95 **0.002 ms** / 16 ms PASS.
+- The failure is structural: frozen `Backend::list` returns a full sorted `Vec`, while criterion 1 requires first rows under 100 ms. The harness measures 50 rows from that full `Vec`.
+- The `/dev/shm` fixture location is an environmental caveat, but the miss is large enough to treat as a code/API issue, not a quota artifact.
+- Re-dispatched to C1 under Wave 3: add a streaming first-rows/window path in C1-owned listing code without editing `stoa-core::api`. C7 will retarget the open metric only after that lands.
+- No threshold pass is claimed. Full evidence is in `/tmp/opencode/stoa-perf-gate.json` and `/tmp/opencode/stoa-perf-gate.human`.
+
+## 2026-11-27 — C4 merged
+
+- `core-undo` merged cleanly; only `stoa-core/src/undo.rs` changed relative to main.
+- C4 validation: 6 focused tests, 34 `stoa-core` tests passed, fmt clean, scoped and workspace Clippy clean with `-D warnings` (workspace used `/dev/shm` cache after default tmpfs quota).
+- Delivers monotonic tokens from 1, strict LIFO `pop`, non-mutating `peek`, `INVALID_UNDO_TOKEN = 0`, stale/replayed/empty rejection without mutation, and preservation of `RestoreFromTrash` inverses.
+- Accepted risk: `LocalBackend::undo` locks the stack separately for `peek` and `pop`; two concurrent undos with the same token could both execute reversals before one `pop` fails. Undo invocations must be serialized at the app seam until a transactional stack API is added; Q1 should re-check.
+
+## 2026-11-27 — C1 windowed listing re-dispatch merged
+
+- `core-listing` merged cleanly; only `stoa-core/src/listing/mod.rs` changed relative to main.
+- C1 validation: fmt clean, targeted Clippy clean with `-D warnings`, 27 `stoa-core` tests passed.
+- Adds `list_window(path, options, offset, limit)`. Name sort defers metadata and ID hashing to requested rows using `DirEntry::file_type()`; Size/Modified/Kind delegate to `list` and slice. No cache was added.
+- Accepted tradeoff: in the Name fast path, metadata errors on entries outside the requested window are not observed until those rows are requested. Directory errors and errors on window entries remain typed.
+- Not wired into `Backend`, `FakeBackend`, `LocalBackend`, `stoa-app`, or `bench`. C7 is re-dispatched to measure the open metric through `list_window` and rerun the gate once.

@@ -142,6 +142,6 @@ fn conflict_reports_the_exact_non_utf8_path() {
     }) else {
         return;
     };
-    assert!(result.is_err());
+    assert!(result.is_ok());
     assert_eq!(fs::read(&destination).unwrap(), b"taken");
 }

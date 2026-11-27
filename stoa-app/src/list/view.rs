@@ -17,9 +17,19 @@ use crate::actions::{
     SelectAll,
 };
 
+use super::display::DisplayOptions;
 use super::selection::{EntryKey, Selection, display_name, sort_entries};
 
 const DEFAULT_FIRST_ROWS: usize = 50;
+
+fn kind_glyph(kind: EntryKind) -> &'static str {
+    match kind {
+        EntryKind::Directory => "▸",
+        EntryKind::File => "•",
+        EntryKind::Symlink => "↗",
+        EntryKind::Other => "?",
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ListColumn {
@@ -71,6 +81,7 @@ pub struct FileList {
     scroll_handle: VirtualListScrollHandle,
     path: PathBuf,
     options: ListOptions,
+    display: DisplayOptions,
     entries: Vec<Entry>,
     item_sizes: Rc<Vec<gpui::Size<Pixels>>>,
     row_height: Pixels,
@@ -86,9 +97,10 @@ impl FileList {
             scroll_handle: VirtualListScrollHandle::new(),
             path,
             options: ListOptions::default(),
+            display: DisplayOptions::default(),
             entries: Vec::new(),
             item_sizes: Rc::new(Vec::new()),
-            row_height: Self::row_height(cx),
+            row_height: Self::row_height(&DisplayOptions::default(), cx),
             selection: Selection::default(),
             error: None,
         }
@@ -136,6 +148,11 @@ impl FileList {
 
     pub fn set_options(&mut self, options: ListOptions, cx: &mut Context<Self>) {
         self.options = options;
+        self.load_first_rows(cx);
+    }
+
+    pub fn set_display_options(&mut self, display: DisplayOptions, cx: &mut Context<Self>) {
+        self.display = display;
         self.load_first_rows(cx);
     }
 
@@ -251,13 +268,13 @@ impl FileList {
         }
     }
 
-    fn row_height(cx: &App) -> Pixels {
+    fn row_height(display: &DisplayOptions, cx: &App) -> Pixels {
         let tokens = cx.theme().semantic_tokens();
-        tokens.typography.sm.line_height + tokens.spacing.xs
+        display.row_height(&tokens)
     }
 
     fn sync_row_height(&mut self, cx: &App) {
-        let row_height = Self::row_height(cx);
+        let row_height = Self::row_height(&self.display, cx);
         if row_height != self.row_height {
             self.row_height = row_height;
             self.item_sizes = Rc::new(vec![size(Pixels::ZERO, row_height); self.entries.len()]);
@@ -292,6 +309,33 @@ impl FileList {
             };
             let modified = format_modified(entry.modified);
             let kind = type_label(entry);
+            let icon_size = self.display.icon_size(&tokens);
+            let icon_color = match entry.kind {
+                EntryKind::Directory => tokens.colors.primary,
+                EntryKind::Symlink => tokens.colors.accent,
+                EntryKind::Other => tokens.colors.destructive,
+                EntryKind::File => tokens.colors.muted_foreground,
+            };
+            let mut name_cell = div().flex().items_center().gap(spacing.xs);
+            if self.display.show_icons() {
+                name_cell = name_cell.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(icon_size)
+                        .text_color(icon_color)
+                        .child(kind_glyph(entry.kind)),
+                );
+            } else if self.display.show_thumbnails() {
+                name_cell = name_cell.child(
+                    div()
+                        .w(icon_size)
+                        .h(icon_size)
+                        .flex_shrink_0()
+                        .rounded(tokens.radius.sm)
+                        .bg(tokens.colors.muted),
+                );
+            }
+            name_cell = name_cell.child(div().truncate().child(name));
             let row = div()
                 .id(ElementId::NamedInteger(
                     SharedString::new_static("entry"),
@@ -321,7 +365,7 @@ impl FileList {
                     let modifiers = event.modifiers();
                     this.click_index(index, modifiers.control, modifiers.shift, cx);
                 }))
-                .child(self.cell(ListColumn::Name, SharedString::from(name), spacing))
+                .child(self.cell(ListColumn::Name, name_cell, spacing))
                 .child(self.cell(ListColumn::Size, SharedString::from(size), spacing))
                 .child(self.cell(ListColumn::Modified, SharedString::from(modified), spacing))
                 .child(self.cell(ListColumn::Kind, SharedString::from(kind), spacing));

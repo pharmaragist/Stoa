@@ -23,6 +23,10 @@ version = 1
 "alt-left" = "stoa::GoBack"
 "alt-right" = "stoa::GoForward"
 "shift-f10" = "stoa::ShowContextMenu"
+"alt-shift-s" = "stoa::ShowSettings"
+"alt-shift-p" = "stoa::ShowProperties"
+"ctrl-b" = "stoa::ToggleSidebar"
+"alt-shift-d" = "stoa::PinCurrentFolder"
 
 [list]
 "enter" = "stoa::Open"

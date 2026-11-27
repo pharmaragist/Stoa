@@ -91,6 +91,10 @@ define_unit_actions!(
     ToggleHidden,
     TogglePreview,
     ShowContextMenu,
+    ToggleSidebar,
+    ShowSettings,
+    ShowProperties,
+    PinCurrentFolder,
 );
 
 pub use self::Cancel as CancelRename;

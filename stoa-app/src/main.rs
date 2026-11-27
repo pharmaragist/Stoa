@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
@@ -23,8 +24,11 @@ use stoa_app::dialogs::{
 use stoa_app::dialogs::{open_conflict_dialog, open_delete_confirmation, open_error_dialog};
 use stoa_app::filter::{BackendFilter, FilterBar, FilterEvent, SelectionSnapshot};
 use stoa_app::keymap::{KeymapService, user_keymap_path};
-use stoa_app::list::{FileList, FileListEvent};
+use stoa_app::list::{DisplayOptions, FileList, FileListEvent};
 use stoa_app::nav::{NavBar, NavController, NavEvent};
+use stoa_app::properties::PropertiesPopup;
+use stoa_app::settings::{SettingsEvent, SettingsPopup, SettingsSnapshot, SettingsStore};
+use stoa_app::sidebar::{SidebarEvent, SidebarView};
 use stoa_app::theme::init as init_theme;
 use stoa_core::api::{
     Backend, INVALID_UNDO_TOKEN, Operation, Plan, ProgressSink, SortKey, UndoToken, WatchSink,
@@ -45,6 +49,11 @@ struct StoaApp {
     filter: Entity<FilterBar>,
     status: Entity<StatusView>,
     keymap_service: Entity<KeymapService>,
+    settings: SettingsStore,
+    settings_popup: Option<Entity<SettingsPopup>>,
+    sidebar: Entity<SidebarView>,
+    sidebar_open: bool,
+    properties: Option<Entity<PropertiesPopup>>,
     location: Entity<InputState>,
     location_open: bool,
     progress: Option<Entity<ProgressPanel>>,
@@ -65,7 +74,18 @@ impl StoaApp {
     fn new(path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let backend: Arc<dyn Backend> = Arc::new(LocalBackend::new());
         let home = dirs::home_dir();
-        let list = cx.new(|cx| FileList::new(path.clone(), backend.clone(), cx));
+        let settings = SettingsStore::load();
+        let snapshot = settings.snapshot();
+        let display = DisplayOptions::new(
+            snapshot.show_icons,
+            snapshot.show_thumbnails,
+            snapshot.icon_size_scale,
+        );
+        let list = cx.new(|cx| {
+            let mut list = FileList::new(path.clone(), backend.clone(), cx);
+            list.set_display_options(display, cx);
+            list
+        });
         list.update(cx, |list, cx| list.open(path.clone(), cx));
         let options = list.read(cx).options().clone();
         let filter_backend = Arc::new(BackendFilter::new(backend.clone()));
@@ -80,6 +100,8 @@ impl StoaApp {
             )
         });
         let nav = cx.new(|cx| NavBar::new(path.clone(), home.clone(), window, cx));
+        let sidebar = cx.new(|cx| SidebarView::new(window, cx));
+        sidebar.update(cx, |view, cx| view.set_current(path.clone(), cx));
         let status_backend = backend.clone();
         let status = cx.new(|_| StatusView::new(status_backend, Arc::new(SystemFreeSpace)));
         let keymap_service = cx.new(|cx| KeymapService::new(user_keymap_path(), cx));
@@ -107,6 +129,11 @@ impl StoaApp {
             filter,
             status,
             keymap_service,
+            settings,
+            settings_popup: None,
+            sidebar,
+            sidebar_open: true,
+            properties: None,
             location,
             location_open: false,
             progress: None,
@@ -153,6 +180,12 @@ impl StoaApp {
             &self.filter,
             |this: &mut Self, _, event: &FilterEvent, cx| {
                 this.on_filter_event(event, cx);
+            },
+        ));
+        self.subscriptions.push(cx.subscribe(
+            &self.sidebar,
+            |this: &mut Self, _, event: &SidebarEvent, cx| {
+                this.on_sidebar_event(event, cx);
             },
         ));
     }
@@ -213,6 +246,25 @@ impl StoaApp {
             FileListEvent::ListingFailed(message) => {
                 self.status
                     .update(cx, |status, cx| status.set_error(Some(message.clone()), cx));
+            }
+        }
+    }
+
+    fn on_sidebar_event(&mut self, event: &SidebarEvent, cx: &mut Context<Self>) {
+        match event {
+            SidebarEvent::Navigate(path) => {
+                if path.is_dir() {
+                    self.navigate_path(path, cx);
+                } else {
+                    self.report(&"Sidebar path is not a directory", cx);
+                }
+            }
+            SidebarEvent::Feedback(message) => self.report(message, cx),
+            SidebarEvent::Unpin(path) => {
+                let path = path.clone();
+                self.sidebar
+                    .update(cx, |sidebar, cx| sidebar.unpin(&path, cx));
+                cx.notify();
             }
         }
     }
@@ -279,6 +331,9 @@ impl StoaApp {
         });
         self.status
             .update(cx, |status, cx| status.set_directory(&path, cx));
+        self.sidebar.update(cx, |sidebar, cx| {
+            sidebar.set_current(path.clone(), cx);
+        });
         self.sync_entries(cx);
         let (tx, receiver) = mpsc::channel();
         let tx = Arc::new(Mutex::new(tx));
@@ -744,6 +799,169 @@ impl StoaApp {
         cx.notify();
     }
 
+    fn apply_settings(&mut self, snapshot: SettingsSnapshot, cx: &mut Context<Self>) {
+        let display = DisplayOptions::new(
+            snapshot.show_icons,
+            snapshot.show_thumbnails,
+            snapshot.icon_size_scale,
+        );
+        self.list
+            .update(cx, |list, cx| list.set_display_options(display, cx));
+        self.sync_entries(cx);
+    }
+
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_popup.is_some() {
+            return;
+        }
+        let this = cx.entity().downgrade();
+        let window_handle = self.window;
+        let popup =
+            SettingsPopup::with_close_callback(self.settings.clone(), window, cx, move |_, app| {
+                let this = this.clone();
+                let window = window_handle;
+                app.defer(move |app| {
+                    let _ = window.update(app, |_, window, app| {
+                        let _ = this.update(app, |this, cx| {
+                            this.settings_popup = None;
+                            this.focus_list(window, cx);
+                        });
+                    });
+                });
+            });
+        self.subscriptions.push(cx.subscribe(
+            &popup,
+            |this: &mut Self, _, event: &SettingsEvent, cx| {
+                if let SettingsEvent::Changed(snapshot) = event {
+                    this.apply_settings(*snapshot, cx);
+                }
+            },
+        ));
+        self.settings_popup = Some(popup);
+        cx.notify();
+    }
+
+    fn open_properties(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.properties.is_some() {
+            return;
+        }
+        let entries = self.list.read(cx).selected_entries();
+        if entries.is_empty() {
+            self.report(&"Select items to inspect", cx);
+            return;
+        }
+        let this = cx.entity().downgrade();
+        let window_handle = self.window;
+        let popup = PropertiesPopup::with_close_callback(entries, window, cx, move |_, app| {
+            let this = this.clone();
+            let window = window_handle;
+            app.defer(move |app| {
+                let _ = window.update(app, |_, window, app| {
+                    let _ = this.update(app, |this, cx| {
+                        this.properties = None;
+                        this.focus_list(window, cx);
+                    });
+                });
+            });
+        });
+        self.properties = Some(popup);
+        cx.notify();
+    }
+
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_open = !self.sidebar_open;
+        cx.notify();
+    }
+
+    fn pin_current(&mut self, cx: &mut Context<Self>) {
+        let path = self.current_dir();
+        self.sidebar
+            .update(cx, |sidebar, cx| sidebar.pin(path.clone(), cx));
+        self.report(&"Pinned current folder", cx);
+    }
+
+    fn run_delete_smoke(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let root = std::env::temp_dir().join(format!("stoa-delete-smoke-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        if let Err(error) = fs::create_dir_all(&root) {
+            eprintln!("STOA_DELETE_SMOKE setup_failed={error}");
+            return;
+        }
+        let trash_file = root.join("trash.txt");
+        let delete_file = root.join("delete.txt");
+        if let Err(error) = fs::write(&trash_file, b"trash") {
+            eprintln!("STOA_DELETE_SMOKE trash_setup_failed={error}");
+            return;
+        }
+        if let Err(error) = fs::write(&delete_file, b"delete") {
+            eprintln!("STOA_DELETE_SMOKE delete_setup_failed={error}");
+            return;
+        }
+        eprintln!("STOA_DELETE_SMOKE dir={}", root.display());
+        self.navigate_to(root, cx);
+        self.enqueue_operation(
+            Operation::Trash {
+                paths: vec![trash_file.clone()],
+            },
+            window,
+            cx,
+        );
+
+        let this = cx.entity().downgrade();
+        let window_handle = self.window;
+        let trash_probe = trash_file.clone();
+        let delete_probe = delete_file.clone();
+        cx.spawn(async move |_, cx| {
+            for _ in 0..100 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+                if !trash_probe.exists() {
+                    break;
+                }
+            }
+            eprintln!(
+                "STOA_DELETE_SMOKE trash_file_exists={}",
+                trash_probe.exists()
+            );
+
+            let confirm_this = this.clone();
+            let confirm_window = window_handle;
+            let confirm_probe = delete_probe.clone();
+            cx.update(|app| {
+                let _ = confirm_window.update(app, |_, window, app| {
+                    let _ = confirm_this.update(app, |this, cx| {
+                        let index = this
+                            .list
+                            .read(cx)
+                            .entries()
+                            .iter()
+                            .position(|entry| entry.path == confirm_probe)
+                            .unwrap_or(0);
+                        this.list
+                            .update(cx, |list, cx| list.click_index(index, false, false, cx));
+                        this.delete_permanently(window, cx);
+                    });
+                });
+            });
+
+            for _ in 0..40 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+                if !delete_probe.exists() {
+                    break;
+                }
+                cx.update(|app| app.dispatch_action(&actions::Confirm));
+            }
+            eprintln!(
+                "STOA_DELETE_SMOKE delete_file_exists={}",
+                delete_probe.exists()
+            );
+        })
+        .detach();
+    }
+
     fn delete_permanently(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let paths = self.absolute_paths(self.selected_paths(cx));
         if paths.is_empty() {
@@ -1008,20 +1226,64 @@ impl Render for StoaApp {
                     this.report(&"Right-click for the context menu", cx);
                 }),
             )
-            .child(div().id("stoa-nav").child(self.nav.clone()))
-            .child(
-                div()
-                    .id("stoa-filter")
-                    .when(self.filter.read(cx).is_active(), |bar| {
-                        bar.child(SharedString::from("Filter:"))
-                    })
-                    .child(self.filter.clone()),
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::ToggleSidebar, _, cx| {
+                    this.toggle_sidebar(cx);
+                }),
             )
-            .child(self.list.clone())
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::ShowSettings, window, cx| {
+                    this.open_settings(window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::ShowProperties, window, cx| {
+                    this.open_properties(window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::PinCurrentFolder, _, cx| {
+                    this.pin_current(cx);
+                }),
+            )
             .child(
                 div()
-                    .id("stoa-progress")
-                    .when_some(self.progress.clone(), |slot, panel| slot.child(panel)),
+                    .id("stoa-workspace")
+                    .size_full()
+                    .flex()
+                    .when(self.sidebar_open, |workspace| {
+                        workspace.child(
+                            div()
+                                .id("stoa-sidebar")
+                                .w(tokens.spacing.xxl * 10)
+                                .flex_shrink_0()
+                                .child(self.sidebar.clone()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("stoa-main")
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .child(div().id("stoa-nav").child(self.nav.clone()))
+                            .child(
+                                div()
+                                    .id("stoa-filter")
+                                    .when(self.filter.read(cx).is_active(), |bar| {
+                                        bar.child(SharedString::from("Filter:"))
+                                    })
+                                    .child(self.filter.clone()),
+                            )
+                            .child(self.list.clone())
+                            .child(
+                                div()
+                                    .id("stoa-progress")
+                                    .when_some(self.progress.clone(), |slot, panel| {
+                                        slot.child(panel)
+                                    }),
+                            ),
+                    ),
             )
             .child(
                 div()
@@ -1076,6 +1338,15 @@ fn main() {
         };
         cx.open_window(options, |window, cx| {
             let app = cx.new(|cx| StoaApp::new(path, window, cx));
+            if std::env::var_os("STOA_DELETE_SMOKE").is_some() {
+                let smoke = app.clone();
+                let window_handle = window.window_handle();
+                cx.defer(move |cx| {
+                    let _ = window_handle.update(cx, |_, window, cx| {
+                        smoke.update(cx, |this, cx| this.run_delete_smoke(window, cx));
+                    });
+                });
+            }
             cx.new(|cx| gpui_component::Root::new(app, window, cx))
         })
         .expect("open Stoa window");

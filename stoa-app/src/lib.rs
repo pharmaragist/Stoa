@@ -6,4 +6,7 @@ pub mod filter;
 pub mod keymap;
 pub mod list;
 pub mod nav;
+pub mod properties;
+pub mod settings;
+pub mod sidebar;
 pub mod theme;

@@ -6,8 +6,9 @@ Status: M0 verdict is **no-go**. This file records measured evidence only. It do
 
 - `SCOPE.md` M0 gates define the pass conditions, including a KDE Plasma Wayland window, 16 ms frame p95, Dolphin clipboard interop, hot reload under 100 ms, and a clean-machine release binary with a runtime-library list.
 - `DECISIONS.md` records Q1's exact rule: `go-with-workarounds` only if every workaround is recorded and accepted; otherwise `no-go`. None of the eight workarounds has M0 acceptance.
-- Integration is complete on `main`; the recorded head after the UX/reentrancy fixes is `22a77fa`.
-- Serialized gates at `22a77fa` all pass: `cargo fmt --all --check`, `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`. The final test run reports **237 passed, 0 failed**. Builds used `CARGO_BUILD_JOBS=$(nproc)` with a `/dev/shm` target, one gate at a time.
+- Integration is complete on `main`; the recorded head after the UX/reentrancy fixes is `22a77fa`, followed by `843bcef` for the component-root fix and the sidebar/settings/properties integration in the current working tree.
+- Serialized gates at `22a77fa` all pass: `cargo fmt --all --check`, `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`. The final test run reports **237 passed, 0 failed**.
+- Post-integration gates also pass in the current tree: `fmt --check`, `check --workspace --all-targets`, `clippy --workspace --all-targets -- -D warnings`, and `test --workspace` with **253 passed, 0 failed**. Builds used a `/dev/shm` target, low debug info, mold for linking, and one gate at a time.
 - `/dev/shm/c7-perf.json` is the C7 perf evidence.
 - `/dev/shm/stoa-window-target/release/stoa` is the measured release binary.
 - After the user's explicit `stop messing with my workspaces` instruction, no further live compositor launch, focus/input injection, screenshot, or workspace change is permitted without explicit permission. No such evidence has been generated since that instruction.
@@ -38,7 +39,8 @@ The matugen template is `~/.config/matugen/templates/applications/stoa.toml` (tr
 - These are evidence that a real `stoa` window was opened on Niri. They are **not** evidence of KDE Plasma acceptance.
 - The earlier spike evidence recorded `WINDOW_STATE decorations=Ok(Server) rows=100000` with `/tmp/opencode/stoa-spike.png`; it remains spike evidence, not integrated-app acceptance.
 - A limited smoke run on a pre-inline-create build found fresh launch/no panic, startup listing, and new-folder creation PASS. Double-click open, keyboard matrix, and hot reload were UNVERIFIED. The current inline-create behavior has no live smoke result.
-- Live run at 14:07 UTC crashed when a delete dialog opened: `component window state is missing; call gpui_component::init before gpui_kit::open_window`. The cause was Stoa opening a plain GPUI root instead of a `gpui_component::Root`; the fix wraps `StoaApp` in `gpui_component::Root::new`. A fresh binary launched at 14:16 UTC has no startup panic. The delete dialog itself still needs an input-driven live check.
+- Live run at 14:07 UTC crashed when a delete dialog opened: `component window state is missing; call gpui_component::init before gpui_kit::open_window`. The cause was Stoa opening a plain GPUI root instead of a `gpui_component::Root`; the fix wraps `StoaApp` in `gpui_component::Root::new`. A fresh binary launched at 14:16 UTC has no startup panic.
+- Delete-dialog verification ran in the opt-in isolated nested KWin harness with `/dev/shm/stoa-gates-target/debug/stoa` and `STOA_DELETE_SMOKE=1` (app PID 591176, log `/tmp/opencode/stoa-monitor-y2Dkgh-app.log`). The smoke drove `stoa::Trash` (`trash_file_exists=false`) and then the permanent-delete confirmation via synthetic `stoa::Confirm` dispatch (`delete_file_exists=false`). No panic and no `component window state is missing` message appeared. The monitor was stopped with no recorded process alive or zombie. This proves the dialog mounts and confirms inside isolated Wayland; it is not live keyboard input, KDE Plasma acceptance, or a release-binary check. An earlier attempt that dispatched `Confirm` before the dialog took focus left the file intact and is superseded by this run.
 - Malformed local font warnings garble OCR captures. Do not use OCR text from these screenshots as evidence of labels or shortcuts; record visual state from the window itself or fix the font source first.
 - Any future visual testing must use an explicitly invoked isolated Wayland harness and must not touch the user's workspaces. See `stoa-app/MONITOR.md` for the opt-in policy once that document is present. Agents must not launch it during normal development.
 
@@ -65,7 +67,7 @@ The C7 JSON reports overall `pass: true`. This does **not** satisfy the real 16 
 | Dolphin clipboard interop | Unverified | Stoa-to-Dolphin and Dolphin-to-Stoa `text/uri-list` copy/paste on KDE with Dolphin installed |
 | DND | Informational but unrecorded | Observe drags to and from Dolphin; record MIME types and source actions |
 | Rename pairing | Known limitation | Frozen `Change` emits `Removed(old)` plus `Renamed(new)`; callers cannot pair from `Change` alone; contract v3 or explicit acceptance required |
-| Latest UI/feature changes | Unverified live | Post-fix gates pass, but no live interaction evidence after the inline-create/reentrancy changes or the pending sidebar/settings/properties drafts |
+| Latest UI/feature changes | Unverified live | Post-integration gates pass; sidebar, settings, properties, and list display options are compiled and unit-tested, but no live interaction evidence after the inline-create/reentrancy changes or the new UI surfaces |
 
 ## Live smoke results
 
@@ -73,6 +75,7 @@ Fill these entries only with explicit permission, from an isolated session, usin
 
 | Check | Result |
 |---|---|
+| Delete confirmation after `stoa::Trash` and `stoa::DeletePermanently` | PASS in opt-in isolated nested KWin via synthetic `stoa::Confirm` dispatch; `delete_file_exists=false`, no dialog panic; `/tmp/opencode/stoa-monitor-y2Dkgh-app.log`. Not keyboard input and not KDE/release acceptance |
 | New folder creation: `Ctrl+Shift+N`, inline editor default `New folder`, typed name, `Enter`, and collision retry | `[LIVE SMOKE PENDING]` |
 | Escape during inline create creates nothing | `[LIVE SMOKE PENDING]` |
 | Double-click open on a file row | `[LIVE SMOKE PENDING]` |

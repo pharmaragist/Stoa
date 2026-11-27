@@ -34,6 +34,10 @@ pub enum ChromeAction {
     SortBySize,
     SortByDate,
     SortByKind,
+    ToggleSidebar,
+    ShowSettings,
+    ShowProperties,
+    PinCurrentFolder,
 }
 
 impl ChromeAction {
@@ -58,6 +62,10 @@ impl ChromeAction {
         Self::Undo,
         Self::ToggleHidden,
         Self::Preview,
+        Self::ToggleSidebar,
+        Self::ShowSettings,
+        Self::ShowProperties,
+        Self::PinCurrentFolder,
         Self::SortByName,
         Self::SortBySize,
         Self::SortByDate,
@@ -90,6 +98,10 @@ impl ChromeAction {
             Self::SortBySize => "Sort by size",
             Self::SortByDate => "Sort by date",
             Self::SortByKind => "Sort by type",
+            Self::ToggleSidebar => "Toggle sidebar",
+            Self::ShowSettings => "Settings",
+            Self::ShowProperties => "Properties",
+            Self::PinCurrentFolder => "Pin current folder",
         }
     }
 
@@ -119,6 +131,10 @@ impl ChromeAction {
             Self::SortBySize => "stoa::SortBySize",
             Self::SortByDate => "stoa::SortByDate",
             Self::SortByKind => "stoa::SortByType",
+            Self::ToggleSidebar => "stoa::ToggleSidebar",
+            Self::ShowSettings => "stoa::ShowSettings",
+            Self::ShowProperties => "stoa::ShowProperties",
+            Self::PinCurrentFolder => "stoa::PinCurrentFolder",
         }
     }
 
@@ -152,7 +168,14 @@ const OPERATIONS: &[ChromeAction] = &[
     ChromeAction::Delete,
     ChromeAction::Undo,
 ];
-const VIEW: &[ChromeAction] = &[ChromeAction::ToggleHidden, ChromeAction::Preview];
+const VIEW: &[ChromeAction] = &[
+    ChromeAction::ToggleHidden,
+    ChromeAction::Preview,
+    ChromeAction::ToggleSidebar,
+    ChromeAction::ShowSettings,
+    ChromeAction::ShowProperties,
+    ChromeAction::PinCurrentFolder,
+];
 const SORT: &[ChromeAction] = &[
     ChromeAction::SortByName,
     ChromeAction::SortBySize,

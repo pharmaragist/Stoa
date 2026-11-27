@@ -144,3 +144,13 @@ touches the user's `WAYLAND_DISPLAY`.
 `run` and `stop` return a `clean` boolean plus the process report. `clean: true`
 means no recorded process is alive or a zombie. If a stop cannot prove cleanup,
 the tool reports the exact PID state instead of claiming success.
+
+## Delete-dialog smoke hook
+
+For the isolated dialog-path check only, launching Stoa with
+`STOA_DELETE_SMOKE=1` runs a self-contained startup smoke: create a temporary
+directory with two files, enqueue `stoa::Trash`, select the survivor, open the
+`stoa::DeletePermanently` confirmation, and dispatch `stoa::Confirm` until the
+file disappears. It prints `STOA_DELETE_SMOKE ...` lines to stdout/stderr and is
+never active unless that variable is set. Use it only through this harness; it
+is not a substitute for real keyboard input or KDE Plasma acceptance.

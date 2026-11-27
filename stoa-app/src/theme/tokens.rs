@@ -91,6 +91,36 @@ fn color(hex: &str) -> Color {
     Color::parse(hex).expect("bundled token color")
 }
 
+pub(crate) mod hex {
+    pub(crate) const LIGHT_PRIMARY: &str = "#6750A4";
+    pub(crate) const LIGHT_ON_PRIMARY: &str = "#FFFFFF";
+    pub(crate) const LIGHT_PRIMARY_CONTAINER: &str = "#EADDFF";
+    pub(crate) const LIGHT_ON_PRIMARY_CONTAINER: &str = "#21005D";
+    pub(crate) const LIGHT_SURFACE_CONTAINER_HIGHEST: &str = "#E6E0E9";
+    pub(crate) const LIGHT_HOVER: &str = "#E8DEF8";
+    pub(crate) const LIGHT_ON_HOVER: &str = "#1D192B";
+    pub(crate) const DARK_PRIMARY: &str = "#D0BCFF";
+    pub(crate) const DARK_ON_PRIMARY: &str = "#381E72";
+    pub(crate) const DARK_PRIMARY_CONTAINER: &str = "#4F378B";
+    pub(crate) const DARK_SURFACE_CONTAINER_HIGHEST: &str = "#36343B";
+    pub(crate) const DARK_HOVER: &str = "#4A4458";
+    #[cfg(test)]
+    pub(crate) const OVERRIDE_PRIMARY: &str = "#123456";
+    #[cfg(test)]
+    pub(crate) const OVERRIDE_ON_PRIMARY: &str = "#ABCDEF";
+    #[cfg(test)]
+    pub(crate) const OVERRIDE_SURFACE: &str = "#010203";
+    #[cfg(test)]
+    pub(crate) const OVERRIDE_SCRIM: &str = "#112233";
+    pub(crate) const BLACK: &str = "#000000";
+    #[cfg(test)]
+    pub(crate) const OVERRIDE_ALPHA: &str = "#12345680";
+    #[cfg(test)]
+    pub(crate) const SHORT: &str = "#ABC";
+    #[cfg(test)]
+    pub(crate) const SHORT_EXPANDED: &str = "#AABBCC";
+}
+
 macro_rules! color_roles {
     ($($role:ident),+ $(,)?) => {
         #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -101,25 +131,29 @@ macro_rules! color_roles {
 
         impl ColorRoles {
             $(pub fn $role(&self) -> Hsla { self.$role.hsla() })+
+
+            pub fn role_names() -> &'static [&'static str] {
+                &[$(stringify!($role)),+]
+            }
         }
 
         impl ColorRoles {
             fn light() -> Self {
                 Self {
-                    primary: color("#6750A4"),
-                    on_primary: color("#FFFFFF"),
-                    primary_container: color("#EADDFF"),
-                    on_primary_container: color("#21005D"),
+                    primary: color(hex::LIGHT_PRIMARY),
+                    on_primary: color(hex::LIGHT_ON_PRIMARY),
+                    primary_container: color(hex::LIGHT_PRIMARY_CONTAINER),
+                    on_primary_container: color(hex::LIGHT_ON_PRIMARY_CONTAINER),
                     secondary: color("#625B71"),
-                    on_secondary: color("#FFFFFF"),
-                    secondary_container: color("#E8DEF8"),
-                    on_secondary_container: color("#1D192B"),
+                    on_secondary: color(hex::LIGHT_ON_PRIMARY),
+                    secondary_container: color(hex::LIGHT_HOVER),
+                    on_secondary_container: color(hex::LIGHT_ON_HOVER),
                     tertiary: color("#7D5260"),
-                    on_tertiary: color("#FFFFFF"),
+                    on_tertiary: color(hex::LIGHT_ON_PRIMARY),
                     tertiary_container: color("#FFD8E4"),
                     on_tertiary_container: color("#31111D"),
                     error: color("#B3261E"),
-                    on_error: color("#FFFFFF"),
+                    on_error: color(hex::LIGHT_ON_PRIMARY),
                     error_container: color("#F9DEDC"),
                     on_error_container: color("#410E0B"),
                     surface: color("#FFFBFE"),
@@ -128,25 +162,25 @@ macro_rules! color_roles {
                     surface_container_low: color("#F7F2FA"),
                     surface_container: color("#F3EDF7"),
                     surface_container_high: color("#ECE6F0"),
-                    surface_container_highest: color("#E6E0E9"),
+                    surface_container_highest: color(hex::LIGHT_SURFACE_CONTAINER_HIGHEST),
                     outline_variant: color("#CAC4D0"),
-                    shadow: color("#000000"),
-                    scrim: color("#000000"),
-                    hover: color("#E8DEF8"),
-                    on_hover: color("#1D192B"),
+                    shadow: color(hex::BLACK),
+                    scrim: color(hex::BLACK),
+                    hover: color(hex::LIGHT_HOVER),
+                    on_hover: color(hex::LIGHT_ON_HOVER),
                 }
             }
 
             fn dark() -> Self {
                 Self {
-                    primary: color("#D0BCFF"),
-                    on_primary: color("#381E72"),
-                    primary_container: color("#4F378B"),
-                    on_primary_container: color("#EADDFF"),
+                    primary: color(hex::DARK_PRIMARY),
+                    on_primary: color(hex::DARK_ON_PRIMARY),
+                    primary_container: color(hex::DARK_PRIMARY_CONTAINER),
+                    on_primary_container: color(hex::LIGHT_PRIMARY_CONTAINER),
                     secondary: color("#CCC2DC"),
                     on_secondary: color("#332D41"),
-                    secondary_container: color("#4A4458"),
-                    on_secondary_container: color("#E8DEF8"),
+                    secondary_container: color(hex::DARK_HOVER),
+                    on_secondary_container: color(hex::LIGHT_HOVER),
                     tertiary: color("#EFB8C8"),
                     on_tertiary: color("#492532"),
                     tertiary_container: color("#633B48"),
@@ -161,12 +195,12 @@ macro_rules! color_roles {
                     surface_container_low: color("#1D1B20"),
                     surface_container: color("#211F26"),
                     surface_container_high: color("#2B2930"),
-                    surface_container_highest: color("#36343B"),
+                    surface_container_highest: color(hex::DARK_SURFACE_CONTAINER_HIGHEST),
                     outline_variant: color("#49454F"),
-                    shadow: color("#000000"),
-                    scrim: color("#000000"),
-                    hover: color("#4A4458"),
-                    on_hover: color("#E8DEF8"),
+                    shadow: color(hex::BLACK),
+                    scrim: color(hex::BLACK),
+                    hover: color(hex::DARK_HOVER),
+                    on_hover: color(hex::LIGHT_HOVER),
                 }
             }
         }
@@ -306,6 +340,71 @@ impl ShapeTokens {
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct SpacingTokens {
+    pub none: Rem,
+    pub xxs: Rem,
+    pub xs: Rem,
+    pub sm: Rem,
+    pub md: Rem,
+    pub lg: Rem,
+    pub xl: Rem,
+    pub xxl: Rem,
+}
+
+impl SpacingTokens {
+    fn light() -> Self {
+        Self {
+            none: Rem(0.),
+            xxs: Rem(0.125),
+            xs: Rem(0.25),
+            sm: Rem(0.5),
+            md: Rem(0.75),
+            lg: Rem(1.),
+            xl: Rem(1.5),
+            xxl: Rem(2.),
+        }
+    }
+
+    fn dark() -> Self {
+        Self::light()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThemeMetrics {
+    pub row_height: Rem,
+    pub header_height: Rem,
+    pub cell_padding_x: Rem,
+    pub cell_padding_y: Rem,
+    pub column_gap: Rem,
+    pub border_width: Rem,
+    pub flex_column_min_width: Rem,
+    pub control_height: Rem,
+    pub panel_padding: Rem,
+    pub icon_size: Rem,
+}
+
+impl ThemeMetrics {
+    pub fn from_tokens(set: &TokenSet) -> Self {
+        let spacing = set.spacing;
+        let type_scale = &set.typography;
+        Self {
+            row_height: Rem(type_scale.body_small.line_height.0 + spacing.xs.0),
+            header_height: Rem(type_scale.body_small.line_height.0 + spacing.sm.0),
+            cell_padding_x: spacing.sm,
+            cell_padding_y: spacing.xs,
+            column_gap: spacing.xs,
+            border_width: spacing.xxs,
+            flex_column_min_width: Rem(spacing.xxl.0 * 4.),
+            control_height: Rem(type_scale.body_medium.line_height.0 + spacing.md.0),
+            panel_padding: spacing.lg,
+            icon_size: type_scale.body_large.line_height,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Elevation {
     pub offset_y: Rem,
     pub blur: Rem,
@@ -401,6 +500,7 @@ impl MotionTokens {
 pub struct TokenSet {
     pub colors: ColorRoles,
     pub typography: TypeScale,
+    pub spacing: SpacingTokens,
     pub shape: ShapeTokens,
     pub elevation: ElevationTokens,
     pub motion: MotionTokens,
@@ -411,6 +511,7 @@ impl TokenSet {
         Self {
             colors: ColorRoles::light(),
             typography: TypeScale::light(),
+            spacing: SpacingTokens::light(),
             shape: ShapeTokens::light(),
             elevation: ElevationTokens::light(),
             motion: MotionTokens::light(),
@@ -421,10 +522,15 @@ impl TokenSet {
         Self {
             colors: ColorRoles::dark(),
             typography: TypeScale::dark(),
+            spacing: SpacingTokens::dark(),
             shape: ShapeTokens::dark(),
             elevation: ElevationTokens::dark(),
             motion: MotionTokens::dark(),
         }
+    }
+
+    pub fn metrics(&self) -> ThemeMetrics {
+        ThemeMetrics::from_tokens(self)
     }
 
     pub fn hover(&self) -> Hsla {

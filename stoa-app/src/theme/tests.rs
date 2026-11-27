@@ -1,36 +1,153 @@
+use super::tokens::hex;
 use super::*;
+
+fn expected(value: &str) -> String {
+    value.to_ascii_lowercase()
+}
 
 #[test]
 fn bundled_light_tokens_use_matugen_roles() {
     let light = TokenSet::light();
-    assert_eq!(light.colors.primary.to_hex(), "#6750a4");
-    assert_eq!(light.colors.on_primary.to_hex(), "#ffffff");
-    assert_eq!(light.colors.primary_container.to_hex(), "#eaddff");
-    assert_eq!(light.colors.on_primary_container.to_hex(), "#21005d");
-    assert_eq!(light.colors.surface_container_highest.to_hex(), "#e6e0e9");
-    assert_eq!(light.colors.hover.to_hex(), "#e8def8");
-    assert_eq!(light.colors.on_hover.to_hex(), "#1d192b");
+    assert_eq!(light.colors.primary.to_hex(), expected(hex::LIGHT_PRIMARY));
+    assert_eq!(
+        light.colors.on_primary.to_hex(),
+        expected(hex::LIGHT_ON_PRIMARY)
+    );
+    assert_eq!(
+        light.colors.primary_container.to_hex(),
+        expected(hex::LIGHT_PRIMARY_CONTAINER)
+    );
+    assert_eq!(
+        light.colors.on_primary_container.to_hex(),
+        expected(hex::LIGHT_ON_PRIMARY_CONTAINER)
+    );
+    assert_eq!(
+        light.colors.surface_container_highest.to_hex(),
+        expected(hex::LIGHT_SURFACE_CONTAINER_HIGHEST)
+    );
+    assert_eq!(light.colors.hover.to_hex(), expected(hex::LIGHT_HOVER));
+    assert_eq!(
+        light.colors.on_hover.to_hex(),
+        expected(hex::LIGHT_ON_HOVER)
+    );
 }
 
 #[test]
 fn bundled_dark_tokens_use_matugen_roles() {
     let dark = TokenSet::dark();
-    assert_eq!(dark.colors.primary.to_hex(), "#d0bcff");
-    assert_eq!(dark.colors.on_primary.to_hex(), "#381e72");
-    assert_eq!(dark.colors.primary_container.to_hex(), "#4f378b");
-    assert_eq!(dark.colors.surface_container_highest.to_hex(), "#36343b");
-    assert_eq!(dark.colors.hover.to_hex(), "#4a4458");
-    assert_eq!(dark.colors.on_hover.to_hex(), "#e8def8");
+    assert_eq!(dark.colors.primary.to_hex(), expected(hex::DARK_PRIMARY));
+    assert_eq!(
+        dark.colors.on_primary.to_hex(),
+        expected(hex::DARK_ON_PRIMARY)
+    );
+    assert_eq!(
+        dark.colors.primary_container.to_hex(),
+        expected(hex::DARK_PRIMARY_CONTAINER)
+    );
+    assert_eq!(
+        dark.colors.surface_container_highest.to_hex(),
+        expected(hex::DARK_SURFACE_CONTAINER_HIGHEST)
+    );
+    assert_eq!(dark.colors.hover.to_hex(), expected(hex::DARK_HOVER));
+    assert_eq!(
+        dark.colors.on_hover.to_hex(),
+        expected(hex::LIGHT_HOVER)
+    );
     assert_ne!(dark.colors.surface, TokenSet::light().colors.surface);
 }
 
 #[test]
+fn color_roles_use_exact_luciole_names() {
+    let value = toml::Value::try_from(ColorRoles::light()).unwrap();
+    let mut names: Vec<&str> = value
+        .as_table()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    names.sort_unstable();
+    let mut expected_names = vec![
+        "primary",
+        "on_primary",
+        "primary_container",
+        "on_primary_container",
+        "secondary",
+        "on_secondary",
+        "secondary_container",
+        "on_secondary_container",
+        "tertiary",
+        "on_tertiary",
+        "tertiary_container",
+        "on_tertiary_container",
+        "error",
+        "on_error",
+        "error_container",
+        "on_error_container",
+        "surface",
+        "on_surface",
+        "on_surface_variant",
+        "surface_container_low",
+        "surface_container",
+        "surface_container_high",
+        "surface_container_highest",
+        "outline_variant",
+        "shadow",
+        "scrim",
+        "hover",
+        "on_hover",
+    ];
+    expected_names.sort_unstable();
+    assert_eq!(names, expected_names);
+    assert_eq!(ColorRoles::role_names().len(), expected_names.len());
+}
+
+#[test]
+fn spacing_tokens_use_the_m3_grid() {
+    let spacing = TokenSet::light().spacing;
+    assert_eq!(spacing.none, Rem(0.));
+    assert_eq!(spacing.xxs, Rem(0.125));
+    assert_eq!(spacing.xs, Rem(0.25));
+    assert_eq!(spacing.sm, Rem(0.5));
+    assert_eq!(spacing.md, Rem(0.75));
+    assert_eq!(spacing.lg, Rem(1.));
+    assert_eq!(spacing.xl, Rem(1.5));
+    assert_eq!(spacing.xxl, Rem(2.));
+    assert_eq!(TokenSet::dark().spacing, spacing);
+}
+
+#[test]
+fn view_metrics_are_derived_from_tokens() {
+    let light = TokenSet::light();
+    let metrics = light.metrics();
+    assert_eq!(
+        metrics.row_height,
+        Rem(light.typography.body_small.line_height.0 + light.spacing.xs.0)
+    );
+    assert_eq!(metrics.cell_padding_x, light.spacing.sm);
+    assert_eq!(metrics.cell_padding_y, light.spacing.xs);
+    assert_eq!(metrics.column_gap, light.spacing.xs);
+    assert_eq!(metrics.border_width, light.spacing.xxs);
+    assert_eq!(metrics.panel_padding, light.spacing.lg);
+    assert_eq!(metrics.icon_size, light.typography.body_large.line_height);
+    assert_eq!(TokenSet::dark().metrics(), metrics);
+}
+
+#[test]
 fn light_overrides_parse_from_toml() {
-    let sets =
-        parse_token_overrides("[light.colors]\nprimary = \"#123456\"\non_primary = \"#abcdef\"\n")
-            .unwrap();
-    assert_eq!(sets.light.colors.primary.to_hex(), "#123456");
-    assert_eq!(sets.light.colors.on_primary.to_hex(), "#abcdef");
+    let input = format!(
+        "[light.colors]\nprimary = \"{}\"\non_primary = \"{}\"\n",
+        hex::OVERRIDE_PRIMARY,
+        hex::OVERRIDE_ON_PRIMARY
+    );
+    let sets = parse_token_overrides(&input).unwrap();
+    assert_eq!(
+        sets.light.colors.primary.to_hex(),
+        expected(hex::OVERRIDE_PRIMARY)
+    );
+    assert_eq!(
+        sets.light.colors.on_primary.to_hex(),
+        expected(hex::OVERRIDE_ON_PRIMARY)
+    );
     assert_eq!(
         sets.light.colors.secondary,
         TokenSet::light().colors.secondary
@@ -40,8 +157,12 @@ fn light_overrides_parse_from_toml() {
 
 #[test]
 fn dark_overrides_parse_from_toml() {
-    let sets = parse_token_overrides("[dark.colors]\nsurface = \"#010203\"\n").unwrap();
-    assert_eq!(sets.dark.colors.surface.to_hex(), "#010203");
+    let input = format!("[dark.colors]\nsurface = \"{}\"\n", hex::OVERRIDE_SURFACE);
+    let sets = parse_token_overrides(&input).unwrap();
+    assert_eq!(
+        sets.dark.colors.surface.to_hex(),
+        expected(hex::OVERRIDE_SURFACE)
+    );
     assert_eq!(
         sets.dark.colors.on_surface,
         TokenSet::dark().colors.on_surface
@@ -62,6 +183,16 @@ fn nested_overrides_merge_without_dropping_siblings() {
     assert_eq!(sets.light.shape.medium, Rem(0.5));
     assert_eq!(sets.light.shape.large, defaults.shape.large);
     assert_eq!(sets.light.colors, defaults.colors);
+}
+
+#[test]
+fn spacing_overrides_merge_without_dropping_siblings() {
+    let sets =
+        parse_token_overrides("[light.spacing]\nxs = 0.5\n\n[dark.spacing]\nxl = 2.\n").unwrap();
+    assert_eq!(sets.light.spacing.xs, Rem(0.5));
+    assert_eq!(sets.light.spacing.sm, Rem(0.5));
+    assert_eq!(sets.dark.spacing.xl, Rem(2.));
+    assert_eq!(sets.dark.spacing.xxl, Rem(2.));
 }
 
 #[test]
@@ -94,8 +225,8 @@ fn elevation_overrides_merge() {
 
 #[test]
 fn unknown_color_role_is_rejected() {
-    let result = parse_token_overrides("[light.colors]\nnot_a_role = \"#000000\"\n");
-    assert!(result.is_err());
+    let input = format!("[light.colors]\nnot_a_role = \"{}\"\n", hex::BLACK);
+    assert!(parse_token_overrides(&input).is_err());
 }
 
 #[test]
@@ -106,22 +237,29 @@ fn invalid_color_is_rejected() {
 
 #[test]
 fn unknown_mode_is_rejected() {
-    let result = parse_token_overrides("[system.colors]\nprimary = \"#000000\"\n");
-    assert!(result.is_err());
+    let input = format!("[system.colors]\nprimary = \"{}\"\n", hex::BLACK);
+    assert!(parse_token_overrides(&input).is_err());
 }
 
 #[test]
 fn hex_colors_round_trip_with_alpha() {
-    let color = Color::parse("#12345680").unwrap();
-    assert_eq!(color.to_hex(), "#12345680");
-    assert_eq!(Color::parse("#abc").unwrap().to_hex(), "#aabbcc");
+    let color = Color::parse(hex::OVERRIDE_ALPHA).unwrap();
+    assert_eq!(color.to_hex(), expected(hex::OVERRIDE_ALPHA));
+    assert_eq!(
+        Color::parse(hex::SHORT).unwrap().to_hex(),
+        expected(hex::SHORT_EXPANDED)
+    );
 }
 
 #[test]
 fn tokens_merge_keeps_unmentioned_token_sets() {
-    let patch: toml::Value = toml::from_str("[dark.colors]\nscrim = \"#112233\"\n").unwrap();
+    let input = format!("[dark.colors]\nscrim = \"{}\"\n", hex::OVERRIDE_SCRIM);
+    let patch: toml::Value = toml::from_str(&input).unwrap();
     let merged = TokenSets::default().merge(&patch).unwrap();
-    assert_eq!(merged.dark.colors.scrim.to_hex(), "#112233");
+    assert_eq!(
+        merged.dark.colors.scrim.to_hex(),
+        expected(hex::OVERRIDE_SCRIM)
+    );
     assert_eq!(merged.light, TokenSet::light());
 }
 
@@ -135,4 +273,13 @@ fn stable_element_ids_are_repeatable() {
 fn default_token_path_is_under_stoa_config() {
     let path = default_token_path();
     assert!(path.ends_with("stoa/tokens.toml"));
+}
+
+#[test]
+fn theme_errors_name_the_token_file() {
+    let error = ThemeError::Load {
+        path: std::path::PathBuf::from("tokens.toml"),
+        message: "invalid".to_string(),
+    };
+    assert!(error.to_string().contains("tokens.toml"));
 }

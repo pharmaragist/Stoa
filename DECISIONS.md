@@ -72,3 +72,12 @@ Still deferred with explicit risk ownership:
 - Listing uses raw-byte hidden filtering, stable BLAKE3 path IDs, symlink-safe metadata, folders-first sorting, and typed errors.
 - Watch uses a `Send` guard with a stop channel and worker thread, dedupe precedence `Removed > Renamed > Created > Modified`, 50 ms quiet window, 250 ms burst cap, and no post-drop events.
 - Rename limitation accepted: `Change` has no old path, so old path is emitted as `Removed` and new path as `Renamed` in one batch; callers cannot pair them from `Change` alone.
+
+## 2026-11-27 — C7 merged
+
+- `perf-harness` merged cleanly; only `bench/src/fixtures.rs`, `bench/src/main.rs`, `bench/src/measure.rs`, and `bench/src/report.rs` changed relative to main.
+- C7 validation: `cargo fmt --all --check` clean, scoped `cargo clippy -p stoa-bench --all-targets -- -D warnings` clean, release `--help` and a short error-handling run passed.
+- Workspace `cargo clippy --workspace --all-targets -- -D warnings` passed in C7's worktree using an alternate `/dev/shm` cache, before C1 merged. Default `/tmp` cache hits tmpfs quota; no retry after the successful alternate-cache run.
+- The harness reports `stoa-perf/1` JSON on stdout, p95 thresholds of 100 ms for 10k open, 100 ms for 100k open, 100 ms for filter, and 16 ms for the CPU-only keypress-to-frame proxy, and exits non-zero on failures.
+- C7 could not validate thresholds because `list()` was still `todo!()` in its worktree. With C1 now merged, the post-merge release performance gate is running with default runs/warmup; no pass is claimed until it reports.
+- Filter remains an in-memory substring over cached entries and "open to first rows" measures 50 rows from the full `Vec`; both are explicit proxies over the frozen `list()` API until a streaming or filter API is added.

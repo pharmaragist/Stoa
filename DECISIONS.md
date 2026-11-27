@@ -43,3 +43,9 @@ Still deferred with explicit risk ownership:
 - `CoreError::Io` remains pathless by construction; `error::classify_io` must be used everywhere.
 - Preflight guarantees that undo failure changes nothing remain best-effort until C4/C6 prove behavior on the matrix.
 - M0 gates still require S1/S2 handoffs; S3 is recorded as go-with-workarounds.
+
+## 2026-11-27 — C5 merged
+
+- `core-planning-errors` merged fast-forward as `f9773cb` after contract v2 adaptation; only `stoa-core/src/error.rs` and `stoa-core/src/plan/mod.rs` changed.
+- C5's own validation: 15 tests passed, fmt clean, Clippy clean with `-D warnings`.
+- Supervisor gate rerun was blocked by **disk full** (`No space left on device`) while rebuilding dependencies, not by code. The main `target/` was removed to recover space; no retry per build-discipline rule. Workspace Clippy remains unverified for environmental reasons.

@@ -91,6 +91,7 @@ impl Report {
             json.push_str(&format!("      \"samples\": {},\n", metric.timing.runs));
             json.push_str(&format!("      \"p50_ms\": {:.3},\n", metric.timing.p50_ms));
             json.push_str(&format!("      \"p95_ms\": {:.3},\n", metric.timing.p95_ms));
+            json.push_str(&format!("      \"p99_ms\": {:.3},\n", metric.timing.p99_ms));
             json.push_str(&format!("      \"min_ms\": {:.3},\n", metric.timing.min_ms));
             json.push_str(&format!("      \"max_ms\": {:.3},\n", metric.timing.max_ms));
             json.push_str(&format!(
@@ -121,16 +122,18 @@ impl Report {
             text.push_str(&format!("fixture root: {root}\n"));
         }
         text.push_str(&format!(
-            "runs: {}, warmup: {}, percentile: p95\n\n",
+            "runs: {}, warmup: {}, percentiles: p50 / p95 / p99\n\n",
             self.runs, self.warmup
         ));
         for metric in &self.metrics {
             let status = if metric.pass() { "PASS" } else { "FAIL" };
             text.push_str(&format!(
-                "{:<36} {:>5}  p95 {:>9.3} ms / {:>7.3} ms  {:<4}  {}\n",
+                "{:<36} {:>5}  p50 {:>9.3}  p95 {:>9.3}  p99 {:>9.3} ms / {:>7.3} ms  {:<4}  {}\n",
                 metric.label,
                 metric.fixture,
+                metric.timing.p50_ms,
                 metric.timing.p95_ms,
+                metric.timing.p99_ms,
                 metric.threshold_ms,
                 status,
                 metric.detail

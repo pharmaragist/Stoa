@@ -18,18 +18,22 @@ impl<T: Clone + PartialEq> History<T> {
         &self.current
     }
 
+    #[cfg(test)]
     pub fn back_len(&self) -> usize {
         self.back.len()
     }
 
+    #[cfg(test)]
     pub fn forward_len(&self) -> usize {
         self.forward.len()
     }
 
+    #[cfg(test)]
     pub fn back_entries(&self) -> &[T] {
         &self.back
     }
 
+    #[cfg(test)]
     pub fn forward_entries(&self) -> &[T] {
         &self.forward
     }
@@ -51,6 +55,7 @@ impl<T: Clone + PartialEq> History<T> {
         true
     }
 
+    #[cfg(test)]
     pub fn replace(&mut self, target: T) {
         self.current = target;
     }
@@ -72,6 +77,7 @@ impl<T: Clone + PartialEq> History<T> {
         true
     }
 
+    #[cfg(test)]
     pub fn clear(&mut self) {
         self.back.clear();
         self.forward.clear();
@@ -144,6 +150,74 @@ mod tests {
         assert_eq!(history.back_len(), 1);
         history.clear();
         assert_eq!(history.back_len(), 0);
+        assert_eq!(history.forward_len(), 0);
+    }
+
+    #[test]
+    fn back_and_forward_on_empty_history_are_noops() {
+        let mut history = History::new("/a".to_string());
+        assert!(!history.back());
+        assert!(!history.forward());
+        assert_eq!(history.current(), "/a");
+        assert_eq!(history.back_len(), 0);
+        assert_eq!(history.forward_len(), 0);
+    }
+
+    #[test]
+    fn revisiting_current_does_not_disturb_forward_stack() {
+        let mut history = History::new("/a".to_string());
+        history.go("/b".into());
+        history.go("/c".into());
+        assert!(history.back());
+        assert_eq!(history.current(), "/b");
+        assert_eq!(history.forward_entries(), &["/c".to_string()]);
+        assert!(!history.go("/b".into()));
+        assert_eq!(history.current(), "/b");
+        assert_eq!(history.back_len(), 1);
+        assert_eq!(history.forward_entries(), &["/c".to_string()]);
+        assert!(history.forward());
+        assert_eq!(history.current(), "/c");
+    }
+
+    #[test]
+    fn navigating_to_a_forward_entry_truncates_the_whole_forward_stack() {
+        let mut history = History::new("/a".to_string());
+        history.go("/b".into());
+        history.go("/c".into());
+        history.go("/d".into());
+        assert!(history.back());
+        assert!(history.back());
+        // Forward is LIFO: /c is next, /d sits behind it.
+        assert_eq!(
+            history.forward_entries(),
+            &["/d".to_string(), "/c".to_string()]
+        );
+        assert!(history.go("/c".into()));
+        assert_eq!(history.current(), "/c");
+        assert_eq!(
+            history.back_entries(),
+            &["/a".to_string(), "/b".to_string()]
+        );
+        assert_eq!(history.forward_len(), 0);
+        assert!(!history.forward());
+        assert_eq!(history.current(), "/c");
+    }
+
+    #[test]
+    fn interleaved_back_forward_keep_stacks_balanced() {
+        let mut history = History::new("/a".to_string());
+        history.go("/b".into());
+        history.go("/c".into());
+        assert!(history.back());
+        assert!(history.forward());
+        assert!(history.back());
+        assert!(history.back());
+        assert!(!history.back());
+        assert!(history.forward());
+        assert!(history.forward());
+        assert!(!history.forward());
+        assert_eq!(history.current(), "/c");
+        assert_eq!(history.back_len(), 2);
         assert_eq!(history.forward_len(), 0);
     }
 }

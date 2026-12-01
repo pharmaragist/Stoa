@@ -26,7 +26,9 @@ pub fn apply(
     } else {
         plan.steps.clone()
     };
-    let total: u64 = steps.iter().map(step_weight).sum();
+    let total: u64 = steps
+        .iter()
+        .fold(0u64, |sum, step| sum.saturating_add(step_weight(step)));
     let mut done = 0u64;
     emit(&progress, OperationState::Running, done, total, None);
     let mut inverses = Vec::new();
@@ -35,6 +37,9 @@ pub fn apply(
         match step {
             Operation::CreateFolder { path } => {
                 check_cancel(&options.cancel, &progress, done, total, Some(path.clone()))?;
+                if let Err(error) = ensure_well_formed(path) {
+                    return Err(failed(&progress, done, total, Some(path.clone()), error));
+                }
                 if let Err(error) = ensure_absent(path) {
                     return Err(failed(&progress, done, total, Some(path.clone()), error));
                 }
@@ -50,7 +55,7 @@ pub fn apply(
                 inverses.push(Operation::Delete {
                     paths: vec![path.clone()],
                 });
-                done += 1;
+                done = done.saturating_add(1);
                 emit(
                     &progress,
                     OperationState::Running,
@@ -61,6 +66,11 @@ pub fn apply(
             }
             Operation::Rename { from, to } => {
                 check_cancel(&options.cancel, &progress, done, total, Some(from.clone()))?;
+                for path in [from, to] {
+                    if let Err(error) = ensure_well_formed(path) {
+                        return Err(failed(&progress, done, total, Some(path.clone()), error));
+                    }
+                }
                 let source = match ensure_present(from) {
                     Ok(metadata) => metadata,
                     Err(error) => {
@@ -100,14 +110,14 @@ pub fn apply(
                         done,
                         total,
                         Some(from.clone()),
-                        classify_io(from, error),
+                        map_rename_error(from, to, error),
                     ));
                 }
                 inverses.push(Operation::Rename {
                     from: to.clone(),
                     to: from.clone(),
                 });
-                done += 1;
+                done = done.saturating_add(1);
                 emit(
                     &progress,
                     OperationState::Running,
@@ -128,6 +138,9 @@ pub fn apply(
                 };
                 for path in paths {
                     check_cancel(&options.cancel, &progress, done, total, Some(path.clone()))?;
+                    if let Err(error) = ensure_well_formed(path) {
+                        return Err(failed(&progress, done, total, Some(path.clone()), error));
+                    }
                     if let Err(error) = ensure_present(path) {
                         return Err(failed(&progress, done, total, Some(path.clone()), error));
                     }
@@ -193,7 +206,7 @@ pub fn apply(
                             to: item.original_path(),
                         });
                     }
-                    done += 1;
+                    done = done.saturating_add(1);
                     emit(
                         &progress,
                         OperationState::Running,
@@ -206,6 +219,9 @@ pub fn apply(
             Operation::Delete { paths } => {
                 for path in paths {
                     check_cancel(&options.cancel, &progress, done, total, Some(path.clone()))?;
+                    if let Err(error) = ensure_well_formed(path) {
+                        return Err(failed(&progress, done, total, Some(path.clone()), error));
+                    }
                     let metadata = match ensure_present(path) {
                         Ok(metadata) => metadata,
                         Err(error) => {
@@ -226,7 +242,7 @@ pub fn apply(
                             classify_io(path, error),
                         ));
                     }
-                    done += 1;
+                    done = done.saturating_add(1);
                     emit(
                         &progress,
                         OperationState::Running,
@@ -238,6 +254,11 @@ pub fn apply(
             }
             Operation::RestoreFromTrash { from, to } => {
                 check_cancel(&options.cancel, &progress, done, total, Some(from.clone()))?;
+                for path in [from, to] {
+                    if let Err(error) = ensure_well_formed(path) {
+                        return Err(failed(&progress, done, total, Some(path.clone()), error));
+                    }
+                }
                 if let Err(error) = ensure_present(from) {
                     return Err(failed(&progress, done, total, Some(from.clone()), error));
                 }
@@ -250,7 +271,7 @@ pub fn apply(
                         done,
                         total,
                         Some(from.clone()),
-                        classify_io(from, error),
+                        map_rename_error(from, to, error),
                     ));
                 }
                 let info = trash_info_path(from)?;
@@ -270,7 +291,7 @@ pub fn apply(
                 inverses.push(Operation::Trash {
                     paths: vec![to.clone()],
                 });
-                done += 1;
+                done = done.saturating_add(1);
                 emit(
                     &progress,
                     OperationState::Running,
@@ -297,7 +318,9 @@ pub fn apply(
 
 fn step_weight(step: &Operation) -> u64 {
     match step {
-        Operation::Trash { paths } | Operation::Delete { paths } => paths.len() as u64,
+        Operation::Trash { paths } | Operation::Delete { paths } => {
+            u64::try_from(paths.len()).unwrap_or(u64::MAX)
+        }
         _ => 1,
     }
 }
@@ -354,13 +377,33 @@ fn ensure_present(path: &Path) -> CoreResult<fs::Metadata> {
     fs::symlink_metadata(path).map_err(|error| classify_io(path, error))
 }
 
+fn ensure_well_formed(path: &Path) -> CoreResult<()> {
+    if path.as_os_str().is_empty() || path.file_name().is_none() {
+        return Err(CoreError::Invalid(format!(
+            "path has no file name: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn is_cross_device(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::CrossesDevices || error.raw_os_error() == Some(18)
+}
+
+fn map_rename_error(from: &Path, to: &Path, error: std::io::Error) -> CoreError {
+    if is_cross_device(&error) {
+        CoreError::CrossDevice(to.to_path_buf())
+    } else {
+        classify_io(from, error)
+    }
+}
+
 fn canonical_target(path: &Path) -> CoreResult<PathBuf> {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
-        std::env::current_dir()
-            .map_err(|error| classify_io(path, error))?
-            .join(path)
+        std::env::current_dir().map_err(CoreError::Io)?.join(path)
     };
     let name = absolute
         .file_name()
@@ -437,7 +480,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::Mutex;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use tempfile::TempDir;
 
@@ -446,7 +489,7 @@ mod tests {
         Progress, ProgressSink,
     };
 
-    use super::apply;
+    use super::{apply, map_rename_error};
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -901,5 +944,139 @@ mod tests {
             }]
         );
         assert_eq!(states(&undo_events).last(), Some(&OperationState::Done));
+    }
+
+    #[test]
+    fn malformed_paths_are_rejected_without_touching_the_filesystem() {
+        let root = TempDir::new().unwrap();
+        let kept = root.path().join("kept");
+        std::fs::write(&kept, b"keep").unwrap();
+        let (sink, _) = recorder();
+
+        let error = apply(
+            &plan_for(Operation::CreateFolder {
+                path: PathBuf::new(),
+            }),
+            sink.clone(),
+            &options(false),
+        )
+        .unwrap_err();
+        assert!(matches!(error, CoreError::Invalid(_)));
+
+        let error = apply(
+            &plan_for(Operation::Rename {
+                from: PathBuf::from("/"),
+                to: kept.clone(),
+            }),
+            sink.clone(),
+            &options(false),
+        )
+        .unwrap_err();
+        assert!(matches!(error, CoreError::Invalid(_)));
+
+        let error = apply(
+            &plan_for(Operation::Delete {
+                paths: vec![PathBuf::new()],
+            }),
+            sink,
+            &options(false),
+        )
+        .unwrap_err();
+        assert!(matches!(error, CoreError::Invalid(_)));
+        assert_eq!(std::fs::read(&kept).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn rename_missing_source_leaves_existing_destination_untouched() {
+        let root = TempDir::new().unwrap();
+        let missing = root.path().join("missing");
+        let taken = root.path().join("taken");
+        std::fs::write(&taken, b"keep").unwrap();
+        let (sink, events) = recorder();
+
+        let error = apply(
+            &plan_for(Operation::Rename {
+                from: missing.clone(),
+                to: taken.clone(),
+            }),
+            sink,
+            &options(false),
+        )
+        .unwrap_err();
+
+        assert_not_found(error, &missing);
+        assert_eq!(std::fs::read(&taken).unwrap(), b"keep");
+        assert_eq!(states(&events).last(), Some(&OperationState::Failed));
+    }
+
+    #[test]
+    fn delete_missing_source_is_typed() {
+        let root = TempDir::new().unwrap();
+        let missing = root.path().join("missing");
+        let (sink, _) = recorder();
+
+        let error = apply(
+            &plan_for(Operation::Delete {
+                paths: vec![missing.clone()],
+            }),
+            sink,
+            &options(false),
+        )
+        .unwrap_err();
+
+        assert_not_found(error, &missing);
+    }
+
+    #[test]
+    fn cross_device_rename_error_is_typed() {
+        let from = PathBuf::from("/local/source");
+        let to = PathBuf::from("/other/destination");
+        let error = map_rename_error(
+            &from,
+            &to,
+            std::io::Error::from(std::io::ErrorKind::CrossesDevices),
+        );
+        assert!(
+            matches!(&error, CoreError::CrossDevice(path) if path == &to),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn cancellation_between_delete_steps_keeps_remaining_paths() {
+        let root = TempDir::new().unwrap();
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        std::fs::write(&first, b"one").unwrap();
+        std::fs::write(&second, b"two").unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let recorder = events.clone();
+        let trigger = cancel.clone();
+        let sink: ProgressSink = Arc::new(move |event| {
+            if event.state == OperationState::Running && event.done > 0 {
+                trigger.store(true, Ordering::SeqCst);
+            }
+            recorder.lock().unwrap().push(event);
+        });
+        let configuration = ApplyOptions {
+            cancel,
+            ..ApplyOptions::default()
+        };
+
+        let error = apply(
+            &plan_steps(vec![Operation::Delete {
+                paths: vec![first.clone(), second.clone()],
+            }]),
+            sink,
+            &configuration,
+        )
+        .unwrap_err();
+
+        assert_cancelled(error);
+        assert!(!first.exists());
+        assert!(second.exists());
+        assert_eq!(std::fs::read(&second).unwrap(), b"two");
+        assert_eq!(states(&events).last(), Some(&OperationState::Cancelled));
     }
 }

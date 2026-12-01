@@ -7,6 +7,7 @@ use crate::api::{Conflict, ConflictReason, CoreResult, Operation, Plan};
 use crate::error::classify_io;
 
 pub fn plan(operation: &Operation) -> CoreResult<Plan> {
+    operation.validate()?;
     let mut conflicts = Vec::new();
 
     match operation {
@@ -47,7 +48,9 @@ fn plan_transfer(
     conflicts: &mut Vec<Conflict>,
 ) -> CoreResult<()> {
     let Some(source) = inspect(from, conflicts)? else {
-        push_conflict(conflicts, from, ConflictReason::MissingSource);
+        if !has_conflict(conflicts, from, ConflictReason::PermissionDenied) {
+            push_conflict(conflicts, from, ConflictReason::MissingSource);
+        }
         return Ok(());
     };
 
@@ -84,11 +87,19 @@ fn plan_transfer(
 
 fn plan_removal(path: &Path, conflicts: &mut Vec<Conflict>) -> CoreResult<()> {
     if inspect(path, conflicts)?.is_none() {
-        push_conflict(conflicts, path, ConflictReason::MissingSource);
+        if !has_conflict(conflicts, path, ConflictReason::PermissionDenied) {
+            push_conflict(conflicts, path, ConflictReason::MissingSource);
+        }
         return Ok(());
     }
     check_parent(path, conflicts)?;
     Ok(())
+}
+
+fn has_conflict(conflicts: &[Conflict], path: &Path, reason: ConflictReason) -> bool {
+    conflicts
+        .iter()
+        .any(|conflict| conflict.path == path && conflict.reason == reason)
 }
 
 fn push_conflict(conflicts: &mut Vec<Conflict>, path: &Path, reason: ConflictReason) {
@@ -172,9 +183,8 @@ fn destination_inside_source(from: &Path, to: &Path) -> bool {
 }
 
 fn normalized(path: &Path) -> PathBuf {
-    if let Ok(resolved) = std::fs::canonicalize(path) {
-        return resolved;
-    }
+    // The loop's first probe canonicalizes the full path; a separate probe
+    // here would repeat the syscall on the fallback path.
     let mut tail = Vec::new();
     let mut current = path;
     loop {
@@ -220,14 +230,33 @@ fn lexical_absolute(path: &Path) -> PathBuf {
 mod tests {
     use std::fs;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::PathBuf;
 
     use tempfile::TempDir;
 
-    use super::plan;
+    use super::{plan, push_conflict};
     use crate::api::{ConflictReason, Operation};
 
     fn has_conflict(plan: &crate::api::Plan, reason: ConflictReason) -> bool {
         plan.conflicts.iter().any(|item| item.reason == reason)
+    }
+
+    #[test]
+    fn duplicate_conflicts_for_one_path_are_collapsed() {
+        let mut conflicts = Vec::new();
+        let path = PathBuf::from("/item");
+        push_conflict(&mut conflicts, &path, ConflictReason::Exists);
+        push_conflict(&mut conflicts, &path, ConflictReason::Exists);
+        push_conflict(&mut conflicts, &path, ConflictReason::MissingSource);
+
+        assert_eq!(conflicts.len(), 2);
+        assert_eq!(
+            conflicts
+                .iter()
+                .filter(|item| item.reason == ConflictReason::Exists)
+                .count(),
+            1
+        );
     }
 
     #[test]

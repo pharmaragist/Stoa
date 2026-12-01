@@ -21,8 +21,10 @@ use thiserror::Error;
 
 use crate::actions;
 
-pub use service::KeymapService;
-pub use service::RELOAD_POLL_INTERVAL;
+// Public keymap surface: `Keymap` and `KeymapContext` are defined below;
+// `KeymapService` (plus its reload interval) is re-exported from `service`.
+// These are the types consumed by `chrome::context_menu` and `main`.
+pub use service::{KeymapService, RELOAD_DEBOUNCE};
 
 pub const DEFAULT_KEYMAP: &str = include_str!("defaults.toml");
 pub const UNBIND_ACTION: &str = "stoa::Unbind";
@@ -32,7 +34,16 @@ pub fn canonical_action_name(name: &str) -> Option<SharedString> {
     if trimmed.is_empty() {
         return None;
     }
-    let bare = trimmed.rsplit("::").next().unwrap_or(trimmed);
+    // Only the canonical namespace is accepted. A foreign prefix such as
+    // `nav::` or `filter::` must not resolve to a Stoa action.
+    let bare = if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("stoa::") {
+        &trimmed[6..]
+    } else {
+        trimmed
+    };
+    if bare.contains("::") {
+        return None;
+    }
     if bare.eq_ignore_ascii_case("unbind") || bare.eq_ignore_ascii_case("noaction") {
         return Some(SharedString::from(UNBIND_ACTION));
     }
@@ -47,23 +58,7 @@ pub fn canonical_action_name(name: &str) -> Option<SharedString> {
     }) {
         return Some(SharedString::from(canonical));
     }
-    let alias = match bare.to_ascii_lowercase().as_str() {
-        "goparent" | "parent" => "GoToParent",
-        "goback" | "back" => "GoBack",
-        "goforward" | "forward" => "GoForward",
-        "openlocation" | "locationbar" => "OpenLocation",
-        "search" | "beginfilter" => "StartFilter",
-        "focusnext" => "MoveDown",
-        "focusprevious" => "MoveUp",
-        "newfolder" => "CreateFolder",
-        "delete" => "DeletePermanently",
-        "preview" => "TogglePreview",
-        "sortbykind" => "SortByType",
-        "confirmrename" => "Confirm",
-        "cancelrename" => "Cancel",
-        _ => return None,
-    };
-    actions::canonical_name(alias)
+    None
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -339,15 +334,6 @@ impl Keymap {
     pub fn install_gpu_bindings(&self, cx: &mut App) -> Result<(), KeymapError> {
         let bindings = self.gpu_bindings(cx)?;
         cx.bind_keys(bindings);
-        Ok(())
-    }
-
-    pub fn replace_gpu_bindings(&self, previous: &Self, cx: &mut App) -> Result<(), KeymapError> {
-        let bindings = self.gpu_bindings(cx)?;
-        let unbindings = self.gpu_unbindings_from(previous, cx)?;
-        cx.bind_keys(unbindings);
-        cx.bind_keys(bindings);
-        cx.refresh_windows();
         Ok(())
     }
 

@@ -13,18 +13,33 @@ pub struct BreadcrumbPath {
 
 impl BreadcrumbPath {
     pub fn parse(path: &Path) -> Self {
-        let mut segments = Vec::new();
-        let mut accumulated = PathBuf::new();
+        let mut segments = Vec::with_capacity(path.components().count());
+        let mut accumulated = PathBuf::with_capacity(path.as_os_str().as_encoded_bytes().len());
 
         for component in path.components() {
             let raw = component.as_os_str();
+
+            // `components` already drops empty names, repeated separators and
+            // trailing separators. Guard again so a malformed `OsStr` cannot
+            // create a blank crumb or desynchronise `accumulated` from labels.
+            if raw.is_empty() {
+                continue;
+            }
+            let label = raw.to_string_lossy().into_owned();
+            if label.is_empty() {
+                continue;
+            }
+
+            // Keep the exact bytes for navigation; only the label is lossy.
             accumulated.push(raw);
             segments.push(BreadcrumbSegment {
-                label: raw.to_string_lossy().into_owned(),
+                label,
                 path: accumulated.clone(),
             });
         }
 
+        // Empty input (or a path whose components all collapsed away) is shown
+        // as the current directory so rendering always has at least one crumb.
         if segments.is_empty() {
             segments.push(BreadcrumbSegment {
                 label: ".".into(),
@@ -48,10 +63,8 @@ impl BreadcrumbPath {
     }
 
     pub fn parent(&self) -> Option<&BreadcrumbSegment> {
-        if self.segments.len() < 2 {
-            return None;
-        }
-        self.segments.get(self.segments.len() - 2)
+        let index = self.segments.len().checked_sub(2)?;
+        self.segments.get(index)
     }
 }
 
@@ -162,5 +175,107 @@ mod tests {
                 .iter()
                 .any(|segment| segment.label.contains('\u{fffd}'))
         );
+    }
+
+    #[test]
+    fn root_and_dot_only_paths_have_one_safe_crumb() {
+        for input in ["/", "///", "", "."] {
+            let parsed = BreadcrumbPath::parse(Path::new(input));
+            assert_eq!(parsed.len(), 1, "input: {input}");
+            assert!(parsed.parent().is_none(), "input: {input}");
+            assert!(parsed.segments.iter().all(|segment| {
+                !segment.label.is_empty() && !segment.path.as_os_str().is_empty()
+            }));
+        }
+
+        let root = BreadcrumbPath::parse(Path::new("/"));
+        assert_eq!(root.last().unwrap().label, "/");
+        assert_eq!(root.last().unwrap().path, Path::new("/"));
+
+        let current = BreadcrumbPath::parse(Path::new(""));
+        assert_eq!(current.last().unwrap().label, ".");
+        assert_eq!(current.last().unwrap().path, Path::new("."));
+    }
+
+    #[test]
+    fn repeated_and_trailing_separators_keep_exact_normalised_paths() {
+        let parsed = BreadcrumbPath::parse(Path::new("/home//user///docs/"));
+        let labels: Vec<&str> = parsed
+            .segments
+            .iter()
+            .map(|item| item.label.as_str())
+            .collect();
+        assert_eq!(labels, ["/", "home", "user", "docs"]);
+        assert!(labels.iter().all(|label| !label.is_empty()));
+
+        let paths: Vec<_> = parsed
+            .segments
+            .iter()
+            .map(|item| item.path.clone())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                Path::new("/").to_path_buf(),
+                Path::new("/home").to_path_buf(),
+                Path::new("/home/user").to_path_buf(),
+                Path::new("/home/user/docs").to_path_buf(),
+            ]
+        );
+        assert_eq!(parsed.last().unwrap().path, Path::new("/home/user/docs"));
+        assert_eq!(parsed.parent().unwrap().path, Path::new("/home/user"));
+    }
+
+    #[test]
+    fn relative_repeated_separators_do_not_introduce_empty_crumbs() {
+        let parsed = BreadcrumbPath::parse(Path::new("a//b///c/"));
+        let labels: Vec<&str> = parsed
+            .segments
+            .iter()
+            .map(|item| item.label.as_str())
+            .collect();
+        assert_eq!(labels, ["a", "b", "c"]);
+
+        let paths: Vec<_> = parsed
+            .segments
+            .iter()
+            .map(|item| item.path.clone())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                Path::new("a").to_path_buf(),
+                Path::new("a/b").to_path_buf(),
+                Path::new("a/b/c").to_path_buf(),
+            ]
+        );
+    }
+
+    #[test]
+    fn parent_is_none_for_empty_and_single_crumb_paths() {
+        assert!(BreadcrumbPath::default().parent().is_none());
+        assert!(BreadcrumbPath::parse(Path::new("/")).parent().is_none());
+        assert!(BreadcrumbPath::parse(Path::new("docs")).parent().is_none());
+        let parsed = BreadcrumbPath::parse(Path::new("/docs"));
+        assert_eq!(parsed.parent().unwrap().path, Path::new("/"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_with_trailing_separators_stays_exact_in_paths() {
+        let raw = OsString::from_vec(vec![b'/', 0xff, b'/', b'/']);
+        let parsed = BreadcrumbPath::parse(Path::new(&raw));
+
+        let labels: Vec<&str> = parsed
+            .segments
+            .iter()
+            .map(|item| item.label.as_str())
+            .collect();
+        assert_eq!(labels, ["/", "\u{fffd}"]);
+
+        let expected = Path::new("/").join(OsString::from_vec(vec![0xff]));
+        assert_eq!(parsed.last().unwrap().path, expected);
+        assert_eq!(parsed.segments[1].path.as_os_str(), expected.as_os_str());
+        assert_eq!(parsed.parent().unwrap().path, Path::new("/"));
     }
 }

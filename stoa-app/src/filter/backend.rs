@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use stoa_core::api::{Backend, CoreResult, Entry, ListOptions, SortKey};
+use stoa_core::api::{Backend, CoreError, CoreResult, Entry, ListOptions, SortKey};
 
 use super::filter_and_order;
 
@@ -50,10 +50,20 @@ impl FilterBackend for BackendFilter {
         }
         match stoa_core::listing::list_window(path, options, 0, VISIBLE_ROWS) {
             Ok(window) if window.len() < VISIBLE_ROWS => {
-                Ok(filter_and_order(&window, query, options))
+                let filtered = filter_and_order(&window, query, options);
+                if !filtered.is_empty() {
+                    return Ok(filtered);
+                }
+                // An empty window cannot distinguish "no matches" from a
+                // directory that changed under us or entries the backend
+                // knows about but the window scan missed. Let the backend
+                // decide before reporting an empty result.
             }
-            _ => self.full_filter(path, query, options),
+            Ok(_) => {}
+            Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
+            Err(_) => {}
         }
+        self.full_filter(path, query, options)
     }
 }
 
@@ -65,10 +75,13 @@ mod tests {
     use std::sync::Arc;
 
     use stoa_core::FakeBackend;
-    use stoa_core::api::{Entry, EntryKind, ListOptions};
+    use stoa_core::api::{
+        ApplyOptions, Backend, CoreError, CoreResult, Entry, EntryKind, ListOptions, Operation,
+        Plan, ProgressSink, UndoToken, WatchSink,
+    };
     use stoa_core::local::LocalBackend;
 
-    use super::{BackendFilter, FilterBackend};
+    use super::{BackendFilter, FilterBackend, VISIBLE_ROWS};
 
     fn entry(name: &str, kind: EntryKind) -> Entry {
         Entry {
@@ -78,6 +91,50 @@ mod tests {
             kind,
             size: 0,
             modified: 0,
+        }
+    }
+
+    fn entry_in(root: &Path, name: &str, kind: EntryKind) -> Entry {
+        Entry {
+            id: 0,
+            name: OsString::from(name),
+            path: root.join(name),
+            kind,
+            size: 0,
+            modified: 0,
+        }
+    }
+
+    struct CancelledBackend;
+
+    impl Backend for CancelledBackend {
+        fn list(&self, _path: &Path, _options: &ListOptions) -> CoreResult<Vec<Entry>> {
+            Err(CoreError::Cancelled)
+        }
+
+        fn plan(&self, _operation: &Operation) -> CoreResult<Plan> {
+            Err(CoreError::Invalid("unused".into()))
+        }
+
+        fn apply(&self, _plan: &Plan, _progress: ProgressSink) -> CoreResult<UndoToken> {
+            Err(CoreError::Invalid("unused".into()))
+        }
+
+        fn apply_with_options(
+            &self,
+            _plan: &Plan,
+            _progress: ProgressSink,
+            _options: ApplyOptions,
+        ) -> CoreResult<UndoToken> {
+            Err(CoreError::Invalid("unused".into()))
+        }
+
+        fn undo(&self, _token: UndoToken) -> CoreResult<()> {
+            Err(CoreError::Invalid("unused".into()))
+        }
+
+        fn watch(&self, _path: &Path, _sink: WatchSink) -> CoreResult<()> {
+            Ok(())
         }
     }
 
@@ -113,5 +170,62 @@ mod tests {
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].name, raw);
         assert_eq!(result[0].path, path);
+    }
+
+    #[test]
+    fn empty_window_falls_back_to_backend_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = FakeBackend::new();
+        backend.seed(vec![entry_in(root.path(), "ghost.txt", EntryKind::File)]);
+        let filter = BackendFilter::new(Arc::new(backend));
+        let result = filter
+            .filter(root.path(), "ghost", &ListOptions::default())
+            .unwrap();
+        let names: Vec<_> = result
+            .iter()
+            .map(|item| item.name.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["ghost.txt"]);
+    }
+
+    #[test]
+    fn cancellation_from_backend_survives_an_empty_window() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("other.txt"), b"data").unwrap();
+        let filter = BackendFilter::new(Arc::new(CancelledBackend));
+        let error = filter
+            .filter(root.path(), "notes", &ListOptions::default())
+            .unwrap_err();
+        assert!(matches!(error, CoreError::Cancelled));
+    }
+
+    #[test]
+    fn stale_directory_reports_the_listing_error() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("gone");
+        let filter = BackendFilter::new(Arc::new(LocalBackend::new()));
+        let error = filter
+            .filter(&missing, "notes", &ListOptions::default())
+            .unwrap_err();
+        assert!(matches!(error, CoreError::NotFound(path) if path == missing));
+    }
+
+    #[test]
+    fn full_window_still_falls_back_to_backend_entries() {
+        let root = tempfile::tempdir().unwrap();
+        for index in 0..VISIBLE_ROWS {
+            std::fs::write(root.path().join(format!("filler-{index:02}.txt")), b"x").unwrap();
+        }
+        let backend = FakeBackend::new();
+        backend.seed(vec![entry_in(root.path(), "needle.txt", EntryKind::File)]);
+        let filter = BackendFilter::new(Arc::new(backend));
+        let result = filter
+            .filter(root.path(), "needle", &ListOptions::default())
+            .unwrap();
+        let names: Vec<_> = result
+            .iter()
+            .map(|item| item.name.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["needle.txt"]);
     }
 }

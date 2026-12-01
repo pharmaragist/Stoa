@@ -131,7 +131,6 @@ fn display_environment(arguments: &str) -> anyhow::Result<GraphicalEnvironment> 
             .ok_or_else(|| anyhow::anyhow!("expected NAME=value, got {assignment:?}"))?;
         match name {
             "WAYLAND_DISPLAY" => environment.wayland_display = Some(value.into()),
-            "DISPLAY" => environment.x11_display = Some(value.into()),
             "XDG_RUNTIME_DIR" => environment.xdg_runtime_dir = Some(value.into()),
             "XDG_ACTIVATION_TOKEN" => environment.activation_token = Some(value.into()),
             _ => anyhow::bail!("unknown display variable {name}"),
@@ -205,7 +204,7 @@ fn handle_command(
 }
 
 #[cfg(target_os = "linux")]
-const USAGE: &str = "commands: ls | create [message] | open [DISPLAY=… WAYLAND_DISPLAY=… XDG_RUNTIME_DIR=… XDG_ACTIVATION_TOKEN=…] | close | quit";
+const USAGE: &str = "commands: ls | create [message] | open [WAYLAND_DISPLAY=… XDG_RUNTIME_DIR=… XDG_ACTIVATION_TOKEN=…] | close | quit";
 
 #[cfg(target_os = "windows")]
 const USAGE: &str = "commands: ls | create [message] | open [SESSION=…] | close | quit";

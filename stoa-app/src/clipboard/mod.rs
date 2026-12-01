@@ -1,4 +1,6 @@
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
+use std::fs;
 use std::io::{self, Read};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
@@ -76,11 +78,16 @@ impl Clipboard {
         )?;
         let mut contents = Vec::new();
         reader.read_to_end(&mut contents)?;
-        let operation = read_operation(seat);
-        let paths = parse_uri_list(&contents)?
-            .into_iter()
-            .map(PathBuf::from)
-            .collect();
+        let paths = retain_existing_paths(
+            parse_uri_list(&contents)?
+                .into_iter()
+                .map(PathBuf::from)
+                .collect(),
+        );
+        if paths.is_empty() {
+            return Err(Error::NoPaths);
+        }
+        let operation = read_operation(seat, &paths);
         Ok(Paste { operation, paths })
     }
 
@@ -134,9 +141,15 @@ pub fn serialize_uri_list<P: AsRef<OsStr>>(paths: &[P]) -> Result<Vec<u8>, Error
     if paths.is_empty() {
         return Err(Error::NoPaths);
     }
+    let mut seen = BTreeSet::new();
     let mut output = Vec::new();
     for path in paths {
-        output.extend_from_slice(&encode_path(path.as_ref())?);
+        let path = path.as_ref();
+        // Deduplicate on raw bytes so the exact original OsStr is preserved.
+        if !seen.insert(path.as_bytes().to_vec()) {
+            continue;
+        }
+        output.extend_from_slice(&encode_path(path)?);
         output.push(b'\n');
     }
     Ok(output)
@@ -144,12 +157,21 @@ pub fn serialize_uri_list<P: AsRef<OsStr>>(paths: &[P]) -> Result<Vec<u8>, Error
 
 pub fn parse_uri_list(contents: &[u8]) -> Result<Vec<OsString>, Error> {
     let mut paths = Vec::new();
+    let mut seen = BTreeSet::new();
     for line in contents.split(|byte| *byte == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if line.is_empty() || line[0] == b'#' {
             continue;
         }
-        paths.push(parse_file_uri(line)?);
+        let path = parse_file_uri(line)?;
+        let bytes = path.as_bytes();
+        // A filesystem root has no file name to paste into, and repeated URIs
+        // would queue duplicate operations. Keep the first exact byte string.
+        let is_root = bytes.len() == 1 && bytes[0] == b'/';
+        if bytes.is_empty() || is_root || !seen.insert(bytes.to_vec()) {
+            continue;
+        }
+        paths.push(path);
     }
     if paths.is_empty() {
         Err(Error::NoPaths)
@@ -173,23 +195,90 @@ fn read_mime(seat: paste::Seat<'_>, mime: &str) -> Option<Vec<u8>> {
     }
 }
 
-fn read_operation(seat: paste::Seat<'_>) -> Operation {
-    if let Some(data) = read_mime(seat, COPIED_FILES_MIME) {
-        let action = data.split(|byte| *byte == b'\n').next().unwrap_or(&[]);
-        let action = action.strip_suffix(b"\r").unwrap_or(action);
-        if action.eq_ignore_ascii_case(&b"cut"[..]) {
-            return Operation::Cut;
+fn retain_existing_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen = BTreeSet::new();
+    paths
+        .into_iter()
+        .filter(|path| {
+            seen.insert(path.as_os_str().as_bytes().to_vec()) && fs::symlink_metadata(path).is_ok()
+        })
+        .collect()
+}
+
+fn first_line(data: &[u8]) -> &[u8] {
+    let line = data.split(|byte| *byte == b'\n').next().unwrap_or(&[]);
+    line.strip_suffix(b"\r").unwrap_or(line)
+}
+
+fn parse_action(data: &[u8]) -> Option<Operation> {
+    let action = first_line(data);
+    if action.eq_ignore_ascii_case(&b"cut"[..]) {
+        Some(Operation::Cut)
+    } else if action.eq_ignore_ascii_case(&b"copy"[..]) {
+        Some(Operation::Copy)
+    } else {
+        None
+    }
+}
+
+fn parse_cut_hint(data: &[u8]) -> Option<Operation> {
+    match first_line(data) {
+        [b'1'] => Some(Operation::Cut),
+        [b'0'] => Some(Operation::Copy),
+        _ => None,
+    }
+}
+
+fn choose_operation(signals: impl IntoIterator<Item = Operation>) -> Operation {
+    let mut cut = false;
+    let mut copy = false;
+    for signal in signals {
+        match signal {
+            Operation::Cut => cut = true,
+            Operation::Copy => copy = true,
         }
-        if action.eq_ignore_ascii_case(&b"copy"[..]) {
-            return Operation::Copy;
+    }
+    // A conflicting or missing hint must never turn a copy into a move.
+    if cut && !copy {
+        Operation::Cut
+    } else {
+        Operation::Copy
+    }
+}
+
+fn path_set<T: AsRef<OsStr>>(paths: &[T]) -> BTreeSet<Vec<u8>> {
+    paths
+        .iter()
+        .map(|path| path.as_ref().as_bytes().to_vec())
+        .collect()
+}
+
+fn retained_paths_match(data: &[u8], expected: &[PathBuf]) -> bool {
+    let uris = data
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .map_or(&[][..], |index| &data[index + 1..]);
+    match parse_uri_list(uris) {
+        Ok(paths) => path_set(&paths) == path_set(expected),
+        Err(_) => false,
+    }
+}
+
+fn read_operation(seat: paste::Seat<'_>, expected_paths: &[PathBuf]) -> Operation {
+    let mut signals = Vec::new();
+    if let Some(data) = read_mime(seat, COPIED_FILES_MIME) {
+        // The action and its URIs come from one selection: ignore an action
+        // left behind by a different clipboard owner.
+        if retained_paths_match(&data, expected_paths) {
+            signals.extend(parse_action(&data));
         }
     }
     for mime in [KDE_CUT_MIME, KDE_CUT_ALT_MIME] {
-        if read_mime(seat, mime).and_then(|data| data.first().copied()) == Some(b'1') {
-            return Operation::Cut;
+        if let Some(data) = read_mime(seat, mime) {
+            signals.extend(parse_cut_hint(&data));
         }
     }
-    Operation::Copy
+    choose_operation(signals)
 }
 
 fn encode_path(path: &OsStr) -> Result<Vec<u8>, Error> {
@@ -329,5 +418,90 @@ mod tests {
             parse_uri_list(b"file:///tmp/%zz\n"),
             Err(Error::InvalidUri(_))
         ));
+    }
+
+    #[test]
+    fn rejects_empty_selection_and_empty_entries() {
+        let empty: [OsString; 0] = [];
+        assert!(matches!(serialize_uri_list(&empty), Err(Error::NoPaths)));
+        assert!(matches!(
+            serialize_uri_list(std::slice::from_ref(&os(b""))),
+            Err(Error::NonAbsolutePath(_))
+        ));
+    }
+
+    #[test]
+    fn deduplicates_entries_by_exact_bytes() {
+        let paths = [os(b"/tmp/a"), os(b"/tmp/a"), os(b"/tmp/\xff")];
+        let encoded = serialize_uri_list(&paths).unwrap();
+        assert_eq!(encoded.as_slice(), &b"file:///tmp/a\nfile:///tmp/%FF\n"[..]);
+
+        let parsed =
+            parse_uri_list(b"file:///tmp/a\nfile://localhost/tmp/a\nfile:///tmp/a\r\n").unwrap();
+        assert_eq!(parsed, vec![os(b"/tmp/a")]);
+    }
+
+    #[test]
+    fn skips_roots_and_reports_when_nothing_is_left() {
+        assert!(matches!(parse_uri_list(b"file:///\n"), Err(Error::NoPaths)));
+        assert_eq!(
+            parse_uri_list(b"file:///\nfile:///tmp/a\n").unwrap(),
+            vec![os(b"/tmp/a")]
+        );
+    }
+
+    #[test]
+    fn drops_stale_and_duplicate_paths_without_rewriting_them() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let root = std::env::temp_dir().join(format!(
+            "stoa-clipboard-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let live = root.join(os(b"live\xff.txt"));
+        let gone = root.join("gone.txt");
+        fs::write(&live, b"data").unwrap();
+        let kept = retain_existing_paths(vec![
+            PathBuf::from(&live),
+            PathBuf::from(&live),
+            PathBuf::from(&gone),
+        ]);
+        fs::remove_dir_all(&root).ok();
+        assert_eq!(kept, vec![live]);
+    }
+
+    #[test]
+    fn parses_only_exact_operation_hints() {
+        assert_eq!(parse_action(b"CuT\r\nrest"), Some(Operation::Cut));
+        assert_eq!(parse_action(b"copy\n"), Some(Operation::Copy));
+        assert_eq!(parse_action(b"cut selection\n"), None);
+        assert_eq!(parse_cut_hint(b"1\n"), Some(Operation::Cut));
+        assert_eq!(parse_cut_hint(b"0\r\n"), Some(Operation::Copy));
+        assert_eq!(parse_cut_hint(b"1junk\n"), None);
+    }
+
+    #[test]
+    fn conflicting_or_stale_modes_default_to_copy() {
+        let expected = vec![PathBuf::from("/tmp/a")];
+        assert_eq!(
+            choose_operation(std::iter::empty::<Operation>()),
+            Operation::Copy
+        );
+        assert_eq!(choose_operation([Operation::Cut]), Operation::Cut);
+        assert_eq!(
+            choose_operation([Operation::Cut, Operation::Copy]),
+            Operation::Copy
+        );
+        assert!(retained_paths_match(b"cut\nfile:///tmp/a\r\n", &expected));
+        assert!(!retained_paths_match(
+            b"cut\nfile:///tmp/stale\n",
+            &expected
+        ));
+        assert!(!retained_paths_match(b"cut\n", &expected));
     }
 }

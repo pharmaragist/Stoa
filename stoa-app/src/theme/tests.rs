@@ -113,17 +113,29 @@ fn spacing_tokens_use_the_m3_grid() {
 }
 
 #[test]
+fn shape_tokens_use_soft_hairline_radii() {
+    let shape = TokenSet::light().shape;
+    assert_eq!(shape.hairline, Rem(0.0625));
+    assert_eq!(shape.extra_small, Rem(0.125));
+    assert_eq!(shape.small, Rem(0.25));
+    assert_eq!(shape.medium, Rem(0.375));
+    assert_eq!(shape.large, Rem(0.5));
+    assert_eq!(shape.extra_large, Rem(0.75));
+    assert_eq!(TokenSet::dark().shape, shape);
+}
+
+#[test]
 fn view_metrics_are_derived_from_tokens() {
     let light = TokenSet::light();
     let metrics = light.metrics();
     assert_eq!(
         metrics.row_height,
-        Rem(light.typography.body_small.line_height.0 + light.spacing.xs.0)
+        Rem(light.typography.body_medium.line_height.0 + light.spacing.sm.0)
     );
     assert_eq!(metrics.cell_padding_x, light.spacing.sm);
     assert_eq!(metrics.cell_padding_y, light.spacing.xs);
     assert_eq!(metrics.column_gap, light.spacing.xs);
-    assert_eq!(metrics.border_width, light.spacing.xxs);
+    assert_eq!(metrics.border_width, light.shape.hairline);
     assert_eq!(metrics.panel_padding, light.spacing.lg);
     assert_eq!(metrics.icon_size, light.typography.body_large.line_height);
     assert_eq!(TokenSet::dark().metrics(), metrics);
@@ -267,6 +279,59 @@ fn invalid_mode_override_is_rejected() {
 }
 
 #[test]
+fn missing_token_file_falls_back_to_bundled_without_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("missing-tokens.toml");
+    let (loaded, mode, error) = load(&path);
+
+    assert_eq!(loaded.sets, TokenSets::default());
+    assert_eq!(loaded.source, TokenSource::Bundled);
+    assert_eq!(mode, None);
+    assert_eq!(error, None);
+}
+
+#[test]
+fn malformed_token_file_falls_back_to_bundled_and_reports_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tokens.toml");
+    std::fs::write(&path, "primary = \n").unwrap();
+    let (loaded, mode, error) = load(&path);
+
+    assert_eq!(loaded.sets, TokenSets::default());
+    assert_eq!(loaded.source, TokenSource::Bundled);
+    assert_eq!(mode, None);
+    match error {
+        Some(ThemeError::Load {
+            path: error_path,
+            message,
+        }) => {
+            assert_eq!(error_path, path);
+            assert!(!message.is_empty());
+        }
+        other => panic!("expected a load error, got {other:?}"),
+    }
+}
+
+#[test]
+fn every_color_role_name_round_trips_through_toml() {
+    let mut input = String::from("[light.colors]\n");
+    for role in ColorRoles::role_names() {
+        input.push_str(&format!("{role} = \"{}\"\n", hex::BLACK));
+    }
+    let sets = parse_token_overrides(&input).unwrap();
+    let value = toml::Value::try_from(sets.light.colors).unwrap();
+    let table = value.as_table().unwrap();
+
+    assert_eq!(table.len(), ColorRoles::role_names().len());
+    for role in ColorRoles::role_names() {
+        assert_eq!(
+            table.get(*role).and_then(toml::Value::as_str),
+            Some(hex::BLACK)
+        );
+    }
+}
+
+#[test]
 fn hex_colors_round_trip_with_alpha() {
     let color = Color::parse(hex::OVERRIDE_ALPHA).unwrap();
     assert_eq!(color.to_hex(), expected(hex::OVERRIDE_ALPHA));
@@ -298,6 +363,11 @@ fn stable_element_ids_are_repeatable() {
 fn default_token_path_is_under_stoa_config() {
     let path = default_token_path();
     assert!(path.ends_with("stoa/tokens.toml"));
+}
+
+#[test]
+fn load_generation_moves_forward_for_every_scheduled_load() {
+    assert_ne!(begin_load(), begin_load());
 }
 
 #[test]

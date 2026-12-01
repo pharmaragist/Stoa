@@ -22,8 +22,15 @@ enum Mode {
 
 #[derive(Clone)]
 enum Step {
-    Transfer { from: PathBuf, to: PathBuf },
-    CreateDirectory { path: PathBuf },
+    Transfer {
+        from: PathBuf,
+        to: PathBuf,
+        overwrite: bool,
+    },
+    CreateDirectory {
+        path: PathBuf,
+        overwrite: bool,
+    },
 }
 
 struct Reporter {
@@ -104,9 +111,10 @@ fn normalize(path: &Path) -> PathBuf {
 }
 
 fn parent_of(path: &Path) -> &Path {
-    path.parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
 }
 
 fn path_exists(path: &Path) -> CoreResult<bool> {
@@ -147,6 +155,12 @@ fn renamed_path(path: &Path) -> CoreResult<PathBuf> {
 }
 
 fn validate_transfer(from: &Path, to: &Path) -> CoreResult<()> {
+    if from.file_name().is_none() {
+        return Err(CoreError::Invalid(format!(
+            "invalid source: {}",
+            from.display()
+        )));
+    }
     if to.file_name().is_none() {
         return Err(CoreError::Invalid(format!(
             "invalid destination: {}",
@@ -155,7 +169,7 @@ fn validate_transfer(from: &Path, to: &Path) -> CoreResult<()> {
     }
     let source = normalize(from);
     let destination = normalize(to);
-    if destination.starts_with(&source) && destination != source {
+    if !source.as_os_str().is_empty() && destination.starts_with(&source) && destination != source {
         return Err(CoreError::Conflict {
             path: to.to_path_buf(),
             reason: ConflictReason::DestinationInsideSource,
@@ -169,14 +183,18 @@ fn resolve_transfer(
     to: &Path,
     resolution: ConflictResolution,
     cancel: &CancelHandle,
-) -> CoreResult<Option<(PathBuf, PathBuf)>> {
+) -> CoreResult<Option<Step>> {
     check_cancel(cancel)?;
     validate_transfer(from, to)?;
     if !path_exists(from)? {
         return Err(CoreError::NotFound(from.to_path_buf()));
     }
     if !path_exists(to)? {
-        return Ok(Some((from.to_path_buf(), to.to_path_buf())));
+        return Ok(Some(Step::Transfer {
+            from: from.to_path_buf(),
+            to: to.to_path_buf(),
+            overwrite: false,
+        }));
     }
     match resolution {
         ConflictResolution::Skip => Ok(None),
@@ -187,12 +205,19 @@ fn resolve_transfer(
                     reason: ConflictReason::SameFile,
                 });
             }
-            remove_created(to)?;
-            Ok(Some((from.to_path_buf(), to.to_path_buf())))
+            Ok(Some(Step::Transfer {
+                from: from.to_path_buf(),
+                to: to.to_path_buf(),
+                overwrite: true,
+            }))
         }
         ConflictResolution::Rename => {
             let renamed = renamed_path(to)?;
-            Ok(Some((from.to_path_buf(), renamed)))
+            Ok(Some(Step::Transfer {
+                from: from.to_path_buf(),
+                to: renamed,
+                overwrite: false,
+            }))
         }
     }
 }
@@ -201,7 +226,7 @@ fn resolve_directory(
     path: &Path,
     resolution: ConflictResolution,
     cancel: &CancelHandle,
-) -> CoreResult<Option<PathBuf>> {
+) -> CoreResult<Option<Step>> {
     check_cancel(cancel)?;
     if path.file_name().is_none() {
         return Err(CoreError::Invalid(format!(
@@ -210,15 +235,21 @@ fn resolve_directory(
         )));
     }
     if !path_exists(path)? {
-        return Ok(Some(path.to_path_buf()));
+        return Ok(Some(Step::CreateDirectory {
+            path: path.to_path_buf(),
+            overwrite: false,
+        }));
     }
     match resolution {
         ConflictResolution::Skip => Ok(None),
-        ConflictResolution::Overwrite => {
-            remove_created(path)?;
-            Ok(Some(path.to_path_buf()))
-        }
-        ConflictResolution::Rename => Ok(Some(renamed_path(path)?)),
+        ConflictResolution::Overwrite => Ok(Some(Step::CreateDirectory {
+            path: path.to_path_buf(),
+            overwrite: true,
+        })),
+        ConflictResolution::Rename => Ok(Some(Step::CreateDirectory {
+            path: renamed_path(path)?,
+            overwrite: false,
+        })),
     }
 }
 
@@ -250,9 +281,14 @@ fn collect_steps(plan: &Plan, mode: Mode) -> CoreResult<Vec<Step>> {
             | (Mode::Move, Operation::Move { from, to }) => steps.push(Step::Transfer {
                 from: from.clone(),
                 to: to.clone(),
+                overwrite: false,
             }),
-            (Mode::Copy, Operation::CreateFolder { path }) => {
-                steps.push(Step::CreateDirectory { path: path.clone() });
+            (Mode::Copy, Operation::CreateFolder { path })
+            | (Mode::Move, Operation::CreateFolder { path }) => {
+                steps.push(Step::CreateDirectory {
+                    path: path.clone(),
+                    overwrite: false,
+                });
             }
             _ => {
                 return Err(CoreError::Invalid(format!(
@@ -268,7 +304,7 @@ fn collect_steps(plan: &Plan, mode: Mode) -> CoreResult<Vec<Step>> {
 fn step_path(step: &Step) -> &Path {
     match step {
         Step::Transfer { to, .. } => to,
-        Step::CreateDirectory { path } => path,
+        Step::CreateDirectory { path, .. } => path,
     }
 }
 
@@ -381,6 +417,9 @@ fn copy_file(
         reporter.add(read as u64, to);
     }
     target.flush().map_err(|error| classify_io(temp, error))?;
+    target
+        .sync_all()
+        .map_err(|error| classify_io(temp, error))?;
     drop(target);
     let expected = hasher.finalize();
     let actual = hash_file(temp, cancel)?;
@@ -393,21 +432,132 @@ fn copy_file(
     Ok(())
 }
 
-fn rename_temp(temp: &Path, to: &Path, created: &mut Vec<PathBuf>) -> CoreResult<()> {
+/// Commit a fully prepared temporary entry. The old destination is moved to a
+/// sibling backup before the replacement is renamed in, so a failed rename can
+/// put the old entry back. Backups are returned through `backups` and are
+/// removed after the whole operation succeeds (or restored on failure).
+fn commit_temp(
+    temp: &Path,
+    to: &Path,
+    overwrite: bool,
+    cancel: &CancelHandle,
+    created: &mut Vec<PathBuf>,
+    backups: &mut Vec<(PathBuf, PathBuf)>,
+    counter: &mut u64,
+) -> CoreResult<()> {
+    check_cancel(cancel)?;
     if path_exists(to)? {
-        return Err(CoreError::AlreadyExists(to.to_path_buf()));
+        if !overwrite {
+            return Err(CoreError::AlreadyExists(to.to_path_buf()));
+        }
+        check_cancel(cancel)?;
+        let backup = temp_path(parent_of(to), counter)?;
+        fs::rename(to, &backup).map_err(|error| classify_io(to, error))?;
+        match fs::rename(temp, to) {
+            Ok(()) => {
+                backups.push((backup, to.to_path_buf()));
+                created.push(to.to_path_buf());
+                return Ok(());
+            }
+            Err(error) => {
+                let _ = fs::rename(&backup, to);
+                return Err(classify_io(to, error));
+            }
+        }
     }
-    fs::rename(temp, to).map_err(|error| classify_io(to, error))?;
+    check_cancel(cancel)?;
+    if overwrite {
+        fs::rename(temp, to).map_err(|error| classify_io(to, error))?;
+    } else {
+        rename_no_clobber(temp, to).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                CoreError::AlreadyExists(to.to_path_buf())
+            } else {
+                classify_io(to, error)
+            }
+        })?;
+    }
     created.push(to.to_path_buf());
+    Ok(())
+}
+
+/// Move a source entry into place. A requested overwrite moves the old
+/// destination to a sibling backup first, so a failed rename can put it back.
+fn rename_into_place(
+    from: &Path,
+    to: &Path,
+    overwrite: bool,
+    backups: &mut Vec<(PathBuf, PathBuf)>,
+    counter: &mut u64,
+) -> CoreResult<()> {
+    if path_exists(to)? {
+        if !overwrite {
+            return Err(CoreError::AlreadyExists(to.to_path_buf()));
+        }
+        if same_file(from, to)? {
+            return Err(CoreError::Conflict {
+                path: to.to_path_buf(),
+                reason: ConflictReason::SameFile,
+            });
+        }
+        let backup = temp_path(parent_of(to), counter)?;
+        fs::rename(to, &backup).map_err(|error| classify_io(to, error))?;
+        match fs::rename(from, to) {
+            Ok(()) => {
+                backups.push((backup, to.to_path_buf()));
+                return Ok(());
+            }
+            Err(error) => {
+                let _ = fs::rename(&backup, to);
+                return Err(map_rename_error(from, to, error));
+            }
+        }
+    }
+    if overwrite {
+        fs::rename(from, to).map_err(|error| map_rename_error(from, to, error))
+    } else {
+        rename_no_clobber(from, to).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                CoreError::AlreadyExists(to.to_path_buf())
+            } else {
+                map_rename_error(from, to, error)
+            }
+        })
+    }
+}
+
+fn create_directory_step(
+    path: &Path,
+    overwrite: bool,
+    cancel: &CancelHandle,
+    created: &mut Vec<PathBuf>,
+    backups: &mut Vec<(PathBuf, PathBuf)>,
+    counter: &mut u64,
+) -> CoreResult<()> {
+    check_cancel(cancel)?;
+    if path_exists(path)? {
+        if !overwrite {
+            return Err(CoreError::AlreadyExists(path.to_path_buf()));
+        }
+        let temp = temp_path(parent_of(path), counter)?;
+        created.push(temp.clone());
+        fs::create_dir(&temp).map_err(|error| classify_io(&temp, error))?;
+        commit_temp(&temp, path, overwrite, cancel, created, backups, counter)?;
+    } else {
+        fs::create_dir(path).map_err(|error| classify_io(path, error))?;
+        created.push(path.to_path_buf());
+    }
     Ok(())
 }
 
 fn copy_entry(
     from: &Path,
     to: &Path,
+    overwrite: bool,
     reporter: &mut Reporter,
     cancel: &CancelHandle,
     created: &mut Vec<PathBuf>,
+    backups: &mut Vec<(PathBuf, PathBuf)>,
     counter: &mut u64,
 ) -> CoreResult<()> {
     check_cancel(cancel)?;
@@ -424,7 +574,7 @@ fn copy_entry(
                 from.display()
             )));
         }
-        rename_temp(&temp, to, created)?;
+        commit_temp(&temp, to, overwrite, cancel, created, backups, counter)?;
         reporter.add(0, to);
         return Ok(());
     }
@@ -433,7 +583,7 @@ fn copy_entry(
         created.push(temp.clone());
         reporter.running(to);
         copy_file(from, to, &temp, reporter, cancel)?;
-        rename_temp(&temp, to, created)?;
+        commit_temp(&temp, to, overwrite, cancel, created, backups, counter)?;
         return Ok(());
     }
     if metadata.is_dir() {
@@ -448,13 +598,15 @@ fn copy_entry(
             copy_entry(
                 &entry.path(),
                 &child_destination,
+                false,
                 reporter,
                 cancel,
                 created,
+                backups,
                 counter,
             )?;
         }
-        rename_temp(&temp, to, created)?;
+        commit_temp(&temp, to, overwrite, cancel, created, backups, counter)?;
         reporter.add(0, to);
         return Ok(());
     }
@@ -476,27 +628,86 @@ fn map_rename_error(from: &Path, to: &Path, error: std::io::Error) -> CoreError 
     }
 }
 
+/// Atomically rename without replacing an existing destination.
+///
+/// A plain `rename` after checking `to` is a TOCTOU race: another process can
+/// create the destination between the check and the commit. Linux's
+/// `RENAME_NOREPLACE` closes that window, so a no-overwrite operation can never
+/// silently clobber a file that appeared after planning.
+#[cfg(target_os = "linux")]
+fn rename_no_clobber(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+
+    fn c_path(path: &Path) -> std::io::Result<CString> {
+        CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL"))
+    }
+
+    let from = c_path(from)?;
+    let to = c_path(to)?;
+    // SAFETY: both pointers are NUL-terminated C strings that stay alive for
+    // the duration of the syscall; flags are the kernel's RENAME_NOREPLACE.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 fn execute_copy(
     steps: &[Step],
     reporter: &mut Reporter,
     cancel: &CancelHandle,
 ) -> CoreResult<Vec<Operation>> {
     let mut created = Vec::new();
+    let mut backups = Vec::new();
     let mut counter = 0u64;
     let mut inverses = Vec::with_capacity(steps.len());
+    let mut any_overwrite = false;
     let outcome = (|| -> CoreResult<()> {
         for step in steps {
             check_cancel(cancel)?;
             match step {
-                Step::Transfer { from, to } => {
-                    copy_entry(from, to, reporter, cancel, &mut created, &mut counter)?;
+                Step::Transfer {
+                    from,
+                    to,
+                    overwrite,
+                } => {
+                    any_overwrite |= *overwrite;
+                    copy_entry(
+                        from,
+                        to,
+                        *overwrite,
+                        reporter,
+                        cancel,
+                        &mut created,
+                        &mut backups,
+                        &mut counter,
+                    )?;
                     inverses.push(Operation::Delete {
                         paths: vec![to.clone()],
                     });
                 }
-                Step::CreateDirectory { path } => {
-                    fs::create_dir(path.as_path()).map_err(|error| classify_io(path, error))?;
-                    created.push(path.clone());
+                Step::CreateDirectory { path, overwrite } => {
+                    any_overwrite |= *overwrite;
+                    create_directory_step(
+                        path,
+                        *overwrite,
+                        cancel,
+                        &mut created,
+                        &mut backups,
+                        &mut counter,
+                    )?;
                     inverses.push(Operation::Delete {
                         paths: vec![path.clone()],
                     });
@@ -510,8 +721,18 @@ fn execute_copy(
         for path in created.iter().rev() {
             let _ = remove_created(path);
         }
+        for (backup, to) in backups.iter().rev() {
+            let _ = fs::rename(backup, to);
+        }
+    } else {
+        for (backup, _) in &backups {
+            let _ = remove_created(backup);
+        }
     }
     outcome?;
+    if any_overwrite {
+        inverses.clear();
+    }
     Ok(inverses)
 }
 
@@ -523,28 +744,40 @@ fn execute_move(
 ) -> CoreResult<Vec<Operation>> {
     let mut applied = Vec::with_capacity(steps.len());
     let mut created_directories = Vec::new();
+    let mut backups = Vec::new();
+    let mut counter = 0u64;
     let mut inverses = Vec::with_capacity(steps.len());
+    let mut any_overwrite = false;
     let outcome = (|| -> CoreResult<()> {
         for (step, size) in steps.iter().zip(sizes.iter()) {
             check_cancel(cancel)?;
             match step {
-                Step::Transfer { from, to } => {
+                Step::Transfer {
+                    from,
+                    to,
+                    overwrite,
+                } => {
+                    any_overwrite |= *overwrite;
                     reporter.running(to);
-                    match fs::rename(from, to) {
-                        Ok(()) => {
-                            applied.push((from.clone(), to.clone()));
-                            reporter.add(*size, to);
-                            inverses.push(Operation::Move {
-                                from: to.clone(),
-                                to: from.clone(),
-                            });
-                        }
-                        Err(error) => return Err(map_rename_error(from, to, error)),
-                    }
+                    rename_into_place(from, to, *overwrite, &mut backups, &mut counter)?;
+                    check_cancel(cancel)?;
+                    applied.push((from.clone(), to.clone()));
+                    reporter.add(*size, to);
+                    inverses.push(Operation::Move {
+                        from: to.clone(),
+                        to: from.clone(),
+                    });
                 }
-                Step::CreateDirectory { path } => {
-                    fs::create_dir(path.as_path()).map_err(|error| classify_io(path, error))?;
-                    created_directories.push(path.clone());
+                Step::CreateDirectory { path, overwrite } => {
+                    any_overwrite |= *overwrite;
+                    create_directory_step(
+                        path,
+                        *overwrite,
+                        cancel,
+                        &mut created_directories,
+                        &mut backups,
+                        &mut counter,
+                    )?;
                     inverses.push(Operation::Delete {
                         paths: vec![path.clone()],
                     });
@@ -561,8 +794,18 @@ fn execute_move(
         for path in created_directories.iter().rev() {
             let _ = remove_created(path);
         }
+        for (backup, to) in backups.iter().rev() {
+            let _ = fs::rename(backup, to);
+        }
+    } else {
+        for (backup, _) in &backups {
+            let _ = remove_created(backup);
+        }
     }
     outcome?;
+    if any_overwrite {
+        inverses.clear();
+    }
     Ok(inverses)
 }
 
@@ -584,30 +827,22 @@ fn execute(
     let mut resolved = Vec::with_capacity(steps.len());
     let mut skipped = Vec::new();
     for step in steps {
-        match step {
-            Step::Transfer { from, to } => {
-                match resolve_transfer(&from, &to, options.resolution, &options.cancel) {
-                    Ok(Some((from, to))) => resolved.push(Step::Transfer { from, to }),
-                    Ok(None) => skipped.push(to),
-                    Err(error) => {
-                        if is_cancelled(&error) {
-                            reporter.cancelled();
-                        }
-                        return Err(error);
-                    }
-                }
+        let outcome = match &step {
+            Step::Transfer { from, to, .. } => {
+                resolve_transfer(from, to, options.resolution, &options.cancel)
             }
-            Step::CreateDirectory { path } => {
-                match resolve_directory(&path, options.resolution, &options.cancel) {
-                    Ok(Some(path)) => resolved.push(Step::CreateDirectory { path }),
-                    Ok(None) => skipped.push(path),
-                    Err(error) => {
-                        if is_cancelled(&error) {
-                            reporter.cancelled();
-                        }
-                        return Err(error);
-                    }
+            Step::CreateDirectory { path, .. } => {
+                resolve_directory(path, options.resolution, &options.cancel)
+            }
+        };
+        match outcome {
+            Ok(Some(step)) => resolved.push(step),
+            Ok(None) => skipped.push(step_path(&step).to_path_buf()),
+            Err(error) => {
+                if is_cancelled(&error) {
+                    reporter.cancelled();
                 }
+                return Err(error);
             }
         }
     }
@@ -670,13 +905,17 @@ mod tests {
     use std::fs;
     use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::symlink;
+    use std::os::unix::net::UnixListener;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     use tempfile::tempdir;
 
-    use super::{CancelHandle, copy, map_rename_error, move_, remove_created};
+    use super::{
+        CancelHandle, Reporter, Step, commit_temp, copy, execute_copy, map_rename_error, move_,
+        remove_created,
+    };
     use crate::api::{
         ApplyOptions, Conflict, ConflictReason, ConflictResolution, CoreError, Operation,
         OperationState, Plan, Progress, ProgressSink,
@@ -784,7 +1023,7 @@ mod tests {
         fs::write(&from, b"new").unwrap();
         fs::write(&to, b"old").unwrap();
 
-        copy(
+        let inverses = copy(
             &plan_for(Operation::Copy {
                 from,
                 to: to.clone(),
@@ -795,6 +1034,8 @@ mod tests {
         .unwrap();
 
         assert_eq!(fs::read(to).unwrap(), b"new");
+        assert!(inverses.is_empty());
+        assert_no_temps(directory.path());
     }
 
     #[test]
@@ -1018,7 +1259,7 @@ mod tests {
         fs::write(&from, b"new").unwrap();
         fs::write(&to, b"old").unwrap();
 
-        move_(
+        let inverses = move_(
             &plan_for(Operation::Move {
                 from: from.clone(),
                 to: to.clone(),
@@ -1030,6 +1271,8 @@ mod tests {
 
         assert!(!from.exists());
         assert_eq!(fs::read(to).unwrap(), b"new");
+        assert!(inverses.is_empty());
+        assert_no_temps(directory.path());
     }
 
     #[test]
@@ -1083,5 +1326,269 @@ mod tests {
         assert!(
             matches!(error, CoreError::Conflict { path, reason } if path == to && reason == ConflictReason::DestinationInsideSource)
         );
+    }
+
+    fn assert_no_temps(directory: &Path) {
+        let leftovers: Vec<_> = fs::read_dir(directory)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".stoa-copy-")
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temps: {leftovers:?}");
+    }
+
+    #[test]
+    fn malformed_source_and_destination_paths_are_rejected() {
+        let directory = tempdir().unwrap();
+        fs::write(directory.path().join("source.bin"), b"data").unwrap();
+
+        for (from, to) in [
+            (PathBuf::new(), directory.path().join("dest.bin")),
+            (directory.path().join("source.bin"), PathBuf::new()),
+            (directory.path().join("source.bin"), PathBuf::from("/")),
+            (
+                directory.path().join(".."),
+                directory.path().join("dest.bin"),
+            ),
+        ] {
+            let error = copy(
+                &plan_for(Operation::Copy {
+                    from: from.clone(),
+                    to: to.clone(),
+                }),
+                noop(),
+                &options(ConflictResolution::Skip),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, CoreError::Invalid(_)),
+                "expected Invalid for {from:?} -> {to:?}, got {error:?}"
+            );
+        }
+        assert_no_temps(directory.path());
+    }
+
+    #[test]
+    fn missing_source_at_apply_time_is_typed_and_creates_nothing() {
+        let directory = tempdir().unwrap();
+        let from = directory.path().join("missing.bin");
+        let to = directory.path().join("dest.bin");
+
+        let error = copy(
+            &plan_for(Operation::Copy {
+                from: from.clone(),
+                to: to.clone(),
+            }),
+            noop(),
+            &options(ConflictResolution::Skip),
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, CoreError::NotFound(path) if path == from));
+        assert!(!to.exists());
+        assert_no_temps(directory.path());
+    }
+
+    #[test]
+    fn move_reports_missing_source_at_apply_time() {
+        let directory = tempdir().unwrap();
+        let from = directory.path().join("missing.bin");
+        let to = directory.path().join("dest.bin");
+
+        let error = move_(
+            &plan_for(Operation::Move {
+                from: from.clone(),
+                to: to.clone(),
+            }),
+            noop(),
+            &options(ConflictResolution::Skip),
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, CoreError::NotFound(path) if path == from));
+        assert!(!to.exists());
+    }
+
+    #[test]
+    fn overwrite_destination_survives_cancellation_mid_copy() {
+        let directory = tempdir().unwrap();
+        let from = directory.path().join("source.bin");
+        let to = directory.path().join("dest.bin");
+        fs::write(&from, vec![9u8; 512 * 1024]).unwrap();
+        fs::write(&to, b"old").unwrap();
+        let cancel = handle();
+        let sink = recording_sink(Arc::new(Mutex::new(Vec::new())), cancel.clone());
+        let mut configuration = options(ConflictResolution::Overwrite);
+        configuration.cancel = cancel;
+
+        let error = copy(
+            &plan_for(Operation::Copy {
+                from,
+                to: to.clone(),
+            }),
+            sink,
+            &configuration,
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, CoreError::Cancelled));
+        assert_eq!(fs::read(&to).unwrap(), b"old");
+        assert_no_temps(directory.path());
+    }
+
+    #[test]
+    fn overwrite_replaces_nonempty_directory_only_at_commit() {
+        let directory = tempdir().unwrap();
+        let from = directory.path().join("source");
+        let to = directory.path().join("dest");
+        fs::create_dir(&from).unwrap();
+        fs::write(from.join("new.txt"), b"new").unwrap();
+        fs::create_dir(&to).unwrap();
+        fs::write(to.join("old.txt"), b"old").unwrap();
+
+        let inverses = copy(
+            &plan_for(Operation::Copy {
+                from,
+                to: to.clone(),
+            }),
+            noop(),
+            &options(ConflictResolution::Overwrite),
+        )
+        .unwrap();
+
+        assert_eq!(fs::read(to.join("new.txt")).unwrap(), b"new");
+        assert!(!to.join("old.txt").exists());
+        assert!(inverses.is_empty());
+        assert_no_temps(directory.path());
+    }
+
+    #[test]
+    fn failed_overwrite_commit_restores_old_destination() {
+        let directory = tempdir().unwrap();
+        let to = directory.path().join("dest.bin");
+        fs::write(&to, b"old").unwrap();
+        let missing_temp = directory.path().join("missing.tmp");
+        let mut created = Vec::new();
+        let mut backups = Vec::new();
+        let mut counter = 0;
+
+        let error = commit_temp(
+            &missing_temp,
+            &to,
+            true,
+            &handle(),
+            &mut created,
+            &mut backups,
+            &mut counter,
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, CoreError::NotFound(_)));
+        assert_eq!(fs::read(&to).unwrap(), b"old");
+        assert!(backups.is_empty());
+        assert_no_temps(directory.path());
+    }
+
+    #[test]
+    fn failed_later_step_restores_overwritten_destination() {
+        let directory = tempdir().unwrap();
+        let first_from = directory.path().join("first.new");
+        let first_to = directory.path().join("first.txt");
+        fs::write(&first_from, b"new").unwrap();
+        fs::write(&first_to, b"old").unwrap();
+        let steps = vec![
+            Step::Transfer {
+                from: first_from,
+                to: first_to.clone(),
+                overwrite: true,
+            },
+            Step::Transfer {
+                from: directory.path().join("missing.bin"),
+                to: directory.path().join("second.txt"),
+                overwrite: false,
+            },
+        ];
+        let mut reporter = Reporter::new(noop());
+
+        let error = execute_copy(&steps, &mut reporter, &handle()).unwrap_err();
+
+        assert!(matches!(error, CoreError::NotFound(_)));
+        assert_eq!(fs::read(&first_to).unwrap(), b"old");
+        assert_no_temps(directory.path());
+    }
+
+    #[test]
+    fn unsupported_source_type_cleans_up_partial_directory_copy() {
+        let directory = tempdir().unwrap();
+        let from = directory.path().join("source");
+        let to = directory.path().join("dest");
+        fs::create_dir(&from).unwrap();
+        fs::write(from.join("first.txt"), b"first").unwrap();
+        let socket = from.join("socket");
+        let _listener = UnixListener::bind(&socket).unwrap();
+
+        let error = copy(
+            &plan_for(Operation::Copy {
+                from,
+                to: to.clone(),
+            }),
+            noop(),
+            &options(ConflictResolution::Skip),
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, CoreError::Invalid(_)));
+        assert!(!to.exists());
+        assert_no_temps(directory.path());
+    }
+
+    #[test]
+    fn move_overwrite_rejects_same_file() {
+        let directory = tempdir().unwrap();
+        let from = directory.path().join("source.bin");
+        let to = directory.path().join("dest.bin");
+        fs::write(&from, b"data").unwrap();
+        fs::hard_link(&from, &to).unwrap();
+
+        let error = move_(
+            &plan_for(Operation::Move {
+                from,
+                to: to.clone(),
+            }),
+            noop(),
+            &options(ConflictResolution::Overwrite),
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(error, CoreError::Conflict { path, reason } if path == to && reason == ConflictReason::SameFile)
+        );
+        assert_eq!(fs::read(&to).unwrap(), b"data");
+    }
+
+    #[test]
+    fn cross_device_plan_conflict_is_rejected_before_any_copy() {
+        let directory = tempdir().unwrap();
+        let from = directory.path().join("source.bin");
+        let to = directory.path().join("dest.bin");
+        fs::write(&from, b"data").unwrap();
+        let mut plan = plan_for(Operation::Move {
+            from,
+            to: to.clone(),
+        });
+        plan.conflicts.push(Conflict {
+            path: to.clone(),
+            reason: ConflictReason::CrossDevice,
+        });
+
+        let error = move_(&plan, noop(), &options(ConflictResolution::Skip)).unwrap_err();
+
+        assert!(matches!(error, CoreError::CrossDevice(path) if path == to));
+        assert!(!to.exists());
     }
 }

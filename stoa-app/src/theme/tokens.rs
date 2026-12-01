@@ -312,6 +312,8 @@ impl TypeScale {
 #[serde(deny_unknown_fields)]
 pub struct ShapeTokens {
     pub none: Rem,
+    /// One-device-pixel border and separator width, expressed in root ems.
+    pub hairline: Rem,
     pub extra_small: Rem,
     pub small: Rem,
     pub medium: Rem,
@@ -324,11 +326,12 @@ impl ShapeTokens {
     fn light() -> Self {
         Self {
             none: Rem(0.),
-            extra_small: Rem(0.25),
-            small: Rem(0.5),
-            medium: Rem(0.75),
-            large: Rem(1.),
-            extra_large: Rem(1.75),
+            hairline: Rem(0.0625),
+            extra_small: Rem(0.125),
+            small: Rem(0.25),
+            medium: Rem(0.375),
+            large: Rem(0.5),
+            extra_large: Rem(0.75),
             full: Rem(9999.),
         }
     }
@@ -389,12 +392,12 @@ impl ThemeMetrics {
         let spacing = set.spacing;
         let type_scale = &set.typography;
         Self {
-            row_height: Rem(type_scale.body_small.line_height.0 + spacing.xs.0),
-            header_height: Rem(type_scale.body_small.line_height.0 + spacing.sm.0),
+            row_height: Rem(type_scale.body_medium.line_height.0 + spacing.sm.0),
+            header_height: Rem(type_scale.body_medium.line_height.0 + spacing.sm.0),
             cell_padding_x: spacing.sm,
             cell_padding_y: spacing.xs,
             column_gap: spacing.xs,
-            border_width: spacing.xxs,
+            border_width: set.shape.hairline,
             flex_column_min_width: Rem(spacing.xxl.0 * 4.),
             control_height: Rem(type_scale.body_medium.line_height.0 + spacing.md.0),
             panel_padding: spacing.lg,
@@ -615,4 +618,262 @@ fn merge_value(base: &mut toml::Value, patch: &toml::Value) -> Result<()> {
 pub fn parse_token_overrides(input: &str) -> Result<TokenSets> {
     let patch: toml::Value = toml::from_str(input)?;
     TokenSets::default().merge(&patch)
+}
+
+#[cfg(test)]
+mod token_integrity {
+    use super::*;
+
+    const LUCIOLE_COLOR_ROLES: &[&str] = &[
+        "primary",
+        "on_primary",
+        "primary_container",
+        "on_primary_container",
+        "secondary",
+        "on_secondary",
+        "secondary_container",
+        "on_secondary_container",
+        "tertiary",
+        "on_tertiary",
+        "tertiary_container",
+        "on_tertiary_container",
+        "error",
+        "on_error",
+        "error_container",
+        "on_error_container",
+        "surface",
+        "on_surface",
+        "on_surface_variant",
+        "surface_container_low",
+        "surface_container",
+        "surface_container_high",
+        "surface_container_highest",
+        "outline_variant",
+        "shadow",
+        "scrim",
+        "hover",
+        "on_hover",
+    ];
+
+    const TYPOGRAPHY_ROLES: &[&str] = &[
+        "display_large",
+        "display_medium",
+        "display_small",
+        "headline_large",
+        "headline_medium",
+        "headline_small",
+        "title_large",
+        "title_medium",
+        "title_small",
+        "body_large",
+        "body_medium",
+        "body_small",
+        "label_large",
+        "label_medium",
+        "label_small",
+    ];
+
+    const SHAPE_ROLES: &[&str] = &[
+        "none",
+        "hairline",
+        "extra_small",
+        "small",
+        "medium",
+        "large",
+        "extra_large",
+        "full",
+    ];
+
+    const SPACING_ROLES: &[&str] = &["none", "xxs", "xs", "sm", "md", "lg", "xl", "xxl"];
+
+    const ELEVATION_ROLES: &[&str] = &["level0", "level1", "level2", "level3", "level4", "level5"];
+
+    const ELEVATION_FIELDS: &[&str] = &["offset_y", "blur", "spread", "opacity"];
+
+    const MOTION_ROLES: &[&str] = &[
+        "duration_short",
+        "duration_medium",
+        "duration_long",
+        "easing_enter",
+        "easing_exit",
+        "distance_short",
+        "distance_medium",
+    ];
+
+    fn sorted_keys(value: &toml::Value) -> Vec<&str> {
+        let mut keys: Vec<&str> = value
+            .as_table()
+            .expect("token group must be a table")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    fn assert_keys(value: &toml::Value, expected: &[&str], label: &str) {
+        let mut expected = expected.to_vec();
+        expected.sort_unstable();
+        assert_eq!(sorted_keys(value), expected, "{label}");
+    }
+
+    fn assert_finite(label: &str, values: &[f32]) {
+        assert!(
+            values.iter().copied().all(f32::is_finite),
+            "{label} contains non-finite values: {values:?}"
+        );
+    }
+
+    fn text_style_values(style: TextStyle) -> [f32; 2] {
+        [style.size.0, style.line_height.0]
+    }
+
+    #[test]
+    fn color_roles_match_the_luciole_vocabulary() {
+        let mut names = ColorRoles::role_names().to_vec();
+        names.sort_unstable();
+        let mut expected = LUCIOLE_COLOR_ROLES.to_vec();
+        expected.sort_unstable();
+        assert_eq!(names, expected);
+
+        let value = toml::Value::try_from(ColorRoles::light()).unwrap();
+        assert_keys(&value, LUCIOLE_COLOR_ROLES, "color roles");
+    }
+
+    #[test]
+    fn token_groups_have_exact_expected_fields() {
+        let set = TokenSet::light();
+        let value = toml::Value::try_from(&set).unwrap();
+        let groups = value.as_table().unwrap();
+        assert_keys(
+            &value,
+            &[
+                "colors",
+                "elevation",
+                "motion",
+                "shape",
+                "spacing",
+                "typography",
+            ],
+            "token set",
+        );
+        assert_keys(&groups["typography"], TYPOGRAPHY_ROLES, "typography");
+        assert_keys(&groups["shape"], SHAPE_ROLES, "shape");
+        assert_keys(&groups["spacing"], SPACING_ROLES, "spacing");
+        assert_keys(&groups["elevation"], ELEVATION_ROLES, "elevation");
+        assert_keys(&groups["motion"], MOTION_ROLES, "motion");
+
+        let elevation = groups["elevation"].as_table().unwrap();
+        for level in ELEVATION_ROLES {
+            assert_keys(&elevation[*level], ELEVATION_FIELDS, level);
+        }
+    }
+
+    #[test]
+    fn bundled_numeric_tokens_are_finite() {
+        for (label, set) in [("light", TokenSet::light()), ("dark", TokenSet::dark())] {
+            let type_scale = &set.typography;
+            let typography: Vec<f32> = [
+                text_style_values(type_scale.display_large),
+                text_style_values(type_scale.display_medium),
+                text_style_values(type_scale.display_small),
+                text_style_values(type_scale.headline_large),
+                text_style_values(type_scale.headline_medium),
+                text_style_values(type_scale.headline_small),
+                text_style_values(type_scale.title_large),
+                text_style_values(type_scale.title_medium),
+                text_style_values(type_scale.title_small),
+                text_style_values(type_scale.body_large),
+                text_style_values(type_scale.body_medium),
+                text_style_values(type_scale.body_small),
+                text_style_values(type_scale.label_large),
+                text_style_values(type_scale.label_medium),
+                text_style_values(type_scale.label_small),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            assert_finite(&format!("{label} typography"), &typography);
+
+            let shape = set.shape;
+            assert_finite(
+                &format!("{label} shape"),
+                &[
+                    shape.none.0,
+                    shape.hairline.0,
+                    shape.extra_small.0,
+                    shape.small.0,
+                    shape.medium.0,
+                    shape.large.0,
+                    shape.extra_large.0,
+                    shape.full.0,
+                ],
+            );
+
+            let spacing = set.spacing;
+            assert_finite(
+                &format!("{label} spacing"),
+                &[
+                    spacing.none.0,
+                    spacing.xxs.0,
+                    spacing.xs.0,
+                    spacing.sm.0,
+                    spacing.md.0,
+                    spacing.lg.0,
+                    spacing.xl.0,
+                    spacing.xxl.0,
+                ],
+            );
+
+            let elevation = set.elevation;
+            for (level, values) in [
+                ("level0", elevation.level0),
+                ("level1", elevation.level1),
+                ("level2", elevation.level2),
+                ("level3", elevation.level3),
+                ("level4", elevation.level4),
+                ("level5", elevation.level5),
+            ] {
+                assert_finite(
+                    &format!("{label} elevation {level}"),
+                    &[
+                        values.offset_y.0,
+                        values.blur.0,
+                        values.spread.0,
+                        values.opacity,
+                    ],
+                );
+            }
+
+            let motion = set.motion;
+            assert_finite(
+                &format!("{label} motion"),
+                &[motion.distance_short.0, motion.distance_medium.0],
+            );
+            for duration in [
+                motion.duration_short,
+                motion.duration_medium,
+                motion.duration_long,
+            ] {
+                assert!(duration > 0, "{label} motion duration must be positive");
+            }
+
+            let metrics = set.metrics();
+            assert_finite(
+                &format!("{label} derived metrics"),
+                &[
+                    metrics.row_height.0,
+                    metrics.header_height.0,
+                    metrics.cell_padding_x.0,
+                    metrics.cell_padding_y.0,
+                    metrics.column_gap.0,
+                    metrics.border_width.0,
+                    metrics.flex_column_min_width.0,
+                    metrics.control_height.0,
+                    metrics.panel_padding.0,
+                    metrics.icon_size.0,
+                ],
+            );
+        }
+    }
 }

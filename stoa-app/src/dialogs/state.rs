@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -5,6 +6,27 @@ use std::path::{Path, PathBuf};
 use stoa_core::api::{
     Conflict, ConflictReason, ConflictResolution, CoreError, Operation, OperationState, Progress,
 };
+
+fn is_valid_name(name: &str) -> bool {
+    let name = name.trim();
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('\0')
+        && !name.chars().any(std::path::is_separator)
+}
+
+fn numbered_name(base: &str, index: usize) -> OsString {
+    match base.rfind('.') {
+        Some(position) if position > 0 => OsString::from(format!(
+            "{} ({}){}",
+            &base[..position],
+            index,
+            &base[position..]
+        )),
+        _ => OsString::from(format!("{} ({})", base, index)),
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ConflictAction {
@@ -85,10 +107,12 @@ impl ConflictChoiceState {
         if self.cancelled || !self.has_next() {
             return None;
         }
-        if self.action == ConflictAction::Rename
-            && self.rename_to.trim().is_empty()
-            && !self.apply_to_all
-        {
+        let typed = self.rename_to.trim();
+        if self.action == ConflictAction::Rename && !typed.is_empty() && !is_valid_name(typed) {
+            self.error = Some("Enter a valid name".to_owned());
+            return None;
+        }
+        if self.action == ConflictAction::Rename && typed.is_empty() && !self.apply_to_all {
             self.error = Some("Enter a new name".to_owned());
             return None;
         }
@@ -98,14 +122,25 @@ impl ConflictChoiceState {
             1
         };
         let end = self.cursor + count;
+        let renames = (self.action == ConflictAction::Rename)
+            .then(|| self.rename_targets(&self.conflicts[self.cursor..end]));
         let decisions = self.conflicts[self.cursor..end]
             .iter()
-            .map(|conflict| ConflictDecision {
-                path: conflict.path.clone(),
-                action: self.action,
-                rename_to: (self.action == ConflictAction::Rename)
-                    .then(|| self.rename_target(&conflict.path)),
-                apply_to_all: self.apply_to_all,
+            .enumerate()
+            .map(|(index, conflict)| {
+                let (action, rename_to) = match renames.as_ref() {
+                    Some(names) => match names[index].clone() {
+                        Some(name) => (self.action, Some(name)),
+                        None => (ConflictAction::Skip, None),
+                    },
+                    None => (self.action, None),
+                };
+                ConflictDecision {
+                    path: conflict.path.clone(),
+                    action,
+                    rename_to,
+                    apply_to_all: self.apply_to_all,
+                }
             })
             .collect();
         self.cursor = end;
@@ -119,14 +154,48 @@ impl ConflictChoiceState {
         self.error = None;
     }
 
-    fn rename_target(&self, path: &Path) -> OsString {
-        if self.apply_to_all && self.rename_to.trim().is_empty() {
-            let mut name = path.file_name().unwrap_or_default().to_os_string();
-            name.push(" (copy)");
-            name
-        } else {
-            OsString::from(self.rename_to.trim())
+    fn rename_targets(&self, conflicts: &[Conflict]) -> Vec<Option<OsString>> {
+        let typed = self.rename_to.trim();
+        if self.apply_to_all && typed.is_empty() {
+            return conflicts
+                .iter()
+                .map(|conflict| Self::copy_name(&conflict.path))
+                .collect();
         }
+        if !self.apply_to_all {
+            return conflicts
+                .first()
+                .map(|conflict| conflict.path.file_name().map(|_| OsString::from(typed)))
+                .into_iter()
+                .collect();
+        }
+        let mut taken: HashSet<PathBuf> = self
+            .conflicts
+            .iter()
+            .map(|conflict| conflict.path.clone())
+            .collect();
+        conflicts
+            .iter()
+            .map(|conflict| {
+                conflict.path.file_name()?;
+                let parent = conflict.path.parent().unwrap_or_else(|| Path::new(""));
+                let mut name = OsString::from(typed);
+                let mut candidate = parent.join(&name);
+                let mut suffix = 2;
+                while !taken.insert(candidate.clone()) {
+                    name = numbered_name(typed, suffix);
+                    candidate = parent.join(&name);
+                    suffix += 1;
+                }
+                Some(name)
+            })
+            .collect()
+    }
+
+    fn copy_name(path: &Path) -> Option<OsString> {
+        let mut name = path.file_name()?.to_os_string();
+        name.push(" (copy)");
+        Some(name)
     }
 }
 
@@ -290,15 +359,18 @@ impl InlineRenameState {
 
     fn edited_name(&self) -> Option<&str> {
         let name = self.value.trim();
-        if name.is_empty() || name.contains(std::path::MAIN_SEPARATOR) {
-            None
-        } else {
-            Some(name)
-        }
+        is_valid_name(name).then_some(name)
     }
 
     pub fn target(&self) -> Option<PathBuf> {
+        if self.cancelled {
+            return None;
+        }
         let name = self.edited_name()?;
+        if self.create {
+            return Some(self.original.with_file_name(OsString::from(name)));
+        }
+        self.original.file_name()?;
         if !self.is_changed() {
             return Some(self.original.clone());
         }
@@ -316,13 +388,17 @@ impl InlineRenameState {
                 return Err(self.error.clone().unwrap_or_default());
             }
         };
+        if !self.create && self.original.file_name().is_none() {
+            self.error = Some("Enter a valid name".to_owned());
+            return Err(self.error.clone().unwrap_or_default());
+        }
         let to = self.original.with_file_name(OsString::from(name));
         self.error = None;
         self.confirmed = true;
         if self.create {
             return Ok(RenameCommit::Create(to));
         }
-        if self.is_changed() {
+        if self.is_changed() && to != self.original {
             Ok(RenameCommit::Replacement {
                 from: self.original.clone(),
                 to,
@@ -343,6 +419,7 @@ impl InlineRenameState {
 
     pub fn cancel(&mut self) {
         self.cancelled = true;
+        self.confirmed = false;
         self.error = None;
     }
 }
@@ -543,6 +620,13 @@ mod tests {
         PathBuf::from(OsString::from_vec(b"a\xffb".to_vec()))
     }
 
+    fn conflict(path: &str) -> Conflict {
+        Conflict {
+            path: PathBuf::from(path),
+            reason: ConflictReason::Exists,
+        }
+    }
+
     #[test]
     fn unchanged_inline_rename_keeps_exact_name() {
         let original = non_utf8_path();
@@ -656,5 +740,136 @@ mod tests {
         state.set_value("Reports");
         let retry = state.commit().expect("retry commit");
         assert_eq!(retry.target(), Path::new("/parent/Reports"));
+    }
+
+    #[test]
+    fn inline_rename_rejects_special_and_separator_names() {
+        let original = PathBuf::from("/parent/file.txt");
+        for invalid in ["", "   ", ".", "..", "a/b", "a\0b"] {
+            let mut state = InlineRenameState::new(original.clone());
+            state.set_value(invalid);
+            assert!(state.commit().is_err(), "{invalid:?} should be rejected");
+            assert_eq!(state.error.as_deref(), Some("Enter a valid name"));
+            assert!(!state.confirmed);
+
+            state.set_value("good.txt");
+            assert!(state.commit().is_ok());
+        }
+    }
+
+    #[test]
+    fn inline_rename_refuses_paths_without_a_file_name() {
+        let mut root = InlineRenameState::new(PathBuf::from("/"));
+        root.set_value("new");
+        assert!(root.commit().is_err());
+
+        let mut empty = InlineRenameState::default();
+        empty.set_value("new");
+        assert!(empty.commit().is_err());
+    }
+
+    #[test]
+    fn whitespace_padded_original_name_is_not_a_duplicate_replacement() {
+        let original = PathBuf::from("/parent/file.txt");
+        let mut state = InlineRenameState::new(original.clone());
+        state.set_value("  file.txt  ");
+        let commit = state.commit().expect("commit");
+        assert!(matches!(&commit, RenameCommit::Unchanged(_)));
+        assert_eq!(commit.target(), original.as_path());
+    }
+
+    #[test]
+    fn cancel_after_commit_keeps_rename_resolved() {
+        let mut state = InlineRenameState::new(PathBuf::from("/parent/file.txt"));
+        state.set_value("next.txt");
+        assert!(state.commit().is_ok());
+        state.cancel();
+        assert!(state.commit().is_err());
+        assert!(state.target().is_none());
+        state.fail("late failure");
+        assert!(state.commit().is_err());
+    }
+
+    #[test]
+    fn conflict_state_rejects_invalid_typed_rename_names() {
+        for invalid in ["..", "a/b", "a\0b"] {
+            let mut state = ConflictChoiceState::new(vec![conflict("/dest/file.txt")]);
+            state.set_action(ConflictAction::Rename);
+            state.set_rename_to(invalid);
+            assert!(state.confirm().is_none(), "{invalid:?} should be rejected");
+            assert_eq!(state.error.as_deref(), Some("Enter a valid name"));
+        }
+    }
+
+    #[test]
+    fn conflict_state_apply_to_all_typed_rename_avoids_duplicate_paths() {
+        let mut state = ConflictChoiceState::new(vec![
+            conflict("/dest/a.txt"),
+            conflict("/dest/b.txt"),
+            conflict("/other/a.txt"),
+        ]);
+        state.set_action(ConflictAction::Rename);
+        state.set_apply_to_all(true);
+        state.set_rename_to("same.txt");
+        let decisions = state.confirm().expect("rename decisions");
+        let names: Vec<_> = decisions
+            .iter()
+            .map(|decision| decision.rename_to.clone().expect("name"))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                OsString::from("same.txt"),
+                OsString::from("same (2).txt"),
+                OsString::from("same.txt"),
+            ]
+        );
+    }
+
+    #[test]
+    fn conflict_rename_skips_root_and_empty_paths_but_keeps_non_utf8_bytes() {
+        let mut state = ConflictChoiceState::new(vec![
+            conflict("/"),
+            conflict(""),
+            Conflict {
+                path: non_utf8_path(),
+                reason: ConflictReason::Exists,
+            },
+        ]);
+        state.set_action(ConflictAction::Rename);
+        state.set_apply_to_all(true);
+        let decisions = state.confirm().expect("rename decisions");
+        assert_eq!(decisions.len(), 3);
+        for decision in &decisions[..2] {
+            assert_eq!(decision.action, ConflictAction::Skip);
+            assert_eq!(decision.rename_to, None);
+        }
+        let mut expected = OsString::from_vec(b"a\xffb".to_vec());
+        expected.push(" (copy)");
+        assert_eq!(decisions[2].action, ConflictAction::Rename);
+        assert_eq!(
+            decisions[2].rename_to.as_deref(),
+            Some(expected.as_os_str())
+        );
+    }
+
+    #[test]
+    fn conflict_rename_with_typed_name_skips_paths_without_a_file_name() {
+        let mut state = ConflictChoiceState::new(vec![conflict("/"), conflict("")]);
+        state.set_action(ConflictAction::Rename);
+        state.set_apply_to_all(true);
+        state.set_rename_to("safe.txt");
+        let decisions = state.confirm().expect("rename decisions");
+        assert_eq!(decisions.len(), 2);
+        assert!(decisions.iter().all(|decision| {
+            decision.action == ConflictAction::Skip && decision.rename_to.is_none()
+        }));
+
+        let mut single = ConflictChoiceState::new(vec![conflict("/")]);
+        single.set_action(ConflictAction::Rename);
+        single.set_rename_to("safe.txt");
+        let decisions = single.confirm().expect("rename decisions");
+        assert_eq!(decisions[0].action, ConflictAction::Skip);
+        assert_eq!(decisions[0].rename_to, None);
     }
 }

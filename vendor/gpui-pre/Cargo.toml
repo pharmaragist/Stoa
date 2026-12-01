@@ -80,7 +80,6 @@ test-support = [
     "collections/test-support",
     "http_client/test-support",
     "wayland",
-    "x11",
     "proptest",
     "dep:futures-concurrency",
     "dep:postage",
@@ -88,7 +87,6 @@ test-support = [
 ]
 wayland = []
 windows-manifest = ["dep:embed-resource"]
-x11 = ["scap?/x11"]
 
 [lib]
 name = "gpui"

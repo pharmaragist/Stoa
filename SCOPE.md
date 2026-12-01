@@ -56,10 +56,11 @@ Each item is done when its acceptance criteria hold.
 12. **Context menu.** Right-click offers the same actions as the keyboard map, with shortcuts shown.
 13. **Status bar.** Selection count, selection size, and free space.
 14. **Errors.** Every failed operation reports what failed and why. No silent failure.
+15. **View mode.** A persisted List/Grid toggle. Grid tiles remain virtualized and use fixed token-derived sizes.
 
 ## Out of v0.1
 
-Tabs, split panes, grid view, preview panel, properties, folder colors, thumbnails, batch rename, activity panel beyond a basic progress indicator, drag and drop, saved searches, archives, D-Bus and KDE integration, springs and motion, remote filesystems, plugins.
+Tabs, split panes, preview panel, properties, folder colors, thumbnails, batch rename, activity panel beyond a basic progress indicator, drag and drop, saved searches, archives, D-Bus and KDE integration, springs and motion, remote filesystems, plugins.
 
 Explicit non-goals: accessibility pass for now, seed-color picker, built-in editor, sync, telemetry, auto-update.
 
@@ -98,7 +99,7 @@ Built in M1, before any UI exists.
 | M2 Keyboard shell | List view, navigation, selection, filter, and the key contexts working end to end on real directories. |
 | M3 Theme and keymap | M3 token theme with light and dark, hot reload for tokens and keymap, conflict detection. |
 | M4 Dependable ops | Conflict dialog, progress and cancel, trash, undo, external change refresh. This is v0.1. |
-| M5 Layout | Tabs, split panes, persisted layout, grid view. |
+| M5 Layout | Tabs, split panes, persisted layout. |
 | M6 Panels | Preview and properties sharing the right dock slot, thumbnails, folder colors. |
 | Later | Batch rename, drag and drop, D-Bus and KDE integration, archives. |
 

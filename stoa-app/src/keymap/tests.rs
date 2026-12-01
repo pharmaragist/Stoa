@@ -3,7 +3,9 @@ use std::fs;
 use super::Keymap;
 use super::KeymapContext;
 use super::KeymapError;
-use super::RELOAD_POLL_INTERVAL;
+use super::RELOAD_DEBOUNCE;
+use super::UNBIND_ACTION;
+use super::canonical_action_name;
 use super::write_default_user_keymap;
 use crate::actions;
 
@@ -41,6 +43,14 @@ fn defaults_parse_without_conflicts() {
     assert_eq!(
         keymap.shortcut_label("stoa::Open", KeymapContext::List),
         Some("Enter".into())
+    );
+    assert_eq!(
+        keymap.shortcut_label("stoa::ViewAsList", KeymapContext::Global),
+        Some("Ctrl+1".into())
+    );
+    assert_eq!(
+        keymap.shortcut_label("stoa::ViewAsGrid", KeymapContext::Global),
+        Some("Ctrl+2".into())
     );
 }
 
@@ -201,6 +211,173 @@ fn action_names_are_canonical() {
 }
 
 #[test]
-fn reload_poll_fits_hot_reload_budget() {
-    assert!(RELOAD_POLL_INTERVAL <= std::time::Duration::from_millis(100));
+fn reload_debounce_fits_hot_reload_budget() {
+    assert!(RELOAD_DEBOUNCE <= std::time::Duration::from_millis(100));
+}
+
+#[test]
+fn malformed_toml_is_rejected() {
+    for source in [
+        "this = [not valid",
+        "version = \"one\"\n",
+        "[global]\n\"ctrl-c\" = 7\n",
+        "[unknown]\n\"ctrl-c\" = \"stoa::Copy\"\n",
+    ] {
+        assert!(
+            matches!(
+                Keymap::from_toml(source).unwrap_err(),
+                KeymapError::Parse(_)
+            ),
+            "expected parse error for {source:?}"
+        );
+    }
+}
+
+#[test]
+fn unreadable_user_file_is_reported() {
+    let directory = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        Keymap::load(directory.path()),
+        Err(KeymapError::Read { .. })
+    ));
+}
+
+#[test]
+fn canonical_names_resolve_to_stoa_actions() {
+    for name in actions::ACTION_NAMES {
+        assert_eq!(canonical_action_name(name), Some((*name).into()));
+        let bare = name.strip_prefix("stoa::").unwrap();
+        assert_eq!(canonical_action_name(bare), Some((*name).into()));
+    }
+    assert_eq!(canonical_action_name("  COPY  "), Some("stoa::Copy".into()));
+    assert!(canonical_action_name("GoParent").is_none());
+    assert!(canonical_action_name("nav::GoBack").is_none());
+    assert!(canonical_action_name("filter::BeginFilter").is_none());
+    for unbind in ["unbind", "noaction", UNBIND_ACTION, "stoa::NoAction"] {
+        assert_eq!(canonical_action_name(unbind), Some(UNBIND_ACTION.into()));
+    }
+    assert!(canonical_action_name("Missing").is_none());
+}
+
+#[test]
+fn bindings_are_stored_as_canonical_actions() {
+    let keymap = Keymap::from_toml("[global]\n\"f5\" = \"stoa::StartFilter\"\n").unwrap();
+    let binding = keymap
+        .bindings()
+        .find(|binding| binding.key.as_ref() == "f5")
+        .unwrap();
+    assert_eq!(binding.action.as_ref(), "stoa::StartFilter");
+    assert_eq!(binding.canonical_action().as_ref(), "stoa::StartFilter");
+    assert!(binding.gpu_action().is_ok());
+    assert_eq!(
+        keymap
+            .action_for_key("f5", KeymapContext::Global)
+            .as_deref(),
+        Some("stoa::StartFilter")
+    );
+}
+
+#[test]
+fn non_overlapping_contexts_can_share_a_key() {
+    let keymap = Keymap::from_toml(
+        r#"
+version = 1
+[list]
+"enter" = "stoa::Open"
+[search]
+"enter" = "stoa::ApplyFilter"
+"#,
+    )
+    .unwrap();
+    assert_eq!(keymap.bindings().len(), 2);
+    assert_eq!(
+        keymap
+            .action_for_key("enter", KeymapContext::List)
+            .as_deref(),
+        Some("stoa::Open")
+    );
+    assert_eq!(
+        keymap
+            .action_for_key("enter", KeymapContext::Search)
+            .as_deref(),
+        Some("stoa::ApplyFilter")
+    );
+    assert_eq!(KeymapContext::parse("list"), Some(KeymapContext::List));
+    assert_eq!(KeymapContext::parse("unknown"), None);
+}
+
+#[test]
+fn lookups_and_labels_are_context_scoped() {
+    let keymap = Keymap::defaults();
+    assert_eq!(
+        keymap.action_for_key("j", KeymapContext::List).as_deref(),
+        Some("stoa::MoveDown")
+    );
+    assert_eq!(keymap.action_for_key("j", KeymapContext::Search), None);
+    assert_eq!(
+        keymap
+            .action_for_key("ctrl-c", KeymapContext::Search)
+            .as_deref(),
+        Some("stoa::Copy")
+    );
+    assert_eq!(keymap.action_for_key("enter", KeymapContext::Global), None);
+    assert_eq!(
+        keymap.shortcut_label("stoa::Open", KeymapContext::Dialog),
+        None
+    );
+    assert_eq!(
+        keymap.shortcut_label("stoa::ApplyFilter", KeymapContext::List),
+        None
+    );
+    assert_eq!(
+        keymap.shortcut_label("stoa::ApplyFilter", KeymapContext::Search),
+        Some("Enter".into())
+    );
+    assert_eq!(
+        keymap.shortcut_label("stoa::Confirm", KeymapContext::Dialog),
+        Some("Enter".into())
+    );
+    assert_eq!(
+        keymap.shortcut_label("stoa::Copy", KeymapContext::Search),
+        Some("Ctrl+C".into())
+    );
+}
+
+#[test]
+fn user_overrides_are_context_scoped() {
+    let defaults = Keymap::defaults();
+
+    let global = Keymap::from_toml("[global]\n\"l\" = \"stoa::Copy\"\n").unwrap();
+    let effective = Keymap::merged(&defaults, &global);
+    let copy_in_list = effective.shortcut_labels("stoa::Copy", KeymapContext::List);
+    assert!(copy_in_list.iter().any(|label| label.as_ref() == "L"));
+    let open_in_list = effective.shortcut_labels("stoa::Open", KeymapContext::List);
+    assert!(!open_in_list.iter().any(|label| label.as_ref() == "L"));
+    assert!(open_in_list.iter().any(|label| label.as_ref() == "Enter"));
+
+    let list = Keymap::from_toml("[list]\n\"f5\" = \"stoa::Copy\"\n").unwrap();
+    let effective = Keymap::merged(&defaults, &list);
+    assert!(
+        effective
+            .shortcut_labels("stoa::Copy", KeymapContext::List)
+            .iter()
+            .any(|label| label.as_ref() == "F5")
+    );
+    assert!(
+        !effective
+            .shortcut_labels("stoa::Copy", KeymapContext::Search)
+            .iter()
+            .any(|label| label.as_ref() == "F5")
+    );
+    assert_eq!(effective.binding_for_key("f5", KeymapContext::Search), None);
+
+    for unbind in ["noaction", UNBIND_ACTION] {
+        let user = Keymap::from_toml(&format!("[global]\n\"ctrl-c\" = \"{unbind}\"\n")).unwrap();
+        let effective = Keymap::merged(&defaults, &user);
+        assert_eq!(
+            effective.action_for_key("ctrl-c", KeymapContext::Global),
+            None
+        );
+        assert!(!effective.bindings().any(|b| b.key.as_ref() == "ctrl-c"));
+    }
 }

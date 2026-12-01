@@ -9,21 +9,28 @@ mod tests;
 
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::MutexGuard;
 
 use stoa_core::api::ProgressSink;
+
+fn poison_safe_lock<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
+    state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 pub use crate::actions::{
     ApplyToAll, Cancel, CancelOperation as CancelOperationAction, Confirm, OverwriteConflict,
     Rename, RenameConflict, SkipConflict,
 };
 pub use cancel::{CancelOperation, CancelRegistry, NoopCancel, OperationId};
-pub use operations::{ApplyOutcome, OperationRunner, progress_sink};
+pub use operations::{ApplyOutcome, OperationRunner, progress_sink, progress_sink_with};
 pub use state::{
     ConflictAction, ConflictDecision, DeleteRequest, InlineRenameState, OperationFailure,
     ProgressState, delete_request,
 };
 pub use views::{
-    InlineRenameView, ProgressPanel, open_conflict_dialog, open_delete_confirmation,
+    NameDialog, NameDialogToken, ProgressPanel, open_conflict_dialog, open_delete_confirmation,
     open_error_dialog,
 };
 
@@ -33,6 +40,7 @@ pub const DIALOG_CONTEXT: &str = "dialog";
 pub struct DialogState {
     progress: Arc<Mutex<ProgressState>>,
     canceller: Arc<CancelRegistry>,
+    active: Arc<Mutex<Option<OperationId>>>,
 }
 
 impl DialogState {
@@ -49,12 +57,14 @@ impl DialogState {
     }
 
     pub fn snapshot(&self) -> ProgressState {
-        self.progress.lock().unwrap().clone()
+        poison_safe_lock(&self.progress).clone()
     }
 
     pub fn begin(&self, id: OperationId, total: u64) {
-        *self.progress.lock().unwrap() = ProgressState::new(total);
+        let mut active = poison_safe_lock(&self.active);
+        *poison_safe_lock(&self.progress) = ProgressState::new(total);
         let _ = self.canceller.handle(id);
+        *active = Some(id);
     }
 
     pub fn progress_sink(&self) -> ProgressSink {
@@ -68,7 +78,7 @@ impl DialogState {
     pub fn request_cancel(&self, id: OperationId) -> bool {
         let requested = self.canceller.request(id);
         if requested {
-            self.progress.lock().unwrap().cancel();
+            poison_safe_lock(&self.progress).cancel();
         }
         requested
     }
@@ -78,16 +88,21 @@ impl DialogState {
     }
 
     pub fn complete(&self, id: OperationId) -> bool {
-        let finished = self.progress.lock().unwrap().is_terminal();
-        if finished {
-            self.canceller.clear(id)
-        } else {
-            false
+        let mut active = poison_safe_lock(&self.active);
+        if *active != Some(id) {
+            return false;
         }
+        if !poison_safe_lock(&self.progress).is_terminal() {
+            return false;
+        }
+        self.canceller.finish(id);
+        let completed = self.canceller.clear(id);
+        *active = None;
+        completed
     }
 
     pub fn fail(&self, failure: OperationFailure) {
-        self.progress.lock().unwrap().fail(failure);
+        poison_safe_lock(&self.progress).fail(failure);
     }
 }
 

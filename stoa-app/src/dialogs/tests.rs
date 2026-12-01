@@ -1,4 +1,5 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -14,8 +15,8 @@ use crate::dialogs::cancel::{
 };
 use crate::dialogs::operations::{ApplyOutcome, OperationRunner, progress_sink, resolve_plan};
 use crate::dialogs::state::{
-    ConflictAction, ConflictChoiceState, ConflictDecision, DeleteConfirmation, ProgressState,
-    delete_request, operation_path,
+    ConflictAction, ConflictChoiceState, ConflictDecision, DeleteConfirmation, InlineRenameState,
+    ProgressState, delete_request, operation_path,
 };
 
 fn conflict(path: &str) -> Conflict {
@@ -34,6 +35,21 @@ fn entry(path: &str) -> Entry {
             .unwrap_or_default(),
         path: PathBuf::from(path),
         kind: EntryKind::File,
+        size: 0,
+        modified: 0,
+    }
+}
+
+fn exact_path(bytes: &[u8]) -> PathBuf {
+    PathBuf::from(OsString::from_vec(bytes.to_vec()))
+}
+
+fn directory(path: &Path) -> Entry {
+    Entry {
+        id: 0,
+        name: path.file_name().map(OsString::from).unwrap_or_default(),
+        path: path.to_path_buf(),
+        kind: EntryKind::Directory,
         size: 0,
         modified: 0,
     }
@@ -374,27 +390,22 @@ fn apply_with_decisions_passes_resolution_and_cancel_handle() {
 }
 
 #[test]
-fn rename_collision_is_reported_by_the_backend() {
+fn rename_collision_is_reported_by_background_planning() {
     let backend = Arc::new(stoa_core::fake::FakeBackend::new());
     backend.seed(vec![entry("/source/a"), entry("/dest/a")]);
     let runner = OperationRunner::with_backend(backend);
-    let failure = runner
-        .check_rename(
-            std::path::Path::new("/source/a"),
-            std::path::Path::new("/dest/a"),
-        )
-        .expect_err("collision");
-    assert!(
-        failure.to_string().contains("already exists") || failure.to_string().contains("conflict")
-    );
-    assert!(
-        runner
-            .check_rename(
-                std::path::Path::new("/source/a"),
-                std::path::Path::new("/dest/free")
-            )
-            .is_ok()
-    );
+    let from = Path::new("/source/a");
+    let taken = Path::new("/dest/a");
+    assert!(runner.check_rename(from, taken).is_ok());
+    assert!(runner.check_rename(from, Path::new("/dest/free")).is_ok());
+
+    let plan = runner
+        .plan(&Operation::Rename {
+            from: from.to_path_buf(),
+            to: taken.to_path_buf(),
+        })
+        .expect("plan");
+    assert!(plan.conflicts.iter().any(|conflict| conflict.path == taken));
 }
 
 #[test]
@@ -405,13 +416,137 @@ fn create_collision_is_reported_by_planning_only() {
     backend.seed(vec![entry(taken.to_str().expect("UTF-8 path"))]);
     let runner = OperationRunner::with_backend(backend);
 
-    let failure = runner.check_create(&taken).expect_err("collision");
-    assert!(
-        failure.to_string().contains("already exists") || failure.to_string().contains("conflict")
-    );
+    assert!(runner.check_create(&taken).is_ok());
+    let plan = runner
+        .plan(&Operation::CreateFolder {
+            path: taken.clone(),
+        })
+        .expect("plan");
+    assert!(plan.conflicts.iter().any(|conflict| conflict.path == taken));
 
     let free = directory.path().join("Free");
     assert!(runner.check_create(&free).is_ok());
+}
+
+#[test]
+fn name_dialog_rename_commit_keeps_the_exact_source_and_parent() {
+    let source = exact_path(b"/parent\xff/old.txt");
+
+    let mut unchanged = InlineRenameState::new(source.clone());
+    let commit = unchanged.commit().expect("unchanged commit");
+    assert_eq!(commit.target(), source.as_path());
+    assert_eq!(commit.operation(), None);
+
+    let mut renamed = InlineRenameState::new(source.clone());
+    renamed.set_value("new.txt");
+    let commit = renamed.commit().expect("typed commit");
+    let target = exact_path(b"/parent\xff/new.txt");
+    assert_eq!(commit.target(), target.as_path());
+    assert_eq!(
+        commit.operation(),
+        Some(Operation::Rename {
+            from: source,
+            to: target,
+        })
+    );
+}
+
+#[test]
+fn name_dialog_create_commit_and_planning_use_the_exact_path() {
+    let parent = exact_path(b"/parent\xff");
+    let mut state = InlineRenameState::new_create(parent.clone());
+    let commit = state.commit().expect("create commit");
+    let target = exact_path(b"/parent\xff/New folder");
+    assert_eq!(commit.target(), target.as_path());
+    assert_eq!(
+        commit.operation(),
+        Some(Operation::CreateFolder {
+            path: target.clone(),
+        })
+    );
+
+    let backend = Arc::new(stoa_core::fake::FakeBackend::new());
+    let runner = OperationRunner::with_backend(backend.clone());
+    assert!(runner.check_create(&target).is_ok());
+    backend.seed(vec![directory(&target)]);
+    let plan = runner
+        .plan(&Operation::CreateFolder {
+            path: target.clone(),
+        })
+        .expect("plan");
+    assert!(
+        plan.conflicts
+            .iter()
+            .any(|conflict| conflict.path == target)
+    );
+
+    // A lossy stand-in must not be mistaken for the real target: planning
+    // receives the exact path produced by the dialog.
+    let lossy = PathBuf::from("/parent\u{fffd}/New folder");
+    assert!(runner.check_create(&lossy).is_ok());
+    let lossy_plan = runner
+        .plan(&Operation::CreateFolder { path: lossy })
+        .expect("plan");
+    assert!(lossy_plan.conflicts.is_empty());
+}
+
+#[test]
+fn name_dialog_rename_validation_checks_the_exact_target() {
+    let source = exact_path(b"/source\xff/item.txt");
+    let taken = exact_path(b"/source\xff/taken.txt");
+    let backend = Arc::new(stoa_core::fake::FakeBackend::new());
+    backend.seed(vec![directory(&source)]);
+    let runner = OperationRunner::with_backend(backend.clone());
+
+    let lossy_free = Path::new("/source\u{fffd}/free.txt");
+    assert!(runner.check_rename(&source, lossy_free).is_ok());
+
+    backend.seed(vec![directory(&taken)]);
+    let plan = runner
+        .plan(&Operation::Rename {
+            from: source.clone(),
+            to: taken.clone(),
+        })
+        .expect("plan");
+    assert!(plan.conflicts.iter().any(|conflict| conflict.path == taken));
+    assert!(runner.check_rename(&source, lossy_free).is_ok());
+}
+
+#[test]
+fn name_dialog_cancelled_commit_produces_no_operation() {
+    let parent = exact_path(b"/parent\xff");
+    let mut state = InlineRenameState::new_create(parent);
+    state.set_value("Should not be created");
+    state.cancel();
+
+    let operation = state.commit().ok().and_then(|commit| commit.operation());
+    assert!(operation.is_none());
+    assert!(state.target().is_none());
+    assert_eq!(state.original_name(), OsStr::new("New folder"));
+    assert!(state.commit().is_err());
+}
+
+#[test]
+fn name_dialog_validation_failure_can_be_retried_with_a_free_exact_path() {
+    let parent = PathBuf::from("/parent");
+    let mut state = InlineRenameState::new_create(parent.clone());
+    let first = state.commit().expect("first commit");
+    let taken = first.target().to_path_buf();
+
+    let backend = Arc::new(stoa_core::fake::FakeBackend::new());
+    backend.seed(vec![directory(&taken)]);
+    let runner = OperationRunner::with_backend(backend);
+    assert!(runner.check_create(&taken).is_ok());
+    let plan = runner
+        .plan(&Operation::CreateFolder { path: taken })
+        .expect("plan");
+    assert!(!plan.conflicts.is_empty());
+
+    state.fail("conflict: Exists");
+    state.set_value("Free");
+    let retry = state.commit().expect("retry commit");
+    assert_eq!(retry.target(), Path::new("/parent/Free"));
+    assert!(runner.check_create(retry.target()).is_ok());
 }
 
 #[test]

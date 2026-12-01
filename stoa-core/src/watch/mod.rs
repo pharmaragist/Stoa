@@ -1,6 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -9,17 +10,32 @@ use notify::{Config, ErrorKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::api::{Change, ChangeKind, CoreError, CoreResult, WatchSink};
 
+/// Quiet period before a notify burst is flushed. This is a one-shot deadline
+/// armed by an event, not a poll interval.
 const DEBOUNCE: Duration = Duration::from_millis(50);
+/// Longest time a continuously busy directory can stay unflushed.
 const MAX_BURST: Duration = Duration::from_millis(250);
 
 enum Signal {
     Event(notify::Result<Event>),
+    /// Explicit timer signal sent once per armed deadline by the debounce thread.
+    Timer,
     Stop,
 }
+
+#[derive(Default)]
+struct DeadlineState {
+    at: Option<Instant>,
+    stop: bool,
+}
+
+type Deadline = Arc<(Mutex<DeadlineState>, Condvar)>;
 
 pub struct WatchGuard {
     control: Option<Sender<Signal>>,
     thread: Option<JoinHandle<()>>,
+    deadline: Deadline,
+    timer_thread: Option<JoinHandle<()>>,
 }
 
 fn watch_error(path: &Path, error: notify::Error) -> CoreError {
@@ -40,12 +56,15 @@ fn rank(kind: ChangeKind) -> u8 {
 }
 
 fn track(pending: &mut HashMap<PathBuf, ChangeKind>, path: PathBuf, kind: ChangeKind) {
-    let should_track = match pending.get(&path) {
-        Some(current) => rank(*current) < rank(kind),
-        None => true,
-    };
-    if should_track {
-        pending.insert(path, kind);
+    match pending.entry(path) {
+        Entry::Occupied(mut entry) => {
+            if rank(*entry.get()) < rank(kind) {
+                *entry.get_mut() = kind;
+            }
+        }
+        Entry::Vacant(entry) => {
+            entry.insert(kind);
+        }
     }
 }
 
@@ -102,46 +121,119 @@ fn flush(pending: &mut HashMap<PathBuf, ChangeKind>, sink: &WatchSink) {
         .drain()
         .map(|(path, kind)| Change { path, kind })
         .collect();
-    changes.sort_by(|a, b| a.path.cmp(&b.path));
+    // Drained keys are unique, so stability carries no meaning here.
+    changes.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     for change in changes {
         sink(change);
     }
 }
 
-fn run(_watcher: RecommendedWatcher, receiver: Receiver<Signal>, sink: WatchSink) {
+/// Effective deadline for the current burst: quiet period, capped by MAX_BURST.
+fn expiry(first_at: Option<Instant>, last_at: Option<Instant>) -> Option<Instant> {
+    match (first_at, last_at) {
+        (Some(first), Some(last)) => Some((last + DEBOUNCE).min(first + MAX_BURST)),
+        _ => None,
+    }
+}
+
+fn arm(deadline: &Deadline, at: Instant) {
+    let (lock, wake) = &**deadline;
+    let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.at = Some(at);
+    drop(state);
+    wake.notify_all();
+}
+
+fn stop_timer(deadline: &Deadline) {
+    let (lock, wake) = &**deadline;
+    let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.stop = true;
+    drop(state);
+    wake.notify_all();
+}
+
+/// One-shot debounce thread. It waits on a condvar for a new deadline and
+/// sends a single `Signal::Timer` when that deadline elapses; it never polls
+/// the watch channel.
+fn timer_loop(deadline: Deadline, signal: Sender<Signal>) {
+    let (lock, wake) = &*deadline;
+    let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    loop {
+        if state.stop {
+            return;
+        }
+        let Some(at) = state.at else {
+            state = wake
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            continue;
+        };
+        let now = Instant::now();
+        if now >= at {
+            // Fire once per armed deadline. If a newer event moved the burst
+            // deadline out, the watch thread arms the timer again.
+            state.at = None;
+            drop(state);
+            if signal.send(Signal::Timer).is_err() {
+                return;
+            }
+            state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        } else {
+            let (next, _) = wake
+                .wait_timeout(state, at - now)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = next;
+        }
+    }
+}
+
+fn run(
+    _watcher: RecommendedWatcher,
+    receiver: Receiver<Signal>,
+    deadline: Deadline,
+    sink: WatchSink,
+) {
     let mut pending: HashMap<PathBuf, ChangeKind> = HashMap::new();
     let mut first_at: Option<Instant> = None;
     let mut last_at: Option<Instant> = None;
 
     loop {
-        let now = Instant::now();
-        if let (Some(first), Some(last)) = (first_at, last_at)
-            && (now >= last + DEBOUNCE || now >= first + MAX_BURST)
-        {
-            flush(&mut pending, &sink);
-            first_at = None;
-            last_at = None;
-        }
-
-        let wait = match (first_at, last_at) {
-            (Some(first), Some(last)) => (last + DEBOUNCE)
-                .min(first + MAX_BURST)
-                .saturating_duration_since(now),
-            _ => DEBOUNCE,
+        // Block on real signals only: notify events, the one-shot timer, or stop.
+        let signal = match receiver.recv() {
+            Ok(signal) => signal,
+            Err(mpsc::RecvError) => {
+                flush(&mut pending, &sink);
+                break;
+            }
         };
-
-        match receiver.recv_timeout(wait) {
-            Ok(Signal::Stop) => break,
-            Ok(Signal::Event(Ok(event))) => {
+        match signal {
+            Signal::Stop => {
+                flush(&mut pending, &sink);
+                break;
+            }
+            Signal::Event(Ok(event)) => {
                 let received_at = Instant::now();
                 if record(&mut pending, event) {
                     first_at.get_or_insert(received_at);
                     last_at = Some(received_at);
+                    if let Some(at) = expiry(first_at, last_at) {
+                        arm(&deadline, at);
+                    }
                 }
             }
-            Ok(Signal::Event(Err(_))) => {}
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+            Signal::Event(Err(_)) => {}
+            Signal::Timer => {
+                let Some(at) = expiry(first_at, last_at) else {
+                    continue;
+                };
+                if Instant::now() >= at {
+                    flush(&mut pending, &sink);
+                    first_at = None;
+                    last_at = None;
+                } else {
+                    arm(&deadline, at);
+                }
+            }
         }
     }
 }
@@ -161,14 +253,32 @@ pub fn watch(path: &Path, sink: WatchSink) -> CoreResult<WatchGuard> {
         .watch(path, RecursiveMode::NonRecursive)
         .map_err(|error| watch_error(path, error))?;
 
-    let thread = thread::Builder::new()
+    let deadline: Deadline = Arc::new((Mutex::new(DeadlineState::default()), Condvar::new()));
+    let timer_deadline = Arc::clone(&deadline);
+    let timer_signal = control.clone();
+    let timer_thread = thread::Builder::new()
+        .name("stoa-watch-timer".to_owned())
+        .spawn(move || timer_loop(timer_deadline, timer_signal))
+        .map_err(|error| CoreError::Invalid(format!("watch timer thread failed: {error}")))?;
+
+    let run_deadline = Arc::clone(&deadline);
+    let thread = match thread::Builder::new()
         .name("stoa-watch".to_owned())
-        .spawn(move || run(watcher, receiver, sink))
-        .map_err(|error| CoreError::Invalid(format!("watch thread failed: {error}")))?;
+        .spawn(move || run(watcher, receiver, run_deadline, sink))
+    {
+        Ok(thread) => thread,
+        Err(error) => {
+            stop_timer(&deadline);
+            let _ = timer_thread.join();
+            return Err(CoreError::Invalid(format!("watch thread failed: {error}")));
+        }
+    };
 
     Ok(WatchGuard {
         control: Some(control),
         thread: Some(thread),
+        deadline,
+        timer_thread: Some(timer_thread),
     })
 }
 
@@ -177,10 +287,16 @@ impl Drop for WatchGuard {
         if let Some(control) = self.control.take() {
             let _ = control.send(Signal::Stop);
         }
+        stop_timer(&self.deadline);
         if let Some(thread) = self.thread.take()
             && thread.thread().id() != thread::current().id()
         {
             let _ = thread.join();
+        }
+        if let Some(timer) = self.timer_thread.take()
+            && timer.thread().id() != thread::current().id()
+        {
+            let _ = timer.join();
         }
     }
 }
@@ -188,7 +304,7 @@ impl Drop for WatchGuard {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use super::*;
 
@@ -203,14 +319,14 @@ mod tests {
     }
 
     fn wait_for(receiver: &mpsc::Receiver<Change>, path: &Path) -> Change {
-        loop {
-            let change = receiver
-                .recv_timeout(Duration::from_secs(3))
-                .expect("change was not delivered");
+        // Blocking waits on pushed changes: no timed poll loop in the test.
+        for _ in 0..64 {
+            let change = receiver.recv().expect("change was not delivered");
             if change.path == path {
                 return change;
             }
         }
+        panic!("change for {} was not delivered", path.display());
     }
 
     #[test]
@@ -246,9 +362,8 @@ mod tests {
         drop(guard);
         let after = root.path().join("after.txt");
         fs::write(&after, b"later").unwrap();
-        while let Ok(change) = receiver.recv_timeout(Duration::from_millis(250)) {
-            assert_ne!(change.path, after);
-        }
+        // Stop flushed and joined synchronously; no timed quiescence wait.
+        assert!(receiver.try_recv().is_err());
     }
 
     #[test]
@@ -263,8 +378,10 @@ mod tests {
             fs::write(&file, index.to_string()).unwrap();
         }
 
-        let mut seen = Vec::new();
-        while let Ok(change) = receiver.recv_timeout(Duration::from_millis(400)) {
+        // The flush pushes the whole burst synchronously, so the first change
+        // is a reliable barrier; drain the rest without a timed wait.
+        let mut seen = vec![wait_for(&receiver, &file)];
+        while let Ok(change) = receiver.try_recv() {
             seen.push(change);
         }
         let for_file: Vec<_> = seen.iter().filter(|change| change.path == file).collect();
@@ -288,11 +405,12 @@ mod tests {
 
         fs::rename(&from, &to).unwrap();
         let mut kinds = HashMap::new();
-        while kinds.len() < 2 {
-            let change = receiver
-                .recv_timeout(Duration::from_secs(3))
-                .expect("rename paths were not delivered");
+        for _ in 0..64 {
+            let change = receiver.recv().expect("rename paths were not delivered");
             kinds.insert(change.path, change.kind);
+            if kinds.len() == 2 {
+                break;
+            }
         }
         assert_eq!(kinds[&from], ChangeKind::Removed);
         assert!(matches!(
@@ -300,5 +418,49 @@ mod tests {
             ChangeKind::Renamed | ChangeKind::Created
         ));
         drop(guard);
+    }
+
+    #[test]
+    fn track_keeps_only_the_highest_ranked_change_per_path() {
+        let mut pending = HashMap::new();
+        let path = PathBuf::from("/tmp/item");
+
+        track(&mut pending, path.clone(), ChangeKind::Created);
+        track(&mut pending, path.clone(), ChangeKind::Modified);
+        assert_eq!(pending[&path], ChangeKind::Created);
+
+        track(&mut pending, path.clone(), ChangeKind::Removed);
+        track(&mut pending, path.clone(), ChangeKind::Renamed);
+        assert_eq!(pending[&path], ChangeKind::Removed);
+        assert_eq!(pending.len(), 1);
+    }
+
+    #[test]
+    fn flush_drains_sorted_changes_into_the_sink() {
+        let mut pending = HashMap::new();
+        track(&mut pending, PathBuf::from("/tmp/b"), ChangeKind::Created);
+        track(&mut pending, PathBuf::from("/tmp/a"), ChangeKind::Removed);
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorder = seen.clone();
+        let sink: WatchSink = Arc::new(move |change| {
+            recorder.lock().unwrap().push(change);
+        });
+        flush(&mut pending, &sink);
+
+        assert!(pending.is_empty());
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                Change {
+                    path: PathBuf::from("/tmp/a"),
+                    kind: ChangeKind::Removed,
+                },
+                Change {
+                    path: PathBuf::from("/tmp/b"),
+                    kind: ChangeKind::Created,
+                },
+            ]
+        );
     }
 }

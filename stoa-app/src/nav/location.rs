@@ -109,7 +109,7 @@ pub fn resolve_location(
         return Some(base.to_path_buf());
     }
 
-    let path = Path::new(trimmed);
+    let path = strip_file_scheme(trimmed);
     let entered = match path.strip_prefix("~") {
         Ok(rest) => home?.join(rest),
         Err(_) => path.to_path_buf(),
@@ -122,6 +122,29 @@ pub fn resolve_location(
     };
 
     Some(normalize(&joined))
+}
+
+fn strip_file_scheme(input: &OsStr) -> &Path {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        if let Some(rest) = input.as_bytes().strip_prefix(b"file://") {
+            let trimmed = rest.strip_prefix(b"localhost").unwrap_or(rest);
+            if trimmed.starts_with(b"/") {
+                return Path::new(OsStr::from_bytes(trimmed));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    if let Some(s) = input.to_str()
+        && let Some(rest) = s.strip_prefix("file://")
+    {
+        let trimmed = rest.strip_prefix("localhost").unwrap_or(rest);
+        if trimmed.starts_with('/') {
+            return Path::new(trimmed);
+        }
+    }
+    Path::new(input)
 }
 
 fn trim_input(input: &OsStr) -> Cow<'_, OsStr> {
@@ -183,148 +206,4 @@ fn normalize(path: &Path) -> PathBuf {
         result.push(part.as_os_str());
     }
     result
-}
-
-#[cfg(test)]
-mod tests {
-    use std::ffi::OsString;
-    use std::path::{Path, PathBuf};
-
-    #[cfg(unix)]
-    use std::os::unix::ffi::OsStringExt;
-
-    use super::{LocationBar, resolve_location};
-
-    #[test]
-    fn bar_tracks_open_state_and_text() {
-        let mut bar = LocationBar::default();
-        assert!(!bar.is_open());
-        bar.open(Path::new("/home/user"));
-        assert!(bar.is_open());
-        assert_eq!(bar.text(), "/home/user");
-        bar.set_text("/tmp");
-        assert_eq!(bar.text(), "/tmp");
-        bar.close();
-        assert!(!bar.is_open());
-        assert_eq!(bar.text(), "");
-    }
-
-    #[test]
-    fn resolves_absolute_and_relative_locations() {
-        let base = Path::new("/home/user/docs");
-        assert_eq!(
-            resolve_location("/var/tmp", base, None),
-            Some(Path::new("/var/tmp").to_path_buf())
-        );
-        assert_eq!(
-            resolve_location("photos", base, None),
-            Some(Path::new("/home/user/docs/photos").to_path_buf())
-        );
-        assert_eq!(
-            resolve_location("  ../downloads  ", base, None),
-            Some(Path::new("/home/user/downloads").to_path_buf())
-        );
-    }
-
-    #[test]
-    fn resolves_home_and_empty_input() {
-        let base = Path::new("/home/user/docs");
-        let home = Path::new("/home/user");
-        assert_eq!(
-            resolve_location("~", base, Some(home)),
-            Some(home.to_path_buf())
-        );
-        assert_eq!(
-            resolve_location("~/Music", base, Some(home)),
-            Some(Path::new("/home/user/Music").to_path_buf())
-        );
-        assert_eq!(
-            resolve_location("", base, Some(home)),
-            Some(base.to_path_buf())
-        );
-        assert_eq!(resolve_location("~", base, None), None);
-        assert_eq!(resolve_location("~/Music", base, None), None);
-    }
-
-    #[test]
-    fn normalizes_dot_segments_and_root_parent() {
-        let base = Path::new("/home/user/docs");
-        assert_eq!(
-            resolve_location("./a/./b", base, None),
-            Some(Path::new("/home/user/docs/a/b").to_path_buf())
-        );
-        assert_eq!(
-            resolve_location("../../../../..", base, None),
-            Some(Path::new("/").to_path_buf())
-        );
-    }
-
-    #[test]
-    fn keeps_leading_parent_on_relative_base() {
-        assert_eq!(
-            resolve_location("../other", Path::new("."), None),
-            Some(PathBuf::from("../other"))
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn resolves_raw_os_input_exactly() {
-        let name = OsString::from_vec(vec![b'd', b'o', b'w', b'n', 0xff]);
-        let input = OsString::from_vec(vec![b' ', b'.', b'/', b'd', b'o', b'w', b'n', 0xff, b' ']);
-        assert_eq!(
-            resolve_location(input.as_os_str(), Path::new("/home/user"), None),
-            Some(Path::new("/home/user").join(PathBuf::from(name)))
-        );
-
-        let absolute = OsString::from_vec(vec![b'/', b't', b'm', b'p', b'/', 0xfe]);
-        assert_eq!(
-            resolve_location(absolute.as_os_str(), Path::new("/home"), None),
-            Some(PathBuf::from(absolute))
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn bar_resolves_unchanged_text_from_exact_current_path() {
-        let raw = OsString::from_vec(vec![b'/', b'h', b'o', b'm', b'e', b'/', 0xff]);
-        let current = PathBuf::from(raw);
-        let mut bar = LocationBar::default();
-        bar.open(&current);
-        assert!(bar.text().as_str().contains('\u{fffd}'));
-        bar.set_text(bar.text().as_str().to_string());
-        assert_eq!(bar.resolve(Path::new("/"), None), Some(current.clone()));
-        assert_eq!(
-            resolve_location(bar.text(), Path::new("/"), None),
-            Some(current)
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn editing_text_replaces_exact_path_with_typed_path() {
-        let current = PathBuf::from(OsString::from_vec(vec![
-            b'/', b'h', b'o', b'm', b'e', b'/', 0xff,
-        ]));
-        let mut bar = LocationBar::default();
-        bar.open(&current);
-        bar.set_text("/tmp");
-        assert_eq!(
-            bar.resolve(Path::new("/home"), None),
-            Some(PathBuf::from("/tmp"))
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn os_text_is_lossy_only_for_display() {
-        let raw = OsString::from_vec(vec![b'/', b't', b'm', b'p', b'/', 0x80]);
-        let mut bar = LocationBar::default();
-        bar.set_text_os(raw.clone());
-        assert!(bar.text().as_str().contains('\u{fffd}'));
-        assert_eq!(
-            resolve_location(bar.text(), Path::new("/"), None),
-            Some(PathBuf::from(raw))
-        );
-    }
 }

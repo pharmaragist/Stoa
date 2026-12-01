@@ -24,6 +24,7 @@ fn path_order(a: &Entry, b: &Entry) -> Ordering {
 }
 
 pub fn order_entries(entries: &mut [Entry], options: &ListOptions) {
+    let descending = options.sort_direction == SortDirection::Descending;
     entries.sort_by(|a, b| {
         let folders_first = rank(a).cmp(&rank(b));
         if folders_first != Ordering::Equal {
@@ -36,12 +37,13 @@ pub fn order_entries(entries: &mut [Entry], options: &ListOptions) {
             SortKey::Modified => a.modified.cmp(&b.modified),
             SortKey::Kind => a.kind.cmp(&b.kind),
         };
-        let directed = match options.sort_direction {
-            SortDirection::Ascending => by_key,
-            SortDirection::Descending => by_key.reverse(),
+        let directed = if descending { by_key.reverse() } else { by_key };
+        let with_name = if options.sort_key == SortKey::Name {
+            directed
+        } else {
+            directed.then_with(|| name_order(a, b))
         };
-        directed
-            .then_with(|| name_order(a, b))
+        with_name
             .then_with(|| path_order(a, b))
             .then_with(|| a.id.cmp(&b.id))
     });
@@ -60,7 +62,7 @@ mod tests {
 
     use stoa_core::api::{Entry, EntryKind, ListOptions, SortDirection, SortKey};
 
-    use super::filter_and_order;
+    use super::{filter_and_order, order_entries};
 
     fn entry(name: &str, id: u64, kind: EntryKind, size: u64) -> Entry {
         Entry {
@@ -71,6 +73,13 @@ mod tests {
             size,
             modified: 0,
         }
+    }
+
+    fn names(entries: &[Entry]) -> Vec<String> {
+        entries
+            .iter()
+            .map(|item| item.name.to_string_lossy().into_owned())
+            .collect()
     }
 
     #[test]
@@ -133,5 +142,108 @@ mod tests {
             .map(|item| item.name.to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, ["more notes", "notes"]);
+    }
+
+    #[test]
+    fn empty_inputs_and_empty_results_are_safe() {
+        let options = ListOptions::default();
+        let mut empty: [Entry; 0] = [];
+        order_entries(&mut empty, &options);
+        assert!(empty.is_empty());
+        assert!(filter_and_order(&[], "", &options).is_empty());
+        assert!(filter_and_order(&[], "missing", &options).is_empty());
+
+        let entries = vec![entry("alpha", 1, EntryKind::File, 1)];
+        assert!(filter_and_order(&entries, "not present", &options).is_empty());
+    }
+
+    #[test]
+    fn every_sort_key_handles_empty_and_duplicate_ids() {
+        for sort_key in [
+            SortKey::Name,
+            SortKey::Size,
+            SortKey::Modified,
+            SortKey::Kind,
+        ] {
+            for sort_direction in [SortDirection::Ascending, SortDirection::Descending] {
+                let options = ListOptions {
+                    sort_key,
+                    sort_direction,
+                    ..ListOptions::default()
+                };
+                assert!(filter_and_order(&[], "", &options).is_empty());
+
+                let entries = vec![
+                    entry("dup", 5, EntryKind::File, 1),
+                    entry("dup", 5, EntryKind::File, 1),
+                ];
+                let ordered = filter_and_order(&entries, "", &options);
+                assert_eq!(ordered.len(), 2);
+                assert!(ordered.iter().all(|item| item.id == 5));
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_ids_are_ordered_deterministically_by_path_then_stably() {
+        let entries = vec![
+            entry("b", 7, EntryKind::File, 1),
+            entry("a", 7, EntryKind::File, 1),
+            entry("a", 7, EntryKind::File, 2),
+        ];
+        let options = ListOptions::default();
+        let mut first = entries.clone();
+        order_entries(&mut first, &options);
+        for _ in 0..8 {
+            let mut again = entries.clone();
+            order_entries(&mut again, &options);
+            assert_eq!(first, again);
+        }
+        // Identical id/name/path entries are exact ties; the stable sort keeps
+        // their input order instead of inventing an identity-based position.
+        assert_eq!(names(&first), ["a", "a", "b"]);
+        assert_eq!(first[0].size, 1);
+        assert_eq!(first[1].size, 2);
+    }
+
+    #[test]
+    fn sparse_and_extreme_ids_are_values_not_positions() {
+        let entries = vec![
+            entry("z", u64::MAX, EntryKind::File, 1),
+            entry("y", u32::MAX as u64, EntryKind::File, 1),
+            entry("x", 0, EntryKind::File, 1),
+        ];
+        let ordered = filter_and_order(&entries, "", &ListOptions::default());
+        assert_eq!(names(&ordered), ["x", "y", "z"]);
+    }
+
+    #[test]
+    fn filtering_then_ordering_matches_ordering_then_filtering() {
+        let entries = vec![
+            entry("keep-c", 30, EntryKind::File, 3),
+            entry("skip-a", 10, EntryKind::Directory, 0),
+            entry("keep-b", 20, EntryKind::File, 2),
+        ];
+        for sort_key in [
+            SortKey::Name,
+            SortKey::Size,
+            SortKey::Modified,
+            SortKey::Kind,
+        ] {
+            for sort_direction in [SortDirection::Ascending, SortDirection::Descending] {
+                let options = ListOptions {
+                    sort_key,
+                    sort_direction,
+                    ..ListOptions::default()
+                };
+                let mut ordered_all = entries.clone();
+                order_entries(&mut ordered_all, &options);
+                let expected: Vec<_> = ordered_all
+                    .into_iter()
+                    .filter(|item| item.name.to_string_lossy().contains("keep"))
+                    .collect();
+                assert_eq!(filter_and_order(&entries, "keep", &options), expected);
+            }
+        }
     }
 }

@@ -150,7 +150,8 @@ the tool reports the exact PID state instead of claiming success.
 For the isolated dialog-path check only, launching Stoa with
 `STOA_DELETE_SMOKE=1` runs a self-contained startup smoke: create a temporary
 directory with two files, enqueue `stoa::Trash`, select the survivor, open the
-`stoa::DeletePermanently` confirmation, and dispatch `stoa::Confirm` until the
-file disappears. It prints `STOA_DELETE_SMOKE ...` lines to stdout/stderr and is
-never active unless that variable is set. Use it only through this harness; it
-is not a substitute for real keyboard input or KDE Plasma acceptance.
+`stoa::DeletePermanently` confirmation, and dispatch `stoa::Confirm` once the
+dialog is in the dispatch tree. It waits on operation completion signals rather
+than polling, prints `STOA_DELETE_SMOKE ...` lines to stdout/stderr, and is never
+active unless that variable is set. Use it only through this harness; it is not
+a substitute for real keyboard input or KDE Plasma acceptance.

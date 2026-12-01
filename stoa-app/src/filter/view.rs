@@ -1,16 +1,17 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, Window,
-    div,
+    App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::input::{Escape, Input, InputEvent, InputState};
 use stoa_core::api::{Entry, ListOptions};
 
+use super::controller::normalize_selection;
 use super::{FilterBackend, FilterController, FilterEvent, SelectionSnapshot};
 use crate::actions::{ApplyFilter, ClearFilter, StartFilter};
 use crate::theme::theme_element_id;
@@ -22,6 +23,7 @@ pub struct FilterBar {
     pending: Option<Task<()>>,
     list_focus: Option<FocusHandle>,
     selection: Option<SelectionSnapshot>,
+    applied_entries: Option<Arc<Vec<Entry>>>,
     editing: bool,
     error: Option<SharedString>,
     _subscription: Subscription,
@@ -50,6 +52,7 @@ impl FilterBar {
             pending: None,
             list_focus: None,
             selection: None,
+            applied_entries: None,
             editing: false,
             error: None,
             _subscription: subscription,
@@ -60,8 +63,16 @@ impl FilterBar {
         self.controller.results()
     }
 
+    pub fn results_shared(&self) -> Arc<Vec<Entry>> {
+        self.controller.results_shared()
+    }
+
     pub fn query(&self) -> &str {
         self.controller.query()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.controller.generation()
     }
 
     pub fn is_active(&self) -> bool {
@@ -76,31 +87,55 @@ impl FilterBar {
         self.list_focus = Some(handle);
     }
 
+    pub fn context(&self) -> (&Path, &ListOptions) {
+        (self.controller.path(), self.controller.options())
+    }
+
     pub fn set_selection_snapshot(&mut self, selection: SelectionSnapshot) {
         self.selection = Some(selection);
     }
 
-    pub fn set_entries(&mut self, entries: Vec<Entry>, cx: &mut Context<Self>) {
-        self.controller.set_entries(entries);
+    pub fn set_entries(&mut self, entries: Arc<Vec<Entry>>, cx: &mut Context<Self>) {
+        if self
+            .applied_entries
+            .as_ref()
+            .is_some_and(|applied| Arc::ptr_eq(applied, &entries))
+        {
+            return;
+        }
+        self.applied_entries = Some(entries.clone());
+        let previous = self.selection.take();
+        let normalized = previous
+            .as_ref()
+            .map(|selection| normalize_selection(selection.clone(), &entries));
+        let selection_changed = previous != normalized;
+        self.selection = normalized;
+        let entries_changed = self.controller.set_entries(entries);
+        if selection_changed || entries_changed {
+            cx.notify();
+        }
+    }
+
+    pub fn set_context(&mut self, path: PathBuf, options: ListOptions, cx: &mut Context<Self>) {
+        if self.controller.set_context(path, options) {
+            self.applied_entries = None;
+            cx.notify();
+        }
+    }
+
+    pub fn reset_context(&mut self, path: PathBuf, options: ListOptions, cx: &mut Context<Self>) {
+        self.pending = None;
+        self.selection = None;
+        self.applied_entries = None;
+        self.editing = false;
+        self.error = None;
+        self.controller.set_directory(path, options, Vec::new());
         cx.notify();
     }
 
-    pub fn set_directory(
-        &mut self,
-        path: PathBuf,
-        options: ListOptions,
-        entries: Vec<Entry>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.pending = None;
-        self.selection = None;
-        self.editing = false;
-        self.error = None;
-        self.controller.set_directory(path, options, entries);
+    pub fn clear_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.input
             .update(cx, |input, cx| input.set_value(String::new(), window, cx));
-        cx.notify();
     }
 
     pub fn begin(
@@ -141,7 +176,12 @@ impl FilterBar {
         };
         self.selection = Some(selection.clone());
         self.focus_list(window, cx);
-        cx.emit(FilterEvent::Cleared { selection });
+        let (path, options) = self.controller.context();
+        cx.emit(FilterEvent::Cleared {
+            selection,
+            path: path.to_path_buf(),
+            options: options.clone(),
+        });
         cx.notify();
     }
 
@@ -174,24 +214,33 @@ impl FilterBar {
             return;
         };
         self.error = None;
-        cx.emit(FilterEvent::Changed {
-            query: request.query.clone(),
-        });
         let generation = request.generation;
         let query = request.query;
         let path = request.path;
         let options = request.options;
         let delay = request.delay;
+        cx.emit(FilterEvent::Changed {
+            generation,
+            query: query.clone(),
+            path: path.clone(),
+            options: options.clone(),
+        });
         let backend = self.backend.clone();
         let filter_query = query.clone();
+        let filter_path = path.clone();
+        let filter_options = options.clone();
+        let guard_path = path.clone();
+        let guard_options = options.clone();
         self.pending = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
             let result = cx
                 .background_executor()
-                .spawn(async move { backend.filter(&path, &filter_query, &options) })
+                .spawn(async move { backend.filter(&filter_path, &filter_query, &filter_options) })
                 .await;
             let outcome = this.update(cx, |this, cx| {
-                if generation != this.controller.generation() || query != this.controller.query() {
+                if !this.controller.accepts_remote(generation, &query)
+                    || !this.controller.in_context(&guard_path, &guard_options)
+                {
                     return;
                 }
                 match result {
@@ -205,6 +254,7 @@ impl FilterBar {
                         this.error = None;
                     }
                     Err(error) => {
+                        this.controller.consume_request();
                         this.error = Some(SharedString::from(format!(
                             "Filter {:?} failed: {}",
                             query, error
@@ -223,53 +273,166 @@ impl FilterBar {
 impl EventEmitter<FilterEvent> for FilterBar {}
 
 impl Render for FilterBar {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = cx.theme().semantic_tokens();
-        let mut root = div()
+        let visible = self.editing || self.is_active() || self.error.is_some();
+
+        let root = div()
             .id(theme_element_id("filter-bar"))
+            .w_full()
             .flex()
-            .flex_col()
+            .justify_end()
             .on_action(cx.listener(|this: &mut Self, _: &StartFilter, window, cx| {
                 this.start(window, cx);
             }));
 
-        if self.editing {
-            root = root
-                .key_context("search")
-                .bg(tokens.colors.surface)
-                .text_color(tokens.colors.foreground)
-                .text_size(tokens.typography.sm.size)
-                .px(tokens.spacing.xs)
-                .py(tokens.spacing.xxs)
-                .on_action(cx.listener(|this: &mut Self, _: &Escape, window, cx| {
-                    this.clear(window, cx);
-                }))
-                .on_action(cx.listener(|this: &mut Self, _: &ClearFilter, window, cx| {
-                    this.clear(window, cx);
-                }))
-                .on_action(cx.listener(|this: &mut Self, _: &ApplyFilter, window, cx| {
-                    this.accept(window, cx);
-                }))
-                .child(
-                    div()
-                        .id(theme_element_id("filter-input"))
-                        .child(Input::new(&self.input)),
-                );
-        } else {
-            root = root.key_context("list");
+        if !visible {
+            return root.key_context("list");
         }
 
+        let match_count = self.controller.results().len();
+        let max_popup_w = (window.viewport_size().width - px(32.))
+            .max(px(180.))
+            .min(px(380.));
+
+        let mut popup = div()
+            .id(theme_element_id("filter-popup"))
+            .w(max_popup_w)
+            .max_w_full()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .bg(tokens.colors.surface)
+            .text_color(tokens.colors.foreground)
+            .text_size(tokens.typography.md.size)
+            .rounded(tokens.radius.md)
+            .border_1()
+            .border_color(tokens.colors.border)
+            .shadow_md()
+            .on_action(cx.listener(|this: &mut Self, _: &Escape, window, cx| {
+                this.clear(window, cx);
+            }))
+            .on_action(cx.listener(|this: &mut Self, _: &ClearFilter, window, cx| {
+                this.clear(window, cx);
+            }))
+            .on_action(cx.listener(|this: &mut Self, _: &ApplyFilter, window, cx| {
+                this.accept(window, cx);
+            }))
+            .child(
+                div()
+                    .id(theme_element_id("filter-input"))
+                    .w_full()
+                    .h(px(40.))
+                    .px(tokens.spacing.sm)
+                    .flex()
+                    .items_center()
+                    .gap(tokens.spacing.xs)
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.input)
+                                .appearance(false)
+                                .focus_bordered(false)
+                                .w_full(),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(tokens.spacing.xs)
+                            .text_size(tokens.typography.sm.size)
+                            .text_color(tokens.colors.muted_foreground)
+                            .child(format!(
+                                "{} {}",
+                                match_count,
+                                if match_count == 1 { "match" } else { "matches" }
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id(theme_element_id("filter-close"))
+                            .flex_shrink_0()
+                            .px(tokens.spacing.xs)
+                            .py(tokens.spacing.xxs)
+                            .rounded(tokens.radius.sm)
+                            .text_size(tokens.typography.md.size)
+                            .text_color(tokens.colors.muted_foreground)
+                            .hover(|s| {
+                                s.bg(tokens.colors.background)
+                                    .text_color(tokens.colors.foreground)
+                            })
+                            .on_click(cx.listener(|this: &mut Self, _: &ClickEvent, window, cx| {
+                                this.clear(window, cx);
+                            }))
+                            .child("×"),
+                    ),
+            );
+
         if let Some(error) = &self.error {
-            root = root.child(
+            popup = popup.child(
                 div()
                     .id(theme_element_id("filter-error"))
-                    .py(tokens.spacing.xxs)
+                    .w_full()
+                    .px(tokens.spacing.sm)
+                    .py(tokens.spacing.xs)
+                    .border_t_1()
+                    .border_color(tokens.colors.border)
                     .text_color(tokens.colors.destructive)
                     .text_size(tokens.typography.xs.size)
                     .child(error.clone()),
             );
         }
 
-        root
+        root.key_context(if self.editing { "search" } else { "list" })
+            .child(popup)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    use stoa_core::api::{Entry, EntryKind};
+
+    use super::{SelectionSnapshot, normalize_selection};
+
+    fn entry(id: u64) -> Entry {
+        let name = id.to_string();
+        Entry {
+            id,
+            name: OsString::from(name.as_str()),
+            path: PathBuf::from(name.as_str()),
+            kind: EntryKind::File,
+            size: 0,
+            modified: 0,
+        }
+    }
+
+    #[test]
+    fn refreshed_entries_drop_stale_selection_ids() {
+        let entries = [entry(1), entry(3)];
+        let snapshot = SelectionSnapshot {
+            selected: vec![1, 2, 3, 2],
+            focused: Some(2),
+        };
+
+        let normalized = normalize_selection(snapshot, &entries);
+
+        assert_eq!(normalized.selected, [1, 3]);
+        assert_eq!(normalized.focused, None);
+    }
+
+    #[test]
+    fn normalized_selection_keeps_a_present_focus() {
+        let entries = [entry(1), entry(3)];
+        let snapshot = SelectionSnapshot {
+            selected: vec![3, 1, 3],
+            focused: Some(1),
+        };
+
+        let normalized = normalize_selection(snapshot, &entries);
+
+        assert_eq!(normalized.selected, [3, 1]);
+        assert_eq!(normalized.focused, Some(1));
     }
 }

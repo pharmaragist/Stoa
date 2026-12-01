@@ -100,9 +100,6 @@ pub use keystroke::*;
 ///   not reported either.
 /// * Wayland: the `xdg_toplevel` `suspended` state (xdg-shell v6). Compositors
 ///   that don't support it never report `Hidden`.
-/// * X11: mapped state plus `VisibilityNotify`. Compositing window managers
-///   generally never report a window as fully obscured, so covering is only
-///   detected without compositing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowVisibility {
     /// At least part of the window is being presented; frames drawn for it
@@ -227,8 +224,6 @@ pub fn guess_compositor() -> &'static str {
 pub struct GraphicalEnvironment {
     /// `WAYLAND_DISPLAY`: a socket name relative to `xdg_runtime_dir`, or an absolute path.
     pub wayland_display: Option<OsString>,
-    /// `DISPLAY`: the X11 display name.
-    pub x11_display: Option<OsString>,
     /// `XDG_RUNTIME_DIR`: the directory containing Wayland sockets.
     pub xdg_runtime_dir: Option<OsString>,
     /// `XDG_CURRENT_DESKTOP`: the session's desktop environment, such as `ubuntu:GNOME`.
@@ -323,7 +318,6 @@ impl GraphicalEnvironment {
     pub fn detect() -> Self {
         Self {
             wayland_display: std::env::var_os("WAYLAND_DISPLAY"),
-            x11_display: std::env::var_os("DISPLAY"),
             xdg_runtime_dir: std::env::var_os("XDG_RUNTIME_DIR"),
             current_desktop: std::env::var_os("XDG_CURRENT_DESKTOP"),
             activation_token: None,
@@ -336,7 +330,6 @@ impl GraphicalEnvironment {
     pub fn apply_to(&self, command: &mut std::process::Command) {
         for (name, value) in [
             ("WAYLAND_DISPLAY", &self.wayland_display),
-            ("DISPLAY", &self.x11_display),
             ("XDG_RUNTIME_DIR", &self.xdg_runtime_dir),
         ] {
             match value {
@@ -358,7 +351,7 @@ impl GraphicalEnvironment {
             .map(str::to_owned)
     }
 
-    /// Returns the compositor this environment selects: Wayland, then X11, then headless.
+    /// Returns the compositor this environment selects: Wayland, then headless.
     ///
     /// Does not attempt to connect to the compositor.
     pub fn guess_compositor(&self) -> &'static str {
@@ -366,8 +359,6 @@ impl GraphicalEnvironment {
             |value: &Option<OsString>| value.as_ref().is_some_and(|value| !value.is_empty());
         if cfg!(feature = "wayland") && is_set(&self.wayland_display) {
             "Wayland"
-        } else if cfg!(feature = "x11") && is_set(&self.x11_display) {
-            "X11"
         } else {
             "headless"
         }
@@ -381,8 +372,6 @@ bitflags::bitflags! {
     pub struct WindowingModes: u8 {
         /// Connected to a Wayland compositor.
         const WAYLAND = 1 << 0;
-        /// Connected to an X server.
-        const X11 = 1 << 1;
         /// No display server. Windows lay out and handle input but draw nothing.
         const HEADLESS = 1 << 2;
     }
@@ -2088,7 +2077,7 @@ pub struct AtlasTextureId {
 #[cfg_attr(
     all(
         any(target_os = "linux", target_os = "freebsd"),
-        not(any(feature = "x11", feature = "wayland"))
+        not(feature = "wayland")
     ),
     allow(dead_code)
 )]
@@ -2127,7 +2116,7 @@ pub struct PlatformInputHandler {
 #[cfg_attr(
     all(
         any(target_os = "linux", target_os = "freebsd"),
-        not(any(feature = "x11", feature = "wayland"))
+        not(feature = "wayland")
     ),
     allow(dead_code)
 )]
@@ -2761,11 +2750,11 @@ pub struct WindowOptions {
     /// Window minimum size
     pub window_min_size: Option<Size<Pixels>>,
 
-    /// Whether to use client or server-side decorations on X11 and Wayland.
+    /// Whether to use client or server-side decorations on Wayland.
     /// The platform may ignore requests it cannot satisfy.
     pub window_decorations: Option<WindowDecorations>,
 
-    /// Icon image (X11 only)
+    /// Icon image used where the platform supports it.
     pub icon: Option<Arc<image::RgbaImage>>,
 
     /// Tab group name, allows opening the window as a native tab on macOS 10.12+. Windows with the same tabbing identifier will be grouped together.
@@ -2780,7 +2769,7 @@ pub struct WindowOptions {
 #[cfg_attr(
     all(
         any(target_os = "linux", target_os = "freebsd"),
-        not(any(feature = "x11", feature = "wayland"))
+        not(feature = "wayland")
     ),
     allow(dead_code)
 )]
@@ -2824,7 +2813,7 @@ pub struct WindowParams {
     #[cfg_attr(any(target_os = "linux", target_os = "freebsd"), allow(dead_code))]
     pub show: bool,
 
-    /// An image to set as the window icon (x11 only)
+    /// An image to set as the window icon where supported.
     #[cfg_attr(feature = "wayland", allow(dead_code))]
     pub icon: Option<Arc<image::RgbaImage>>,
 

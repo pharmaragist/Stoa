@@ -15,6 +15,7 @@ const VIEW_ROWS: usize = 64;
 pub struct Timing {
     pub p50_ms: f64,
     pub p95_ms: f64,
+    pub p99_ms: f64,
     pub min_ms: f64,
     pub max_ms: f64,
     pub runs: usize,
@@ -28,6 +29,7 @@ impl Timing {
         Self {
             p50_ms: percentile(samples, 50),
             p95_ms: percentile(samples, 95),
+            p99_ms: percentile(samples, 99),
             min_ms: samples.first().copied().unwrap_or(0.0),
             max_ms: samples.last().copied().unwrap_or(0.0),
             runs,

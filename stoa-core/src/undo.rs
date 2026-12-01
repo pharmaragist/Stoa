@@ -1,5 +1,7 @@
 use crate::api::{CoreError, CoreResult, INVALID_UNDO_TOKEN, Operation, UndoToken};
 
+/// A single linear undo history. Tokens are only valid for the newest entry,
+/// and popping an entry consumes it: there is no redo or out-of-order undo.
 pub struct UndoStack {
     next: UndoToken,
     entries: Vec<(UndoToken, Vec<Operation>)>,
@@ -26,6 +28,8 @@ impl UndoStack {
         token
     }
 
+    /// Returns the newest entry's inverses without consuming it.
+    /// Stale, replayed, and invalid tokens are rejected.
     pub fn peek(&self, token: UndoToken) -> CoreResult<Vec<Operation>> {
         if token == INVALID_UNDO_TOKEN {
             return Err(CoreError::Invalid("invalid undo token".into()));
@@ -36,10 +40,16 @@ impl UndoStack {
         }
     }
 
+    /// Consumes the newest entry only when `token` is still current.
     pub fn pop(&mut self, token: UndoToken) -> CoreResult<Vec<Operation>> {
-        let inverses = self.peek(token)?;
-        let _ = self.entries.pop();
-        Ok(inverses)
+        if token == INVALID_UNDO_TOKEN {
+            return Err(CoreError::Invalid("invalid undo token".into()));
+        }
+        let current = self.entries.last().is_some_and(|(last, _)| *last == token);
+        if !current {
+            return Err(CoreError::Invalid("stale undo token".into()));
+        }
+        Ok(self.entries.pop().expect("validated above").1)
     }
 
     pub fn is_empty(&self) -> bool {

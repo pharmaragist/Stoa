@@ -9,11 +9,21 @@ autobins = false
 name = "stoa"
 path = "src/main.rs"
 
+[features]
+profiler = ["gpui-pre/profiler"]
+
 [dependencies]
 stoa-core.workspace = true
 gpui-pre.workspace = true
 gpui-pre-platform.workspace = true
 gpui-component.workspace = true
+gpui-kit-assets = "=0.11.0"
+freedesktop-icons = "0.4"
+xdg-mime = "0.4"
+open = "5"
+freedesktop-desktop-entry = "0.8"
+async-channel = "2"
+sysinfo = "0.33"
 thiserror.workspace = true
 anyhow.workspace = true
 serde.workspace = true
@@ -30,6 +40,8 @@ mime_guess.workspace = true
 humansize.workspace = true
 time.workspace = true
 blake3.workspace = true
+md-5.workspace = true
+png.workspace = true
 tempfile.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

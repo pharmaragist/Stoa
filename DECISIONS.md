@@ -201,3 +201,108 @@ Until every ledger row is accepted by the supervisor/Q1, `go-with-workarounds` i
 
 - Compiler and test gates are serialized. A prior attempt with 100 concurrent compiler/subagent runs caused a machine emergency; do not repeat it. Work is being batched into small, isolated file ownership with serialized gates.
 - Feature drafts for sidebar, settings, properties, and the visual-monitor harness are isolated to new files only. They do not touch existing files, workspaces, windows, or live input.
+
+## 2026-11-27 — Post-integration consolidation and optimization
+
+- The 50-agent integration pass and the optimization-only audit pass are complete. All reports were read-only in the second pass; the accepted edits were applied centrally.
+- Consolidation is now structural: `NavSnapshot` is the only navigation truth, `SettingsStore` is the only config store, `stoa-app/src/display.rs` owns shared display formatting, and canonical `stoa::*` actions have no compatibility aliases or foreign prefixes.
+- GPUI practice is recorded in `docs/GPUI_PRACTICE.md`, including background listing with generation guards, precomputed rows, notify-on-change, retained child entities, p99 reporting, and one-owner/no-dead-code rules.
+- Optimization edits include background first-rows and selection listing, guarded stale results, one-pass filter-clear selection restore, no-op notification suppression, canonical decision resolution, and allocation/clone reductions.
+- Strict Wayland-only hardening removed the remaining declared `x11` feature and stale X11 environment handling from the vendored `gpui-pre`; no X11 feature, code path, or lockfile artifact remains.
+- Serialized gates after consolidation: targeted `cargo check -p stoa-app --bin stoa` clean with no warnings; `cargo fmt -p stoa-app -- --check` and vendored-file `rustfmt --check` clean; `cargo clippy -p stoa-app --bin stoa -- -D warnings` clean; `cargo test --workspace` **444 passed, 0 failed**.
+- The user explicitly authorized the isolated monitor. A nested KWin run with a temporary HOME/config/fixture showed clean current-binary startup: no panic, no theme/keymap watcher failure, and no missing-icon warning after switching the app to `gpui_kit_assets::AllAssets`. Evidence: `/tmp/opencode/stoa-monitor-k0D138-app.log`. `grim` could not capture because the virtual compositor exposes no supported screen-capture protocol, so no PNG was produced.
+- The recorded compositor, app, and D-Bus PIDs were stopped and verified gone with no zombie state. No live-workspace input, focus change, or window-manager command was used.
+- Full M0 visual acceptance and the Q1 workaround ledger remain unchanged: no KDE Plasma session, real keyboard matrix, hot-reload timing, Dolphin clipboard/DND, clean-machine launch, or GPUI frame measurement was performed. This harness result is a clean-start smoke only.
+
+## 2026-11-28 — Final feature integration and polling removal
+
+- UI pass removed the feedback row, `Stoa` heading, top sidebar separator, and left Places selection bar; enlarged place labels and emblems; softened remaining separators; and made sidebar width a persisted `spacing.xxl` multiplier.
+- System icons come from `stoa_app::system_icons::SystemIcons` installed before window creation; fixed-fill SVGs are not recolored by M3 token hot reload.
+- Context menus are native Wayland `WindowKind::AnchoredPopup` windows built by `NativeContextMenu`; New File, Open With, and Unpin are omitted because no canonical `stoa::*` actions exist for them.
+- DND drops enqueue the existing `Operation::Copy`/`Operation::Move` pipeline; Ctrl+drop copies, other drops move. Payload parsing and drop handling stay off the IO path.
+- `Ctrl+,`/`Ctrl-comma` opens settings and `Ctrl+scroll` steps icon scale. All settings writes go through `SettingsStore::queue_write`, which stamps an epoch on the foreground and skips stale background writes; the settings dialog preserves externally changed icon scale and sidebar width unless it edited them itself.
+- No polling remains: watch, keymap, and theme reloads are signal-driven, filter and keymap timers are one-shot debounces, and the delete smoke waits on operation completion signals plus frame-driven `Confirm` dispatch. The keymap constant is `RELOAD_DEBOUNCE`; no `RELOAD_POLL_INTERVAL` alias remains.
+- Delete smoke registers its waiter before enqueueing the operation so a fast completion cannot beat the waiter.
+- Serialized gates after these edits: targeted `cargo check -p stoa-app --bin stoa` clean; scoped `rustfmt --check` clean for app and vendored files; `cargo clippy -p stoa-app --bin stoa -- -D warnings` clean; `cargo test -p stoa-app --lib` 323 passed; `cargo test -p stoa-core --lib` 93 passed; `git diff --check` clean.
+- The first final link attempt failed because `rust-lld` crashed with a bus error on a full tmpfs quota; stale failed-link artifacts in the dedicated gate target were removed and the documented targeted mold relink succeeded. `readelf -d` on the resulting `/dev/shm/stoa-gates-target/debug/stoa` lists only `libfreetype`, `libxkbcommon`, `libgcc_s`, `libm`, `libc`, and the dynamic loader; no X11, XCB, or capture library is linked.
+- Visual acceptance is still unresolved and the monitor remains opt-in and human-invoked only. No commit is made until the operator accepts the rendered UI; M0 remains `no-go` for the same missing live, frame-time, clipboard, DND, and clean-machine evidence.
+
+## 2026-11-28 — Startup panic and review fixes
+
+- The operator's first launch panicked at `vendor/gpui-pre/src/window.rs:5952` (`this method can only be called during paint`): `StoaApp::render` was calling `Window::on_mouse_event`, which GPUI only permits from an element's paint phase. The sidebar resize move/up listeners are now attached to the root `div` through `on_mouse_move` and `on_mouse_up(MouseButton::Left)`, so GPUI registers them during `Div::paint`.
+- The native context menu now opens on right mouse-up instead of right mouse-down. GPUI fires the row's secondary `on_aux_click` (which updates selection) on mouse-up in the bubble phase before the root handler runs, and the popup's `grab` no longer steals the release. This removes the stale-selection case where Rename/Copy/Trash acted on the previously selected row.
+- `SettingsPopup::confirm` now applies the draft through `SettingsStore::update` and persists it with `SettingsStore::queue_write(cx.background_executor())`; the synchronous `save` helper remains only for tests. Settings Done/Confirm no longer performs `create_dir_all`/`write`/`rename` on the foreground action path.
+- Gates rerun clean after these fixes: targeted `cargo check -p stoa-app --bin stoa`, scoped `rustfmt --check`, `cargo clippy -p stoa-app --bin stoa --lib -- -D warnings`, `cargo test -p stoa-app --lib` (323 passed), and the documented targeted mold relink. `readelf -d` still shows no X11/XCB/capture dependency.
+- Visual acceptance is still pending: the operator must relaunch `/dev/shm/stoa-gates-target/debug/stoa` and confirm it opens and renders before any commit.
+
+## 2026-11-28 — Operator visual feedback round 2
+
+The operator reported the restart is "definitely better" but rejected visual acceptance. New blockers, in the operator's words:
+
+- Sidebar buttons still have a background; they must be flat.
+- Large folders lag and are unscrollable; more caching is required.
+- The icon-scale window is too small, and there must be a threshold that drops icons when the scale is too small.
+- The sidebar is still unresizable.
+- Alternating row backgrounds disappeared; opening the context menu panics.
+- Folder icons must come from the system using the same icon-theme protocol as other file managers, not guessed virtual assets.
+- Font warnings/missing fonts must be fixed.
+- Clicking the top location bar must morph it into an editable text field.
+- Reduce code size and keep work off the main thread because startup/UX is blocked.
+
+Four read-only investigations were launched for the panic/lag, icon/font, sidebar/nav, and context-menu paths, plus a fifth for safe code-size reductions. The operator's context-menu crash log contains repeated `ERROR wayland_backend::sys::client_impl: Protocol error 2 on object wl_surface@161`; in the core Wayland protocol, error 2 on `wl_surface` is `invalid_size`. This points at the anchored popup surface receiving zero/negative/invalid dimensions or a role/size mismatch, not a Rust panic. The operator then rejected the native popup entirely: they want the earliest prebuilt, flat menu style back, just less cluttered.
+
+Implementation was delegated with disjoint file ownership and no compiler/launcher access, so compile gates stay serialized with the coordinator:
+
+- `chrome/context_menu.rs`, `chrome/mod.rs`: simple prebuilt flat menu redesign and removal of native anchored-popup code.
+- `sidebar/view.rs`, `sidebar/model.rs`: flat sidebar buttons and a working persisted resize handle.
+- `list/*`, `display.rs`: caching, scroll/large-folder behavior, alternating row backgrounds, larger icon-scale window and hide-icons threshold.
+- `system_icons.rs`: freedesktop XDG icon-theme lookup with real system folder icons.
+- `nav/*`: click-to-edit location bar morph.
+- `theme/component.rs`, `theme/mod.rs`, `theme/watch.rs`: font-family resolution and warning cleanup.
+- `main.rs`: startup/main-thread blocking reduction only.
+- `stoa-core/src/*`, `stoa-app/src/dialogs/*`: safe code-size reductions.
+
+No commit is made until these blockers are resolved and the operator accepts the rendered UI. M0 remains `no-go`.
+
+At the time of delegation one operator-launched `stoa` process was running from `/dev/shm/stoa-gates-target/debug/stoa`; agents must not stop or signal it. The coordinator will only run compile/test gates and rebuild the binary after all delegated edits land, so no gate runs concurrently with agent edits.
+
+The icon-scale contract was widened in the coordinator-owned `settings.rs`: `MIN_ICON_SIZE_SCALE = 0.5`, `MAX_ICON_SIZE_SCALE = 2.5`, and `pub const ICON_VISIBILITY_MIN_SCALE = 0.6`. The list agent was told to consume that shared threshold for dropping icons at small scales instead of defining a duplicate. A settings test locks in the wider range and threshold ordering. This threshold was later rejected by the operator and removed in the 2026-11-30 round below; every allowed scale now renders the requested icon.
+
+After every delegated edit landed, four read-only audits were launched in parallel (system icons, sidebar/nav, list/context menu, and app integration). The coordinator reran serialized gates with the shared `/dev/shm/stoa-gates-target` and one job: `cargo fmt --all -- --check`, targeted `cargo check -p stoa-app --bin stoa`, scoped `cargo clippy -p stoa-app --bin stoa -- -D warnings`, `cargo test -p stoa-app --lib` (325 passed), `cargo test -p stoa-core --lib` (94 passed), and `git diff --check` all pass. The targeted mold relink produced `/dev/shm/stoa-gates-target/debug/stoa`, SHA-256 `f66314289cae9922995eb7571e6fafac8b7948390ccbc33e42acb49eec5e3097`. Its `NEEDED` entries contain no X11, XCB, or capture library. This is a debug acceptance binary, not GPUI frame-time evidence; no commit is made until the operator accepts the rendered UI.
+
+## 2026-11-28 — In-repo acceptance binary target
+
+The operator rejected the `/dev/shm` acceptance build and explicitly required all user-facing builds to live inside Stoa's folder. This records that explicit exception to the default gate target in `docs/GPUI_PRACTICE.md`: compile gates and the acceptance binary use `CARGO_TARGET_DIR=/home/pharmaracist/Projects/Stoa/target`, still serialized with `CARGO_BUILD_JOBS=1`, `CARGO_INCREMENTAL=0`, and scoped `-p stoa-app --bin stoa` commands. `/dev/shm` remains unsuitable for user-facing binaries because the operator cannot relaunch them from the project. No commit is made until the operator accepts the rebuilt UI.
+
+## 2026-11-30 — System icons, scale, scrollbar, and scroll CPU round
+
+The operator rejected the latest UI with four blockers: the app did not respect the current system icon theme, icons did not scale correctly with the view scale, large-folder scrolling used excessive CPU, and the list needed a visible scrollbar with icons loaded asynchronously.
+
+Accepted implementation decisions:
+
+- Icon discovery prefers the live selected theme from `gtk-3.0/settings.ini`, `gtk-4.0/settings.ini`, `kdeglobals`, and `gsettings` on GNOME-like sessions before generic desktop defaults. `Inherits` is followed depth-first in declared order, with the selected theme checked before every inherited theme. The current host resolves to `Tela-dark`.
+- Bitmap lookup targets 32 px so fixed theme assets are not upscaled when view scale is raised. The app still uses `Resource::Embedded` virtual paths, so GPUI decodes each unique icon once on its background asset path; no parallel icon loader was added.
+- Sidebar icons use the same `icon_size_scale` as list rows. Ctrl+scroll and the settings dialog now propagate settings changes through the existing event path so retained child entities are dirtied; list and sidebar stay in sync.
+- The former below-0.6 icon-visibility cutoff is removed. The operator's saved `icon_size_scale = 0.5` hid list icons while sidebar icons stayed visible, which read as broken scaling. Every allowed scale now renders the requested icon, and the allowed range remains owned by `SettingsStore`.
+- The visible vertical scrollbar is `Scrollbar::vertical(&self.scroll_handle).viewport_from_layout().mode(ScrollbarMode::Always)`, overlaid on the virtual-list viewport and bound to the same `VirtualListScrollHandle`; dragging the thumb scrolls the range the renderer reads.
+- Virtualization, prepared rows, background listing with generation/path/options guards, and allocation-free render paths remain intact. This round does not claim an optimized GPUI frame-time pass; an optimized in-repo release binary is being prepared for operator acceptance.
+
+CPU follow-up decisions:
+
+- The effective `gpui-component::scroll::Scrollbar` re-exports `gpui_base::Scrollbar`, so the scroll CPU fix belongs in a pinned vendored `gpui-base 0.11.0`. `vendor/gpui-base` is added through `[patch.crates-io]`; its declared X11 dev features and stale generated lockfile are removed so the vendored tree stays Wayland-only.
+- `VirtualList::request_layout` now checks `Rc::ptr_eq` before comparing `Rc<Vec<Size<Pixels>>>`. Rust's `Rc<T>` equality short-circuits on pointer identity only when `T: Eq`; `Size<Pixels>` is not `Eq`, so repeated scroll layouts were deep-comparing the full size table even when it was the same allocation. Equal content from a different allocation still takes the existing deep-compare path. `ItemSizeLayout` cloning remains refcount-only.
+- Ctrl+scroll uses one host-owned settings fan-out to retained list and sidebar entities. `FileListEvent::SettingsChanged` reaches `apply_visual_settings` without touching selection handoff or root workspace layout; root `notify` remains reserved for dialog, startup hydration, and sidebar-width layout paths.
+- `SettingsStore::queue_write_debounced` waits 250 ms on the background executor and uses `write_epoch` so rapid wheel ticks supersede all earlier writes. The latest tick's encoded snapshot is the only one that can write; `is_dirty()` becomes true immediately. The sidebar caches its last rendered icon scale so repeated child updates with the same scale do not call `cx.notify()`.
+- No new async icon loader was added: GPUI's `Resource::Embedded` path already decodes each unique XDG virtual asset once on its background asset cache. The idle-timer/wheel-notify path in `gpui-base`'s scrollbar was inspected but not patched; live profiler evidence is still required before claiming the CPU complaint fixed.
+
+No commit is made until the operator accepts the rendered release binary. M0 remains `no-go` until real optimized GPUI frame evidence exists.
+
+## 2026-11-30 — Grid view and fixed sidebar icons
+
+The operator requested a grid view mode, non-resizable sidebar icons that do not track the current icon/display scale, and a fix for the black background on the sidebar top buttons. Clarified scope for this pass:
+
+- Grid view exposes a persisted List/Grid toggle only. No tile-size, sort, or group options are added in this pass; grid tiles use fixed M3 token sizes.
+- Sidebar icons use the default token size at every scale. The earlier decision to share `icon_size_scale` with list rows is superseded for the sidebar only; list icons keep honoring `icon_size_scale` and every allowed scale still renders them.
+- The sidebar top buttons must use semantic surface/background roles so they no longer render with a black background.
+
+This change supersedes `SCOPE.md`'s M5 placement of grid view because of explicit operator direction. It does not change the profiler harness, acceptance gates, or the no-commit-until-acceptance rule.

@@ -2,16 +2,19 @@ mod component;
 mod tokens;
 mod watch;
 
+pub use component::resolve_fonts;
 pub use tokens::{
     Color, ColorRoles, EasingKind, Elevation, ElevationTokens, MotionTokens, Rem, ShapeTokens,
     SpacingTokens, TextStyle, ThemeMetrics, TokenSet, TokenSets, TypeScale, parse_token_overrides,
 };
+pub use watch::watch;
 
 use anyhow::{Result, bail};
 use gpui::{App, ElementId, Global, Pixels, SharedString};
 use gpui_component::{Theme, ThemeMode};
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ThemeError {
@@ -37,6 +40,24 @@ pub struct ThemeState {
 }
 
 impl Global for ThemeState {}
+
+/// Loads are scheduled from the foreground; results install only while their
+/// generation is still current. Watch registration has its own generation in
+/// `watch`, which supersedes older watchers independently of token loads.
+static LOAD_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn begin_load() -> u64 {
+    LOAD_GENERATION
+        .fetch_add(1, Ordering::Relaxed)
+        .wrapping_add(1)
+}
+
+fn is_current_load(cx: &App, generation: u64, path: &Path) -> bool {
+    generation == LOAD_GENERATION.load(Ordering::Relaxed)
+        && cx
+            .try_global::<ThemeState>()
+            .is_some_and(|state| state.token_path.as_path() == path)
+}
 
 impl ThemeState {
     pub fn tokens(&self) -> &TokenSet {
@@ -130,28 +151,22 @@ pub fn mode(cx: &App) -> ThemeMode {
         .unwrap_or_else(|| component::mode(cx))
 }
 
-pub fn init(cx: &mut App) -> Result<(), ThemeError> {
+pub fn init_theme(cx: &mut App) -> Result<(), ThemeError> {
     init_with_path(cx, default_token_path())
 }
 
+/// Startup renders from bundled tokens with no filesystem access. The token
+/// file is read and parsed on the background executor, and watcher setup is
+/// dispatched there too; both report through the guarded foreground completion.
 pub fn init_with_path(cx: &mut App, path: impl Into<PathBuf>) -> Result<(), ThemeError> {
     let path = path.into();
-    let (loaded, requested_mode, load_error) = load(&path);
-    let theme_mode = requested_mode.unwrap_or(ThemeMode::Dark);
-    Theme::change(theme_mode, None, cx);
-    let state_error = load_error
-        .as_ref()
-        .map(|error| SharedString::from(error.to_string()));
-    install(cx, path.clone(), loaded, theme_mode, state_error);
-    let watch_result = watch::watch(path, cx);
-    if let Err(error) = &watch_result {
-        record_error(cx, error);
-    }
-    match (load_error, watch_result) {
-        (Some(error), _) => Err(error),
-        (None, Err(error)) => Err(error),
-        (None, Ok(())) => Ok(()),
-    }
+    // Name installed families before the initial mode change so neither it nor
+    // the later token install asks GPUI to resolve a missing font again.
+    component::resolve_fonts(cx);
+    Theme::change(ThemeMode::Dark, None, cx);
+    install(cx, path.clone(), Loaded::bundled(), ThemeMode::Dark, None);
+    schedule_load(cx, path.clone());
+    watch::watch(path, cx)
 }
 
 pub fn set_mode(cx: &mut App, theme_mode: ThemeMode) {
@@ -171,36 +186,68 @@ pub fn set_mode(cx: &mut App, theme_mode: ThemeMode) {
         theme_mode,
         last_error,
     );
+    cx.refresh_windows();
 }
 
+/// Schedule a token read and parse off the foreground. The caller keeps the
+/// same `Result`-shaped API; errors are recorded in the accepted completion.
 pub fn reload(cx: &mut App) -> Result<(), ThemeError> {
-    let (path, theme_mode) = {
-        let state = cx.global::<ThemeState>();
-        (state.token_path.clone(), state.mode)
-    };
-    let (loaded, _requested_mode, error) = load(&path);
+    let path = cx.global::<ThemeState>().token_path.clone();
+    schedule_load(cx, path);
+    Ok(())
+}
+
+fn schedule_load(cx: &mut App, path: PathBuf) {
+    let generation = begin_load();
+    let guard_path = path.clone();
+    cx.spawn(async move |cx| {
+        let result = cx
+            .background_executor()
+            .spawn(async move { load(&path) })
+            .await;
+        cx.update(|cx| {
+            if !is_current_load(cx, generation, &guard_path) {
+                return;
+            }
+            apply_load(cx, guard_path.clone(), result);
+        });
+    })
+    .detach();
+}
+
+fn apply_load(
+    cx: &mut App,
+    path: PathBuf,
+    (loaded, requested_mode, error): (Loaded, Option<ThemeMode>, Option<ThemeError>),
+) {
+    let mode = requested_mode.unwrap_or_else(|| mode(cx));
+    let last_error = error
+        .as_ref()
+        .map(|error| SharedString::from(error.to_string()));
+    // A malformed file with the same state is already reflected globally; do
+    // not reinstall tokens or refresh windows again.
     let unchanged = {
         let state = cx.global::<ThemeState>();
         state.sets == loaded.sets
             && state.source == loaded.source
-            && state.last_error.is_none()
-            && error.is_none()
+            && state.token_path == path
+            && state.last_error == last_error
     };
     if unchanged {
-        return Ok(());
+        return;
     }
-    install(cx, path, loaded, theme_mode, None);
-    if let Some(error) = error {
-        record_error(cx, &error);
-        return Err(error);
-    }
-    Ok(())
+    install(cx, path, loaded, mode, last_error);
+    cx.refresh_windows();
 }
 
 pub(crate) fn record_error(cx: &mut App, error: impl Display) {
     let message = SharedString::from(error.to_string());
     if cx.has_global::<ThemeState>() {
-        cx.global_mut::<ThemeState>().last_error = Some(message);
+        let state = cx.global_mut::<ThemeState>();
+        if state.last_error.as_deref() == Some(message.as_ref()) {
+            return;
+        }
+        state.last_error = Some(message);
         cx.refresh_windows();
     } else {
         tracing::error!("{message}");
@@ -213,6 +260,15 @@ struct Loaded {
     source: TokenSource,
 }
 
+impl Loaded {
+    fn bundled() -> Self {
+        Self {
+            sets: TokenSets::default(),
+            source: TokenSource::Bundled,
+        }
+    }
+}
+
 fn load(path: &Path) -> (Loaded, Option<ThemeMode>, Option<ThemeError>) {
     match parse_token_file(path) {
         Ok((sets, mode)) => (
@@ -223,19 +279,9 @@ fn load(path: &Path) -> (Loaded, Option<ThemeMode>, Option<ThemeError>) {
             mode,
             None,
         ),
-        Err(error) if is_not_found(path, &error) => (
-            Loaded {
-                sets: TokenSets::default(),
-                source: TokenSource::Bundled,
-            },
-            None,
-            None,
-        ),
+        Err(error) if is_not_found(path, &error) => (Loaded::bundled(), None, None),
         Err(error) => (
-            Loaded {
-                sets: TokenSets::default(),
-                source: TokenSource::Bundled,
-            },
+            Loaded::bundled(),
             None,
             Some(ThemeError::Load {
                 path: path.to_path_buf(),
@@ -268,7 +314,6 @@ fn install(
         last_error,
     });
     component::apply(cx, &sets, theme_mode);
-    cx.refresh_windows();
 }
 
 #[cfg(test)]

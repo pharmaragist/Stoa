@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::CString;
 #[cfg(debug_assertions)]
 use std::fs;
 use std::io::{Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -100,7 +102,7 @@ impl StoaApp {
                 cx,
             )
         });
-        let nav = cx.new(|cx| NavBar::new(path.clone(), home.clone(), window, cx));
+        let nav = cx.new(|cx| NavBar::new(path.clone(), home.clone(), false, window, cx));
         let sidebar = cx.new(|cx| SidebarView::new(window, cx));
         sidebar.update(cx, |sidebar, _cx| sidebar.set_settings(settings.clone()));
         let status_backend = backend.clone();
@@ -163,10 +165,29 @@ impl StoaApp {
         ));
         self.subscriptions.push(cx.subscribe(
             &self.nav,
-            |this: &mut Self, _, event: &NavEvent, cx| {
-                if let NavEvent::Navigated { path, .. } = event {
+            |this: &mut Self, _, event: &NavEvent, cx| match event {
+                NavEvent::Navigated { path, .. } => {
                     this.navigate_to(path.clone(), cx);
-                } else {
+                }
+                NavEvent::ToggleSearch => {
+                    let window = this.window;
+                    let this = cx.entity().downgrade();
+                    cx.defer(move |app| {
+                        let _ = window.update(app, |_, window, app| {
+                            let _ = this.update(app, |this, cx| {
+                                if this.filter.read(cx).is_visible() {
+                                    this.clear_filter(window, cx);
+                                } else {
+                                    this.begin_filter(window, cx);
+                                }
+                            });
+                        });
+                    });
+                }
+                NavEvent::SetViewMode(mode) => {
+                    this.set_view_mode(*mode, cx);
+                }
+                _ => {
                     this.sync_nav_state(cx);
                 }
             },
@@ -282,6 +303,12 @@ impl StoaApp {
         self.sync_entries(cx);
     }
 
+    fn sync_search_state(&self, cx: &mut Context<Self>) {
+        let active = self.filter.read(cx).is_visible();
+        self.nav
+            .update(cx, |nav, cx| nav.set_search_active(active, cx));
+    }
+
     fn on_list_event(&mut self, event: &FileListEvent, cx: &mut Context<Self>) {
         match event {
             FileListEvent::SelectionChanged => {
@@ -324,15 +351,38 @@ impl StoaApp {
                     .update(cx, |sidebar, cx| sidebar.reorder_pin(&path, &to, cx));
             }
             SidebarEvent::Resized => cx.notify(),
+            SidebarEvent::Eject(path) => self.eject_drive(path.clone(), cx),
         }
         if clear_drag {
             self.dnd.update(cx, |controller, cx| controller.cancel(cx));
         }
     }
 
+    fn eject_drive(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.current_dir(cx).starts_with(&path) {
+            let fallback = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+            self.navigate_path(&fallback, cx);
+        }
+        let this = cx.entity().downgrade();
+        let target = path.clone();
+        cx.spawn(async move |_, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { unmount_mount_point(&target) })
+                .await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(()) => this.report(&format!("Ejected {}", path.display()), cx),
+                Err(error) => this.report(&error, cx),
+            });
+        })
+        .detach();
+    }
+
     fn on_filter_event(&mut self, event: &FilterEvent, cx: &mut Context<Self>) {
         match event {
-            FilterEvent::Started => {}
+            FilterEvent::Started => {
+                self.sync_search_state(cx);
+            }
             FilterEvent::Changed {
                 generation,
                 query: _,
@@ -355,6 +405,7 @@ impl StoaApp {
                 path,
                 options,
             } => {
+                self.sync_search_state(cx);
                 let current = self.list.read(cx);
                 if current.path() != path.as_path() || current.options() != options {
                     return;
@@ -469,6 +520,7 @@ impl StoaApp {
         self.filter.update(cx, |bar, cx| {
             bar.reset_context(destination.clone(), options, cx)
         });
+        self.sync_search_state(cx);
         let filter = self.filter.clone();
         let this = cx.entity().downgrade();
         let window = self.window;
@@ -542,10 +594,12 @@ impl StoaApp {
         };
         self.filter
             .update(cx, |bar, cx| bar.begin(snapshot, window, cx));
+        self.sync_search_state(cx);
     }
 
     fn clear_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.filter.update(cx, |bar, cx| bar.clear(window, cx));
+        self.sync_search_state(cx);
     }
 
     fn copy_selection(&mut self, cut: bool, cx: &mut Context<Self>) {
@@ -1094,6 +1148,8 @@ impl StoaApp {
         );
         self.list
             .update(cx, |list, cx| list.set_display_options(display, cx));
+        self.nav
+            .update(cx, |nav, cx| nav.set_view_mode(snapshot.view_mode, cx));
     }
 
     fn apply_settings(&mut self, snapshot: SettingsSnapshot, cx: &mut Context<Self>) {
@@ -1586,7 +1642,15 @@ impl Render for StoaApp {
                             .flex()
                             .flex_col()
                             .flex_1()
-                            .child(div().id("stoa-nav").child(self.nav.clone()))
+                            .child(
+                                div()
+                                    .id("stoa-nav")
+                                    .h(px(50.))
+                                    .flex()
+                                    .items_center()
+                                    .pl(tokens.spacing.lg)
+                                    .child(div().flex_1().child(self.nav.clone())),
+                            )
                             .child(
                                 div()
                                     .id("stoa-content-stack")
@@ -1622,6 +1686,17 @@ impl Render for StoaApp {
             );
 
         with_keymap_context_menu(root, keymap)
+    }
+}
+
+fn unmount_mount_point(path: &Path) -> Result<(), String> {
+    let c_path =
+        CString::new(path.as_os_str().as_bytes()).map_err(|_| "Invalid mount path".to_owned())?;
+    let rc = unsafe { libc::umount2(c_path.as_ptr(), 0) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error().to_string())
     }
 }
 

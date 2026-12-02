@@ -2,6 +2,7 @@ mod breadcrumb;
 mod history;
 mod location;
 mod state;
+mod suggestion;
 mod view;
 
 pub use breadcrumb::{BreadcrumbPath, BreadcrumbSegment};

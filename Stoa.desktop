@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Stoa
+Comment=File Manager
+Exec=stoa %U
+Icon=stoa
+Terminal=false
+Type=Application
+Categories=System;FileManager;
+StartupWMClass=stoa

@@ -39,35 +39,21 @@ use super::selection::{EntryKey, Selection, sort_entries};
 
 const DEFAULT_FIRST_ROWS: usize = 50;
 
-/// Everything a visible row needs to render, built once when the listing or
-/// presentation changes so `render_rows` only assembles elements.
 #[derive(Clone)]
 struct PreparedRow {
     key: EntryKey,
-    /// Lossless hex encoding of the exact entry path, used with `key.id` to
-    /// keep GPUI element ids unique when ids collide.
     path_key: SharedString,
-    /// Prebuilt image resource: `img` wraps a clone without re-parsing the
-    /// path or allocating a fresh string on every visible row every frame.
     icon_resource: Resource,
-    /// Full-color-only variant used by grid tiles; list icons may fall back to
-    /// symbolic artwork, but large tiles must never do that.
     grid_icon_resource: Resource,
     name: SharedString,
     size: SharedString,
     modified: SharedString,
     kind_label: SharedString,
-    /// Exact mtime used by the XDG thumbnail cache metadata.
     mtime: i64,
-    /// Directory drop target, precomputed so renders only clone an `Arc`.
     into: Option<Arc<Path>>,
-    /// Drag value for this row when it is not part of the selection, so an
-    /// unselected row can be dragged without waiting for a click to select it.
     drag_payload: DndPayload,
 }
 
-/// Cheap identity check for a cached display string set. Exact names and
-/// paths stay in `Entry`; only derived text is cached here.
 #[derive(Clone, PartialEq)]
 struct RowFingerprint {
     name: OsString,
@@ -101,16 +87,11 @@ struct CachedRow {
     drag_payload: DndPayload,
 }
 
-/// Display strings shared by full listings, first-row previews and filtered
-/// subsets. Held behind a mutex so background loads can populate it without
-/// doing formatting or MIME lookups on the foreground again.
 #[derive(Default)]
 struct RowCache {
     rows: HashMap<EntryKey, CachedRow>,
 }
 
-// Enough for two full 100k-row listings. On overflow, rows for the listing
-// being prepared are kept so unchanged refreshes still reuse their text.
 const ROW_CACHE_LIMIT: usize = 200_000;
 
 impl RowCache {
@@ -150,15 +131,20 @@ impl RowCache {
                 }
                 let mime = mime_essence(&entry.path);
                 let icon_path = row_icon_path(entry.kind, &mime, &entry.name.to_string_lossy());
-                let grid_icon_path = tile_icon_path(entry.kind, &mime, &entry.name.to_string_lossy());
+                let grid_icon_path =
+                    tile_icon_path(entry.kind, &mime, &entry.name.to_string_lossy());
                 let (icon_resource, grid_icon_resource) =
                     if entry.path.extension().and_then(|ext| ext.to_str()) == Some("desktop") {
                         if let Some(icon) = crate::system_icons::desktop_icon(&entry.path) {
                             if std::path::Path::new(&icon).is_absolute() {
                                 let path = std::path::PathBuf::from(icon);
-                                (Resource::Path(std::sync::Arc::from(path.clone())), Resource::Path(std::sync::Arc::from(path)))
+                                (
+                                    Resource::Path(std::sync::Arc::from(path.clone())),
+                                    Resource::Path(std::sync::Arc::from(path)),
+                                )
                             } else {
-                                let path = SharedString::from(format!("system-icons/full/{}", icon));
+                                let path =
+                                    SharedString::from(format!("system-icons/full/{}", icon));
                                 (Resource::Embedded(path.clone()), Resource::Embedded(path))
                             }
                         } else {
@@ -210,20 +196,14 @@ impl RowCache {
     }
 }
 
-/// The whole result of a background load: exact entries, their prepared rows
-/// and the item-size vector are built together so the three stay aligned.
 struct PreparedListing {
     entries: Arc<Vec<Entry>>,
     prepared: Vec<PreparedRow>,
     item_sizes: Vec<gpui::Size<Pixels>>,
-    /// Exact-content digest so unchanged relists can be skipped in O(1).
     fingerprint: [u8; 32],
-    /// Exact-key index built off the foreground alongside the sorted entries.
     index: HashMap<EntryKey, usize>,
 }
 
-/// Encodes the path bytes as lowercase hex so the id stays exact even for
-/// non-UTF-8 paths.
 fn path_key(path: &Path) -> SharedString {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let bytes = path.as_os_str().as_encoded_bytes();
@@ -277,7 +257,6 @@ pub enum FileListEvent {
     SelectionChanged,
     OpenPath(PathBuf),
     ListingFailed(String),
-    /// Presentation settings changed through the list, e.g. Ctrl+scroll.
     SettingsChanged(SettingsSnapshot),
 }
 
@@ -292,20 +271,14 @@ pub struct FileList {
     options: ListOptions,
     display: DisplayOptions,
     entries: Arc<Vec<Entry>>,
-    /// O(1) guard for unchanged relists; exact fields are hashed off-frame.
     fingerprint: [u8; 32],
-    /// Exact key to index lookup so selection work is O(selected), not O(listing).
     index: HashMap<EntryKey, usize>,
     row_cache: Arc<Mutex<RowCache>>,
     thumbnails: Entity<ThumbnailCache>,
-    /// Thumbnail identities memoized only for rows that have actually been
-    /// rendered, so large listings do not hash every file up front.
     thumbnail_info: HashMap<EntryKey, Option<ThumbnailInfo>>,
     prepared: Rc<Vec<PreparedRow>>,
     item_sizes: Rc<Vec<gpui::Size<Pixels>>>,
     row_height: Pixels,
-    /// Current responsive tile count. One virtual item is one band of this
-    /// many entries in grid mode, so focus and scroll mapping share it.
     grid_columns: usize,
     selection: Selection,
     error: Option<String>,
@@ -348,7 +321,6 @@ impl FileList {
         }
     }
 
-    /// Shares the settings store with the list and seeds its presentation.
     pub fn set_settings(&mut self, settings: SettingsStore, cx: &mut Context<Self>) {
         let snapshot = settings.snapshot();
         self.settings = Some(settings);
@@ -371,9 +343,6 @@ impl FileList {
         self.entries.as_slice()
     }
 
-    /// Cheap shared snapshot for host views that currently clone the whole
-    /// listing just to borrow it or compare it. The entries themselves stay
-    /// exact `OsString`/`PathBuf` data.
     pub fn entries_shared(&self) -> Arc<Vec<Entry>> {
         self.entries.clone()
     }
@@ -390,8 +359,6 @@ impl FileList {
         self.error.as_deref()
     }
 
-    /// Builds the selected set from the exact-key index; cost is proportional
-    /// to the selection, not to a 100k-entry listing.
     pub fn selected_entries(&self) -> Vec<Entry> {
         self.selection
             .keys()
@@ -433,9 +400,6 @@ impl FileList {
         if layout_changed {
             self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
         }
-        // Scale and leading-visual preference affect only row height and
-        // render-time icon choice. Prepared text is reusable, so Ctrl+scroll
-        // never rebuilds 100k rows on the foreground.
         cx.notify();
     }
 
@@ -465,14 +429,11 @@ impl FileList {
     }
 
     pub fn set_entries(&mut self, entries: Arc<Vec<Entry>>, cx: &mut Context<Self>) {
-        // External entries (e.g. filter results) supersede any in-flight load.
-        // They arrive already shared and sorted, so no per-entry clone is needed.
         self.begin_load();
         let listing = self.prepare_listing(entries);
         self.apply_entries(listing, cx);
     }
 
-    /// Refreshes the drag payload only when the selected entries change.
     fn sync_dnd_payload(&mut self) {
         let payload = DndPayload::new(
             self.selection
@@ -597,8 +558,6 @@ impl FileList {
         self.spawn_listing(cx, move || backend.list(&path, &options), false);
     }
 
-    /// Content digest over exact fields, including order and non-UTF-8 path
-    /// bytes. Built with the listing so the foreground compare is O(1).
     fn listing_fingerprint(entries: &[Entry]) -> [u8; 32] {
         let mut hasher = Hasher::new();
         for entry in entries {
@@ -620,9 +579,6 @@ impl FileList {
         *hasher.finalize().as_bytes()
     }
 
-    /// Prepares display strings, exact-key index and uniform item sizes from
-    /// an already sorted, shared listing. The shared ownership lets filter
-    /// results move into the list without cloning every entry on the foreground.
     fn listing_from_sorted(
         entries: Arc<Vec<Entry>>,
         row_height: Pixels,
@@ -648,8 +604,6 @@ impl FileList {
         }
     }
 
-    /// Sorts a freshly listed directory off the foreground, then publishes one
-    /// shared snapshot that the list, status and filter can all borrow.
     fn build_listing(
         mut entries: Vec<Entry>,
         options: &ListOptions,
@@ -660,16 +614,10 @@ impl FileList {
         Self::listing_from_sorted(Arc::new(entries), row_height, row_cache)
     }
 
-    /// Entries supplied by the host (filter results) are already sorted and
-    /// shared; only the row cache is touched here.
     fn prepare_listing(&self, entries: Arc<Vec<Entry>>) -> PreparedListing {
         Self::listing_from_sorted(entries, self.row_height, &self.row_cache)
     }
 
-    /// Runs a listing on the background executor and applies it only if no
-    /// newer load has superseded it. Every accepted result notifies the host
-    /// (via the existing semantic events) because listings are now asynchronous;
-    /// the first-rows path also schedules the full listing afterwards.
     fn spawn_listing<F>(&mut self, cx: &mut Context<Self>, work: F, schedule_full: bool)
     where
         F: FnOnce() -> CoreResult<Vec<Entry>> + Send + 'static,
@@ -701,11 +649,9 @@ impl FileList {
                     Ok(listing) => {
                         let changed = this.apply_entries(listing, cx);
                         if changed {
-                            // The host derives filter/status state from this event.
                             cx.emit(FileListEvent::SelectionChanged);
                         }
                         if schedule_full {
-                            // First rows stay visible until the full load lands.
                             this.load_all(cx);
                         }
                     }
@@ -721,7 +667,6 @@ impl FileList {
         .detach();
     }
 
-    /// Returns whether observable state changed.
     fn apply_entries(&mut self, listing: PreparedListing, cx: &mut Context<Self>) -> bool {
         if self.fingerprint == listing.fingerprint && self.error.is_none() {
             return false;
@@ -739,8 +684,6 @@ impl FileList {
         true
     }
 
-    /// Reuses the current Rc when the incoming uniform sizes match instead of
-    /// publishing a fresh identical buffer on every unchanged relist.
     fn install_item_sizes(&mut self, sizes: Vec<gpui::Size<Pixels>>) {
         if self.display.view_mode() == ViewMode::List {
             let reusable = self.item_sizes.len() == sizes.len()
@@ -812,9 +755,6 @@ impl FileList {
         }
     }
 
-    /// Recomputes grid columns from the last measured viewport. Until the first
-    /// layout the window width minus the sidebar is the fallback; afterwards
-    /// the scroll handle's own bounds give the exact view area.
     fn sync_grid_columns(&mut self, window: &Window, cx: &App) {
         if self.display.view_mode() != ViewMode::Grid {
             return;
@@ -843,10 +783,6 @@ impl FileList {
     }
 
     fn icon(icon_resource: Resource, icon_size: Pixels, slot: Pixels) -> Div {
-        // `Icon::text_color` alpha-masks SVG into a tinted sprite. The pinned
-        // `img` element loads the virtual path through the AssetSource and
-        // paints the theme artwork directly. The slot keeps list columns and
-        // square grid tiles aligned at every scale.
         div()
             .w(slot)
             .h(slot)
@@ -923,10 +859,6 @@ impl FileList {
         }
     }
 
-    /// Requests a thumbnail only for a row the virtual list is about to draw.
-    /// Thumbnail identity is memoized here, on first render, so listings do
-    /// not hash every file up front. The cache deduplicates keys and does all
-    /// filesystem work off-frame.
     fn request_thumbnail(&mut self, index: usize, cx: &mut Context<Self>) {
         if !self.display.show_thumbnails() {
             return;
@@ -1026,8 +958,6 @@ impl FileList {
                 };
                 self.request_thumbnail(index, cx);
                 let thumbnail = self.thumbnail_info.get(&row.key).cloned().flatten();
-                // Fixed tile width keeps columns stable; content is centered
-                // within each tile so labels sit under the icon.
                 let mut tile = div()
                     .w(tile_width)
                     .flex()
@@ -1086,7 +1016,6 @@ impl FileList {
                 false,
             )
         } else {
-            // Alternating bands are a list-only reading aid; grid tiles stay uniform.
             let stripe = if !grid && index.is_multiple_of(2) {
                 tokens.colors.surface
             } else {
@@ -1125,11 +1054,7 @@ impl FileList {
                 this.click_index(index, modifiers.control, modifiers.shift, cx);
             }))
             .child(content);
-        // Directory cells are drop destinations in their own right. The exact
-        // path was prepared with the row, so render only clones an `Arc`.
         let into = row.into.clone();
-        // A drag gesture never produces a click, so an unselected cell cannot
-        // rely on the selection payload. Selected cells drag the whole selection.
         let payload = if selected {
             &self.dnd_payload
         } else {
@@ -1162,20 +1087,28 @@ impl Render for FileList {
         let tokens = cx.theme().semantic_tokens();
         let spacing = &tokens.spacing;
         let header_height = tokens.typography.md.line_height + spacing.sm;
-        let mut header = div()
-            .flex()
-            .items_center()
-            .h(header_height)
-            .bg(tokens.colors.surface)
-            .text_color(tokens.colors.muted_foreground)
-            .border_b(tokens.spacing.hairline)
-            .border_color(tokens.colors.border);
-        for column in [
+        let columns = [
             ListColumn::Name,
             ListColumn::Size,
             ListColumn::Modified,
             ListColumn::Kind,
-        ] {
+        ];
+        let mut header = div()
+            .flex()
+            .items_center()
+            .h(header_height)
+            .text_color(tokens.colors.muted_foreground);
+        for (i, column) in columns.into_iter().enumerate() {
+            if i > 0 {
+                header = header.child(
+                    div()
+                        .w(tokens.spacing.hairline)
+                        .h(header_height * 0.5)
+                        .flex_shrink_0()
+                        .self_center()
+                        .bg(tokens.colors.border),
+                );
+            }
             let active = self.options.sort_key == column.sort_key();
             let indicator: &'static str = if active {
                 match self.options.sort_direction {
@@ -1189,12 +1122,12 @@ impl Render for FileList {
                 .flex()
                 .items_center()
                 .gap(tokens.spacing.xs)
-                .child(column.label())
-                .child(indicator);
+                .when(!indicator.is_empty(), |el| el.child(indicator))
+                .child(column.label());
             let cell = self
                 .cell(column, content, spacing)
                 .id(("sort", column as usize))
-                .text_size(tokens.typography.sm.size)
+                .text_size(tokens.typography.xs.size)
                 .text_color(if active {
                     tokens.colors.foreground
                 } else {
@@ -1214,13 +1147,8 @@ impl Render for FileList {
         )
         .with_scroll_handle(&self.scroll_handle)
         .track_scroll(&self.scroll_handle);
-        // `with_scroll_handle` keeps cross-axis measurement off the frame path
-        // but rebuilds the base without overflow; restore vertical scrolling.
         rows.style().overflow.x = Some(Overflow::Hidden);
         rows.style().overflow.y = Some(Overflow::Scroll);
-        // The scrollbar overlays only the rows viewport, not the header or the
-        // error line, and reuses the virtual list's handle so dragging the
-        // thumb scrolls the same offset the range callback reads.
         let rows = div().relative().flex_1().child(rows.flex_1()).child(
             Scrollbar::vertical(&self.scroll_handle)
                 .id("view-scrollbar")
@@ -1273,8 +1201,6 @@ impl Render for FileList {
                     if !event.modifiers.control {
                         return;
                     }
-                    // Body is the virtual list's parent, so stopping here keeps
-                    // Ctrl+scroll from moving the list while ordinary scroll passes through.
                     let direction = match event.delta {
                         ScrollDelta::Pixels(delta) if delta.y > Pixels::ZERO => -1,
                         ScrollDelta::Pixels(delta) if delta.y < Pixels::ZERO => 1,
@@ -1289,7 +1215,6 @@ impl Render for FileList {
                     };
                     let snapshot = settings.step_icon_size_scale(direction);
                     settings.queue_write_debounced(cx.background_executor());
-                    // The host owns the settings fan-out to both retained children.
                     cx.emit(FileListEvent::SettingsChanged(snapshot));
                 }),
             );

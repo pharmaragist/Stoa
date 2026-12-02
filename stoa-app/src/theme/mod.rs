@@ -314,6 +314,11 @@ fn install(
         last_error,
     });
     component::apply(cx, &sets, theme_mode);
+    let colors = match theme_mode {
+        ThemeMode::Light => sets.light.colors,
+        ThemeMode::Dark => sets.dark.colors,
+    };
+    crate::system_icons::sync_theme(cx, &colors);
 }
 
 #[cfg(test)]

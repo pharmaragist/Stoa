@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
 use sysinfo::Disks;
 
 #[cfg(unix)]
@@ -8,7 +10,39 @@ use std::ffi::OsString;
 #[cfg(unix)]
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
-use serde::{Deserialize, Serialize};
+const NETWORK_FS: [&str; 6] = ["nfs", "cifs", "smb", "sshfs", "fuse.sshfs", "davfs"];
+
+const PSEUDO_FS: [&str; 26] = [
+    "proc",
+    "sysfs",
+    "devtmpfs",
+    "devpts",
+    "tmpfs",
+    "ramfs",
+    "overlay",
+    "squashfs",
+    "securityfs",
+    "debugfs",
+    "tracefs",
+    "mqueue",
+    "hugetlbfs",
+    "bpf",
+    "pstore",
+    "fusectl",
+    "fuse.gvfsd-fuse",
+    "fuse.portal",
+    "nsfs",
+    "autofs",
+    "binfmt_misc",
+    "configfs",
+    "efivarfs",
+    "selinuxfs",
+    "rpc_pipefs",
+    "nfsd",
+];
+
+const HIDDEN_MOUNT_PREFIXES: [&str; 4] =
+    ["/snap", "/var/lib/docker", "/var/lib/flatpak", "/run/user"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SidebarEvent {
@@ -20,11 +54,20 @@ pub enum SidebarEvent {
     GoForward,
     GoToParent,
     Resized,
+    Eject(PathBuf),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PinDrag {
     pub path: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DriveInfo {
+    pub total: u64,
+    pub available: u64,
+    pub removable: bool,
+    pub network: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,7 +79,7 @@ pub(crate) enum SidebarRow {
     Drive {
         label: String,
         path: PathBuf,
-        detail: String,
+        info: DriveInfo,
     },
     Pin {
         path: PathBuf,
@@ -57,23 +100,17 @@ impl SidebarRow {
             Self::Pin { path } => file_name_or_full(path),
         }
     }
-
-    pub(crate) fn detail(&self) -> Option<&str> {
-        match self {
-            Self::Drive { detail, .. } => Some(detail),
-            _ => None,
-        }
-    }
 }
 
 fn file_name_or_full(path: &Path) -> String {
-    path.file_name()
-        .and_then(|n| (!n.is_empty()).then(|| n.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+    path.file_name().filter(|n| !n.is_empty()).map_or_else(
+        || path.to_string_lossy().into_owned(),
+        |n| n.to_string_lossy().into_owned(),
+    )
 }
 
 pub(crate) fn activate_event(row: &SidebarRow) -> SidebarEvent {
-    SidebarEvent::Navigate(row.path().expect("row has path").to_path_buf())
+    SidebarEvent::Navigate(row.path().map(Path::to_path_buf).unwrap_or_default())
 }
 
 pub(crate) fn unpin_event(row: &SidebarRow) -> Option<SidebarEvent> {
@@ -81,63 +118,6 @@ pub(crate) fn unpin_event(row: &SidebarRow) -> Option<SidebarEvent> {
         SidebarRow::Pin { path } => Some(SidebarEvent::Unpin(path.clone())),
         _ => None,
     }
-}
-
-pub(crate) fn places() -> Vec<SidebarRow> {
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
-    [
-        ("Home", Some(home.clone())),
-        ("Desktop", dirs::desktop_dir()),
-        ("Documents", dirs::document_dir()),
-        ("Downloads", dirs::download_dir()),
-        ("Music", dirs::audio_dir()),
-        ("Pictures", dirs::picture_dir()),
-        ("Videos", dirs::video_dir()),
-        ("Trash", Some(dirs::data_dir().unwrap_or_else(|| home.clone()).join("Trash").join("files"))),
-    ]
-    .into_iter()
-    .map(|(label, dir)| SidebarRow::Place {
-        label,
-        path: dir.unwrap_or_else(|| home.join(label)),
-    })
-    .collect()
-}
-
-pub(crate) fn drives() -> Vec<SidebarRow> {
-    let disks = Disks::new_with_refreshed_list();
-    let mut seen = HashSet::new();
-    let mut rows: Vec<SidebarRow> = disks
-        .list()
-        .iter()
-        .filter_map(|disk| {
-            let path = disk.mount_point().to_path_buf();
-            if !seen.insert(path.clone()) {
-                return None;
-            }
-            if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("efi"))
-                && path.parent().is_some_and(|p| p == Path::new("/") || p == Path::new("/boot"))
-            {
-                return None;
-            }
-            let fs_type = disk.file_system().to_string_lossy().trim().to_owned();
-            if is_pseudo_fs(&fs_type) {
-                return None;
-            }
-            let label = if path == Path::new("/") {
-                "Root".to_owned()
-            } else {
-                file_name_or_full(&path)
-            };
-            let detail = format!("{} ({})", path.display(), fs_type);
-            Some(SidebarRow::Drive {
-                label,
-                path,
-                detail,
-            })
-        })
-        .collect();
-    rows.sort_by(|a, b| a.path().cmp(&b.path()));
-    rows
 }
 
 pub(crate) struct SidebarRows {
@@ -157,35 +137,75 @@ pub(crate) fn load_rows(pins_path: &Path) -> SidebarRows {
     }
 }
 
+pub(crate) fn places() -> Vec<SidebarRow> {
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+    let trash = dirs::data_dir()
+        .unwrap_or_else(|| home.clone())
+        .join("Trash")
+        .join("files");
+    [
+        ("Home", Some(home.clone())),
+        ("Desktop", dirs::desktop_dir()),
+        ("Documents", dirs::document_dir()),
+        ("Downloads", dirs::download_dir()),
+        ("Music", dirs::audio_dir()),
+        ("Pictures", dirs::picture_dir()),
+        ("Videos", dirs::video_dir()),
+        ("Trash", Some(trash)),
+    ]
+    .into_iter()
+    .map(|(label, dir)| SidebarRow::Place {
+        label,
+        path: dir.unwrap_or_else(|| home.join(label)),
+    })
+    .collect()
+}
+
 fn is_pseudo_fs(fs_type: &str) -> bool {
-    const PSEUDO: &[&str] = &[
-        "proc",
-        "sysfs",
-        "devtmpfs",
-        "tmpfs",
-        "ramfs",
-        "overlay",
-        "squashfs",
-        "devpts",
-        "securityfs",
-        "debugfs",
-        "tracefs",
-        "mqueue",
-        "hugetlbfs",
-        "bpf",
-        "pstore",
-        "fusectl",
-        "fuse.gvfsd-fuse",
-        "nsfs",
-        "autofs",
-        "binfmt_misc",
-        "configfs",
-        "efivarfs",
-        "selinuxfs",
-        "rpc_pipefs",
-        "nfsd",
-    ];
-    fs_type.starts_with("cgroup") || PSEUDO.contains(&fs_type)
+    fs_type.starts_with("cgroup") || PSEUDO_FS.contains(&fs_type)
+}
+
+fn is_hidden_mount(path: &Path) -> bool {
+    HIDDEN_MOUNT_PREFIXES.iter().any(|p| path.starts_with(p))
+        || (path
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("efi"))
+            && path
+                .parent()
+                .is_some_and(|p| p == Path::new("/") || p == Path::new("/boot")))
+}
+
+pub(crate) fn drives() -> Vec<SidebarRow> {
+    let disks = Disks::new_with_refreshed_list();
+    let mut seen = HashSet::new();
+    let mut rows: Vec<SidebarRow> = disks
+        .list()
+        .iter()
+        .filter_map(|disk| {
+            let path = disk.mount_point().to_path_buf();
+            let fs_type = disk.file_system().to_string_lossy().trim().to_lowercase();
+            if is_pseudo_fs(&fs_type) || is_hidden_mount(&path) || !seen.insert(path.clone()) {
+                return None;
+            }
+            let label = if path == Path::new("/") {
+                "Root".to_owned()
+            } else {
+                file_name_or_full(&path)
+            };
+            let info = DriveInfo {
+                total: disk.total_space(),
+                available: disk.available_space(),
+                removable: disk.is_removable(),
+                network: NETWORK_FS.iter().any(|n| fs_type.starts_with(n)),
+            };
+            Some(SidebarRow::Drive { label, path, info })
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        let root = |r: &SidebarRow| r.path() != Some(Path::new("/"));
+        root(a).cmp(&root(b)).then_with(|| a.path().cmp(&b.path()))
+    });
+    rows
 }
 
 #[cfg(unix)]
@@ -198,18 +218,6 @@ fn path_bytes(path: &Path) -> &[u8] {
     path.to_str().map(str::as_bytes).unwrap_or_default()
 }
 
-fn encode_path(path: &Path) -> String {
-    let mut encoded = String::new();
-    for &b in path_bytes(path) {
-        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'~') {
-            encoded.push(b as char);
-        } else {
-            encoded.push_str(&format!("%{b:02X}"));
-        }
-    }
-    encoded
-}
-
 #[cfg(unix)]
 fn path_from_bytes(bytes: Vec<u8>) -> PathBuf {
     PathBuf::from(OsString::from_vec(bytes))
@@ -218,6 +226,19 @@ fn path_from_bytes(bytes: Vec<u8>) -> PathBuf {
 #[cfg(not(unix))]
 fn path_from_bytes(bytes: Vec<u8>) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn encode_path(path: &Path) -> String {
+    path_bytes(path)
+        .iter()
+        .map(|&b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'~') {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
 }
 
 fn decode_path(encoded: &str) -> Option<PathBuf> {
@@ -251,15 +272,17 @@ pub fn default_pins_path() -> PathBuf {
 }
 
 pub fn load_pins(path: &Path) -> Vec<PathBuf> {
-    let Ok(contents) = fs::read_to_string(path) else {
+    let Some(file) = fs::read_to_string(path)
+        .ok()
+        .and_then(|contents| toml::from_str::<PinsFile>(&contents).ok())
+    else {
         return Vec::new();
     };
-    let Ok(file) = toml::from_str::<PinsFile>(&contents) else {
-        return Vec::new();
-    };
+    let mut seen = HashSet::new();
     file.pins
-        .into_iter()
-        .filter_map(|encoded| decode_path(&encoded))
+        .iter()
+        .filter_map(|encoded| decode_path(encoded))
+        .filter(|p| seen.insert(p.clone()))
         .collect()
 }
 

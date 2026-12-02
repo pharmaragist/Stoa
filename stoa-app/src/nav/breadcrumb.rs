@@ -13,33 +13,30 @@ pub struct BreadcrumbPath {
 
 impl BreadcrumbPath {
     pub fn parse(path: &Path) -> Self {
+        Self::parse_with_home(path, None)
+    }
+
+    pub fn parse_with_home(path: &Path, home: Option<&Path>) -> Self {
+        if let Some(home) = home.filter(|h| !h.as_os_str().is_empty())
+            && let Ok(rest) = path.strip_prefix(home)
+        {
+            let mut segments = Vec::with_capacity(1 + rest.components().count());
+            let mut accumulated = home.to_path_buf();
+
+            segments.push(BreadcrumbSegment {
+                label: "Home".into(),
+                path: accumulated.clone(),
+            });
+
+            Self::push_components(rest, &mut accumulated, &mut segments);
+            return Self { segments };
+        }
+
         let mut segments = Vec::with_capacity(path.components().count());
         let mut accumulated = PathBuf::with_capacity(path.as_os_str().as_encoded_bytes().len());
 
-        for component in path.components() {
-            let raw = component.as_os_str();
+        Self::push_components(path, &mut accumulated, &mut segments);
 
-            // `components` already drops empty names, repeated separators and
-            // trailing separators. Guard again so a malformed `OsStr` cannot
-            // create a blank crumb or desynchronise `accumulated` from labels.
-            if raw.is_empty() {
-                continue;
-            }
-            let label = raw.to_string_lossy().into_owned();
-            if label.is_empty() {
-                continue;
-            }
-
-            // Keep the exact bytes for navigation; only the label is lossy.
-            accumulated.push(raw);
-            segments.push(BreadcrumbSegment {
-                label,
-                path: accumulated.clone(),
-            });
-        }
-
-        // Empty input (or a path whose components all collapsed away) is shown
-        // as the current directory so rendering always has at least one crumb.
         if segments.is_empty() {
             segments.push(BreadcrumbSegment {
                 label: ".".into(),
@@ -48,6 +45,28 @@ impl BreadcrumbPath {
         }
 
         Self { segments }
+    }
+
+    fn push_components(
+        path: &Path,
+        accumulated: &mut PathBuf,
+        segments: &mut Vec<BreadcrumbSegment>,
+    ) {
+        for component in path.components() {
+            let raw = component.as_os_str();
+            if raw.is_empty() {
+                continue;
+            }
+            let label = raw.to_string_lossy().into_owned();
+            if label.is_empty() {
+                continue;
+            }
+            accumulated.push(raw);
+            segments.push(BreadcrumbSegment {
+                label,
+                path: accumulated.clone(),
+            });
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -277,5 +296,64 @@ mod tests {
         assert_eq!(parsed.last().unwrap().path, expected);
         assert_eq!(parsed.segments[1].path.as_os_str(), expected.as_os_str());
         assert_eq!(parsed.parent().unwrap().path, Path::new("/"));
+    }
+
+    #[test]
+    fn parse_with_home_roots_at_home_directory() {
+        let home = Path::new("/home/user");
+        let parsed = BreadcrumbPath::parse_with_home(Path::new("/home/user"), Some(home));
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed.segments[0].label, "Home");
+        assert_eq!(parsed.segments[0].path, home);
+        assert!(parsed.parent().is_none());
+    }
+
+    #[test]
+    fn parse_with_home_expands_nested_children() {
+        let home = Path::new("/home/user");
+        let parsed =
+            BreadcrumbPath::parse_with_home(Path::new("/home/user/Documents/projects"), Some(home));
+        let labels: Vec<&str> = parsed
+            .segments
+            .iter()
+            .map(|item| item.label.as_str())
+            .collect();
+        assert_eq!(labels, ["Home", "Documents", "projects"]);
+
+        let paths: Vec<_> = parsed
+            .segments
+            .iter()
+            .map(|item| item.path.clone())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                Path::new("/home/user").to_path_buf(),
+                Path::new("/home/user/Documents").to_path_buf(),
+                Path::new("/home/user/Documents/projects").to_path_buf(),
+            ]
+        );
+        assert_eq!(parsed.parent().unwrap().label, "Documents");
+    }
+
+    #[test]
+    fn parse_with_home_falls_back_to_root_outside_home() {
+        let home = Path::new("/home/user");
+
+        let outside = BreadcrumbPath::parse_with_home(Path::new("/etc/systemd"), Some(home));
+        let outside_labels: Vec<&str> = outside
+            .segments
+            .iter()
+            .map(|item| item.label.as_str())
+            .collect();
+        assert_eq!(outside_labels, ["/", "etc", "systemd"]);
+
+        let sibling = BreadcrumbPath::parse_with_home(Path::new("/home/user2/docs"), Some(home));
+        let sibling_labels: Vec<&str> = sibling
+            .segments
+            .iter()
+            .map(|item| item.label.as_str())
+            .collect();
+        assert_eq!(sibling_labels, ["/", "home", "user2", "docs"]);
     }
 }

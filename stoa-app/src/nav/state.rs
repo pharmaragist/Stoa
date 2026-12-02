@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use super::{BreadcrumbPath, History, LocationBar, resolve_location};
+use crate::list::ViewMode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavSource {
@@ -16,6 +17,8 @@ pub enum NavEvent {
     Navigated { path: PathBuf, source: NavSource },
     LocationOpened,
     LocationCancelled,
+    ToggleSearch,
+    SetViewMode(ViewMode),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

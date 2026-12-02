@@ -2,13 +2,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px,
 };
-use gpui_component::ActiveTheme as _;
 use gpui_component::input::{Escape, Input, InputEvent, InputState};
+use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, Size};
 use stoa_core::api::{Entry, ListOptions};
 
 use super::controller::normalize_selection;
@@ -38,7 +39,7 @@ impl FilterBar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search folder…"));
         let subscription = cx.subscribe(&input, |this: &mut Self, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 let query = this.input.read(cx).value().to_string();
@@ -77,6 +78,10 @@ impl FilterBar {
 
     pub fn is_active(&self) -> bool {
         self.controller.is_active()
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.editing || self.is_active() || self.error.is_some()
     }
 
     pub fn error(&self) -> Option<&str> {
@@ -275,7 +280,7 @@ impl EventEmitter<FilterEvent> for FilterBar {}
 impl Render for FilterBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = cx.theme().semantic_tokens();
-        let visible = self.editing || self.is_active() || self.error.is_some();
+        let visible = self.is_visible();
 
         let root = div()
             .id(theme_element_id("filter-bar"))
@@ -291,24 +296,19 @@ impl Render for FilterBar {
         }
 
         let match_count = self.controller.results().len();
+        let has_query = !self.input.read(cx).value().is_empty();
         let max_popup_w = (window.viewport_size().width - px(32.))
-            .max(px(180.))
-            .min(px(380.));
+            .max(px(240.))
+            .min(px(360.));
 
         let mut popup = div()
             .id(theme_element_id("filter-popup"))
             .w(max_popup_w)
             .max_w_full()
-            .overflow_hidden()
             .flex()
             .flex_col()
-            .bg(tokens.colors.surface)
-            .text_color(tokens.colors.foreground)
-            .text_size(tokens.typography.md.size)
-            .rounded(tokens.radius.md)
-            .border_1()
-            .border_color(tokens.colors.border)
-            .shadow_md()
+            .gap(px(8.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_action(cx.listener(|this: &mut Self, _: &Escape, window, cx| {
                 this.clear(window, cx);
             }))
@@ -322,48 +322,74 @@ impl Render for FilterBar {
                 div()
                     .id(theme_element_id("filter-input"))
                     .w_full()
-                    .h(px(40.))
-                    .px(tokens.spacing.sm)
+                    .h(px(50.))
+                    .pl(px(18.))
+                    .pr(px(10.))
+                    .rounded(px(24.))
+                    .bg(tokens.colors.surface)
+                    .text_color(tokens.colors.foreground)
+                    .shadow_md()
                     .flex()
                     .items_center()
-                    .gap(tokens.spacing.xs)
+                    .gap(px(12.))
+                    .child(
+                        Icon::new(IconName::Search)
+                            .with_size(Size::Medium)
+                            .flex_shrink_0()
+                            .text_color(if self.editing {
+                                tokens.colors.accent
+                            } else {
+                                tokens.colors.muted_foreground
+                            }),
+                    )
                     .child(
                         div().flex_1().min_w_0().child(
                             Input::new(&self.input)
                                 .appearance(false)
+                                .bordered(false)
                                 .focus_bordered(false)
+                                .with_size(Size::Medium)
+                                .px_0()
                                 .w_full(),
                         ),
                     )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .px(tokens.spacing.xs)
-                            .text_size(tokens.typography.sm.size)
-                            .text_color(tokens.colors.muted_foreground)
-                            .child(format!(
-                                "{} {}",
-                                match_count,
-                                if match_count == 1 { "match" } else { "matches" }
-                            )),
-                    )
+                    .when(has_query, |pill| {
+                        pill.child(
+                            div()
+                                .flex_shrink_0()
+                                .h(px(26.))
+                                .px(px(10.))
+                                .rounded(px(12.))
+                                .bg(tokens.colors.muted.alpha(0.55))
+                                .flex()
+                                .items_center()
+                                .text_size(px(12.))
+                                .text_color(tokens.colors.muted_foreground)
+                                .child(format!("{match_count}")),
+                        )
+                    })
                     .child(
                         div()
                             .id(theme_element_id("filter-close"))
+                            .w(px(32.))
+                            .h(px(32.))
+                            .rounded(px(14.))
                             .flex_shrink_0()
-                            .px(tokens.spacing.xs)
-                            .py(tokens.spacing.xxs)
-                            .rounded(tokens.radius.sm)
-                            .text_size(tokens.typography.md.size)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
                             .text_color(tokens.colors.muted_foreground)
                             .hover(|s| {
-                                s.bg(tokens.colors.background)
+                                s.bg(tokens.colors.muted.alpha(0.75))
                                     .text_color(tokens.colors.foreground)
                             })
+                            .active(|s| s.bg(tokens.colors.muted))
                             .on_click(cx.listener(|this: &mut Self, _: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
                                 this.clear(window, cx);
                             }))
-                            .child("×"),
+                            .child(Icon::new(IconName::Close).with_size(Size::Small)),
                     ),
             );
 
@@ -372,10 +398,11 @@ impl Render for FilterBar {
                 div()
                     .id(theme_element_id("filter-error"))
                     .w_full()
-                    .px(tokens.spacing.sm)
-                    .py(tokens.spacing.xs)
-                    .border_t_1()
-                    .border_color(tokens.colors.border)
+                    .px(px(18.))
+                    .py(px(10.))
+                    .rounded(px(18.))
+                    .bg(tokens.colors.surface)
+                    .shadow_md()
                     .text_color(tokens.colors.destructive)
                     .text_size(tokens.typography.xs.size)
                     .child(error.clone()),

@@ -88,6 +88,7 @@ pub struct SettingsSnapshot {
     pub grid_icon_size_scale: f32,
     pub view_mode: ViewMode,
     pub sidebar_width: f32,
+    pub always_show_breadcrumbs: bool,
 }
 
 impl Default for SettingsSnapshot {
@@ -99,6 +100,7 @@ impl Default for SettingsSnapshot {
             grid_icon_size_scale: DEFAULT_GRID_ICON_SCALE,
             view_mode: ViewMode::List,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH_STEPS,
+            always_show_breadcrumbs: false,
         }
     }
 }
@@ -611,6 +613,7 @@ impl Render for SettingsPopup {
         let icons = popup.clone();
         let thumbnails = popup.clone();
         let grid = popup.clone();
+        let breadcrumbs = popup.clone();
         let decrease = popup.clone();
         let increase = popup.clone();
 
@@ -665,6 +668,20 @@ impl Render for SettingsPopup {
                                 } else {
                                     ViewMode::List
                                 };
+                                this.edit(next, cx);
+                            });
+                        }
+                    }),
+            )
+            .child(
+                Checkbox::new("settings-always-show-breadcrumbs")
+                    .label("Always show breadcrumbs")
+                    .checked(snapshot.always_show_breadcrumbs)
+                    .on_click(move |checked, _, cx| {
+                        if let Some(popup) = breadcrumbs.upgrade() {
+                            popup.update(cx, |this, cx| {
+                                let mut next = this.session.snapshot();
+                                next.always_show_breadcrumbs = *checked;
                                 this.edit(next, cx);
                             });
                         }

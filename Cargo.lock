@@ -6006,6 +6006,7 @@ dependencies = [
  "gpui-pre-platform",
  "humansize",
  "ignore",
+ "libc",
  "md-5",
  "mime_guess",
  "notify",

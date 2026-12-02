@@ -1,15 +1,19 @@
-// TODO: MOVE WATCHING KDE TOKENS TO COLORS OR THEME
 use std::{
     borrow::Cow,
     collections::HashMap,
     fs,
     path::PathBuf,
-    sync::{OnceLock, RwLock},
+    sync::{
+        OnceLock, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use freedesktop_icons::lookup;
-use gpui::{AssetSource, Result, SharedString};
+use gpui::{App, AssetSource, Hsla, ImageSource, Resource, Result, SharedString};
 use gpui_kit_assets::AllAssets;
+
+use crate::theme::ColorRoles;
 
 const PREFIX: &str = "system-icons/";
 const FALLBACK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2" fill="none" stroke="currentColor" stroke-width="2"/></svg>"#;
@@ -54,10 +58,79 @@ pub(crate) const SIDEBAR_FOLDER_ICON: &str = "system-icons/symbolic/folder-symbo
 pub(crate) const SIDEBAR_HARD_DRIVE_ICON: &str = "system-icons/symbolic/drive-harddisk-symbolic";
 pub(crate) const SIDEBAR_STAR_ICON: &str = "system-icons/symbolic/starred-symbolic";
 pub(crate) const SIDEBAR_TRASH_ICON: &str = "system-icons/symbolic/user-trash-symbolic";
+pub(crate) const SIDEBAR_USB_DRIVE_ICON: &str =
+    "system-icons/symbolic/drive-removable-media-symbolic";
+pub(crate) const SIDEBAR_NETWORK_DRIVE_ICON: &str = "system-icons/symbolic/folder-remote-symbolic";
+pub(crate) const SIDEBAR_EJECT_ICON: &str = "system-icons/symbolic/media-eject-symbolic";
 
 static CACHE: OnceLock<RwLock<HashMap<String, Option<Vec<u8>>>>> = OnceLock::new();
+static PALETTE: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
+static VERSIONED_PATHS: OnceLock<RwLock<HashMap<SharedString, SharedString>>> = OnceLock::new();
+static ICON_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 pub struct SystemIcons;
+
+fn hex_color(color: Hsla) -> String {
+    let rgba = u32::from(gpui::Rgba::from(color));
+    format!("#{:06x}", rgba >> 8)
+}
+
+fn palette_from(colors: &ColorRoles) -> HashMap<String, String> {
+    HashMap::from([
+        (
+            "ColorScheme-Text".to_owned(),
+            hex_color(colors.on_surface()),
+        ),
+        (
+            "ColorScheme-Background".to_owned(),
+            hex_color(colors.surface()),
+        ),
+        (
+            "ColorScheme-Highlight".to_owned(),
+            hex_color(colors.primary()),
+        ),
+        (
+            "ColorScheme-HighlightedText".to_owned(),
+            hex_color(colors.on_primary()),
+        ),
+    ])
+}
+
+fn palette() -> HashMap<String, String> {
+    PALETTE
+        .get_or_init(|| RwLock::new(HashMap::new()))
+        .read()
+        .unwrap()
+        .clone()
+}
+
+/// Rebuild the icon palette from the active Stoa theme tokens and drop every
+/// processed SVG plus its decoded image so the next paint uses the new colors.
+pub fn sync_theme(cx: &mut App, colors: &ColorRoles) {
+    let next = palette_from(colors);
+    let palette = PALETTE.get_or_init(|| RwLock::new(HashMap::new()));
+    {
+        let mut current = palette.write().unwrap();
+        if *current == next {
+            return;
+        }
+        *current = next;
+    }
+
+    ICON_GENERATION.fetch_add(1, Ordering::Relaxed);
+    if let Some(versioned) = VERSIONED_PATHS.get() {
+        versioned.write().unwrap().clear();
+    }
+
+    let cached = {
+        let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+        std::mem::take(&mut *cache.write().unwrap())
+    };
+    for spec in cached.into_keys() {
+        let path: SharedString = format!("{PREFIX}{spec}").into();
+        ImageSource::Resource(Resource::Embedded(path)).remove_asset(cx);
+    }
+}
 
 fn kdeglobals_content() -> Option<String> {
     let config_dir = std::env::var_os("XDG_CONFIG_HOME")
@@ -85,117 +158,32 @@ fn kde_icon_theme() -> Option<String> {
     None
 }
 
-fn parse_kde_rgb(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if let Some(hex) = trimmed.strip_prefix('#') {
-        let clean = hex.trim();
-        if clean.len() == 6 && clean.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Some(format!("#{}", clean.to_ascii_lowercase()));
+fn active_themes() -> &'static [String] {
+    static THEMES: OnceLock<Vec<String>> = OnceLock::new();
+    THEMES.get_or_init(|| {
+        let mut themes = Vec::new();
+        if let Some(kde) = kde_icon_theme() {
+            themes.push(kde);
         }
-        return None;
-    }
-
-    let mut parts = trimmed.split(',').map(|p| p.trim().parse::<u8>().ok());
-    let (Some(r), Some(g), Some(b)) = (parts.next()?, parts.next()?, parts.next()?) else {
-        return None;
-    };
-    if parts.next().is_some() {
-        return None;
-    }
-    Some(format!("#{r:02x}{g:02x}{b:02x}"))
-}
-
-fn load_kde_scheme_colors() -> HashMap<String, String> {
-    let mut colors = HashMap::new();
-
-    let Some(content) = kdeglobals_content() else {
-        return colors;
-    };
-
-    let mut section = String::new();
-    let mut accent: Option<String> = None;
-    let mut view_fg: Option<String> = None;
-    let mut view_bg: Option<String> = None;
-    let mut window_fg: Option<String> = None;
-    let mut window_bg: Option<String> = None;
-    let mut selection_bg: Option<String> = None;
-    let mut selection_fg: Option<String> = None;
-
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
-            continue;
-        }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            section = trimmed.to_owned();
-            continue;
-        }
-        let Some((key, val)) = trimmed.split_once('=') else {
-            continue;
-        };
-        let key = key.trim();
-        let val = val.trim();
-
-        match section.as_str() {
-            "[General]" => {
-                if key == "AccentColor" {
-                    accent = parse_kde_rgb(val);
-                }
+        if let Some(gtk) = freedesktop_icons::default_theme_gtk() {
+            if !themes.contains(&gtk) {
+                themes.push(gtk);
             }
-            "[Colors:View]" => match key {
-                "ForegroundNormal" => view_fg = parse_kde_rgb(val),
-                "BackgroundNormal" => view_bg = parse_kde_rgb(val),
-                _ => {}
-            },
-            "[Colors:Window]" => match key {
-                "ForegroundNormal" => window_fg = parse_kde_rgb(val),
-                "BackgroundNormal" => window_bg = parse_kde_rgb(val),
-                _ => {}
-            },
-            "[Colors:Selection]" => match key {
-                "ForegroundNormal" => selection_fg = parse_kde_rgb(val),
-                "BackgroundNormal" => selection_bg = parse_kde_rgb(val),
-                _ => {}
-            },
-            _ => {}
         }
-    }
-
-    if let Some(c) = view_fg.or(window_fg) {
-        colors.insert("ColorScheme-Text".to_owned(), c);
-    }
-    if let Some(c) = view_bg.or(window_bg) {
-        colors.insert("ColorScheme-Background".to_owned(), c);
-    }
-    if let Some(c) = accent.or(selection_bg) {
-        colors.insert("ColorScheme-Highlight".to_owned(), c);
-    }
-    if let Some(c) = selection_fg {
-        colors.insert("ColorScheme-HighlightedText".to_owned(), c);
-    }
-
-    colors
+        for fallback in ["breeze-dark", "breeze", "hicolor"] {
+            if !themes.iter().any(|t| t == fallback) {
+                themes.push(fallback.to_owned());
+            }
+        }
+        themes
+    })
 }
 
-fn active_themes() -> Vec<String> {
-    let mut themes = Vec::new();
-    if let Some(kde) = kde_icon_theme() {
-        themes.push(kde);
-    }
-    if let Some(gtk) = freedesktop_icons::default_theme_gtk() {
-        if !themes.contains(&gtk) {
-            themes.push(gtk);
-        }
-    }
-    for fallback in ["breeze-dark", "breeze", "hicolor"] {
-        if !themes.iter().any(|t| t == fallback) {
-            themes.push(fallback.to_owned());
-        }
-    }
-    themes
-}
-
-fn process_kde_svg(bytes: Vec<u8>, symbolic: bool) -> Vec<u8> {
+fn process_svg(
+    bytes: Vec<u8>,
+    symbolic: bool,
+    mut scheme_colors: HashMap<String, String>,
+) -> Vec<u8> {
     let Ok(svg) = String::from_utf8(bytes) else {
         return Vec::new();
     };
@@ -203,7 +191,6 @@ fn process_kde_svg(bytes: Vec<u8>, symbolic: bool) -> Vec<u8> {
         return svg.into_bytes();
     }
 
-    let mut scheme_colors = load_kde_scheme_colors();
     let mut svg_no_style = svg.clone();
 
     if let (Some(style_start), Some(style_end)) = (svg.find("<style"), svg.find("</style>")) {
@@ -305,7 +292,7 @@ fn process_kde_svg(bytes: Vec<u8>, symbolic: bool) -> Vec<u8> {
             scheme_colors
                 .get("ColorScheme-Text")
                 .map(String::as_str)
-                .unwrap_or("#eff0f1")
+                .unwrap_or("currentColor")
         };
         let color = matched_color.unwrap_or(fallback_color);
 
@@ -340,6 +327,7 @@ impl AssetSource for SystemIcons {
         let Some(spec) = path.strip_prefix(PREFIX) else {
             return AllAssets.load(path);
         };
+        let spec = spec.split('?').next().unwrap_or(spec);
 
         let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
         if let Some(cached) = cache.read().unwrap().get(spec) {
@@ -355,30 +343,31 @@ impl AssetSource for SystemIcons {
             None => (false, spec),
         };
 
+        let symbolic_name = if symbolic_only && !name.ends_with("-symbolic") {
+            Cow::Owned(format!("{name}-symbolic"))
+        } else {
+            Cow::Borrowed(name)
+        };
+        let base_name = name.strip_suffix("-symbolic").unwrap_or(name);
         let mut resolved_path = None;
         for theme in active_themes() {
+            let theme = theme.as_str();
             let candidate = if symbolic_only {
-                let sym = if name.ends_with("-symbolic") {
-                    name.to_owned()
-                } else {
-                    format!("{name}-symbolic")
-                };
-                lookup(&sym)
-                    .with_theme(&theme)
+                lookup(&symbolic_name)
+                    .with_theme(theme)
                     .with_size(24)
                     .with_cache()
                     .find()
                     .or_else(|| {
-                        let base = name.strip_suffix("-symbolic").unwrap_or(name);
-                        lookup(base)
-                            .with_theme(&theme)
+                        lookup(base_name)
+                            .with_theme(theme)
                             .with_size(22)
                             .with_cache()
                             .find()
                     })
             } else {
                 lookup(name)
-                    .with_theme(&theme)
+                    .with_theme(theme)
                     .with_size(64)
                     .with_cache()
                     .find()
@@ -393,7 +382,7 @@ impl AssetSource for SystemIcons {
             let is_svg = p.extension().and_then(|e| e.to_str()) == Some("svg");
             let raw = fs::read(p).ok()?;
             if is_svg {
-                Some(process_kde_svg(raw, symbolic_only))
+                Some(process_svg(raw, symbolic_only, palette()))
             } else {
                 Some(raw)
             }
@@ -419,7 +408,27 @@ pub fn spawn_discovery() -> std::thread::JoinHandle<()> {
     std::thread::spawn(|| {})
 }
 
-pub fn install(_cx: &mut gpui::App) {}
+fn versioned_icon(path: &str) -> SharedString {
+    let cache = VERSIONED_PATHS.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Some(versioned) = cache.read().unwrap().get(path) {
+        return versioned.clone();
+    }
+
+    let mut cache = cache.write().unwrap();
+    if let Some(versioned) = cache.get(path) {
+        return versioned.clone();
+    }
+    let versioned: SharedString =
+        format!("{path}?v={}", ICON_GENERATION.load(Ordering::Relaxed)).into();
+    cache.insert(path.into(), versioned.clone());
+    versioned
+}
+
+pub fn install(cx: &mut gpui::App) {
+    gpui_component::set_icon_resolver(cx, |path, _| {
+        path.starts_with(PREFIX).then(|| versioned_icon(path))
+    });
+}
 
 pub fn icon_bytes(path: &str) -> Vec<u8> {
     SystemIcons

@@ -1,3 +1,6 @@
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -5,18 +8,15 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, AppContext as _, ClickEvent, Context, Div,
-    DragMoveEvent, ElementId, Empty, EventEmitter, ExternalPaths, FontWeight,
-    InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, ParentElement as _, Pixels,
-    Render, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, WeakEntity,
-    Window, div, px, svg,
+    Animation, AnimationExt as _, AnyElement, AppContext as _, ClickEvent, ClipboardItem, Context,
+    Div, DragMoveEvent, ElementId, Empty, EventEmitter, ExternalPaths, FocusHandle, Focusable,
+    FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    ParentElement as _, Pixels, Render, SharedString, Stateful, StatefulInteractiveElement as _,
+    Styled as _, WeakEntity, Window, div, px, relative, svg, transparent_black,
 };
-use gpui_component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
-use gpui_component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, SemanticThemeTokens, Sizable as _, Size,
-};
+use gpui_component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_component::{ActiveTheme as _, Icon, IconName, SemanticThemeTokens, Sizable as _, Size};
 
-use crate::actions;
 use crate::dnd::DndPayload;
 use crate::nav::NavSnapshot;
 use crate::settings::SettingsStore;
@@ -27,52 +27,144 @@ use super::model::{
     unpin_event,
 };
 
-const HEADING_HEIGHT: Pixels = px(34.);
-const ROW_HEIGHT_SINGLE: Pixels = px(40.);
-const ROW_HEIGHT_DETAIL: Pixels = px(52.);
+const HEADING_HEIGHT: Pixels = px(36.);
+const ROW_HEIGHT: Pixels = px(44.);
+const DRIVE_ROW_HEIGHT: Pixels = px(64.);
+const PLACEHOLDER_HEIGHT: Pixels = px(56.);
+const TAIL_HEIGHT: Pixels = px(40.);
+const UNPIN_ZONE_HEIGHT: Pixels = px(48.);
 const LIST_GAP: Pixels = px(2.);
+const BUTTON_SIZE: Pixels = px(28.);
 const PILL_SPRING_DURATION: Duration = Duration::from_millis(380);
+const PILL_EXIT_DURATION: Duration = Duration::from_millis(220);
+const DRIVE_POLL: Duration = Duration::from_secs(5);
+const ANCESTOR_MIN_DEPTH: usize = 4;
+const DEFAULT_WIDTH_UNITS: f32 = 6.;
+const NETWORK_FS: [&str; 6] = ["nfs", "cifs", "smb", "sshfs", "fuse.sshfs", "davfs"];
 
 fn spring_ease(t: f32) -> f32 {
     let t = t.clamp(0., 1.);
     1. - (-7.5 * t).exp() * (9.5 * t).cos()
 }
 
-fn normalize_path(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+fn format_size(bytes: u64) -> String {
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1000. && unit < 4 {
+        value /= 1000.;
+        unit += 1;
+    }
+    let unit = ["B", "kB", "MB", "GB", "TB"][unit];
+    if value >= 100. || unit == "B" {
+        format!("{value:.0} {unit}")
+    } else {
+        format!("{value:.1} {unit}")
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct DriveInfo {
+    total: u64,
+    available: u64,
+    removable: bool,
+    network: bool,
+}
+
+fn read_drives() -> HashMap<PathBuf, DriveInfo> {
+    sysinfo::Disks::new_with_refreshed_list()
+        .iter()
+        .map(|disk| {
+            let fs = disk.file_system().to_string_lossy().to_lowercase();
+            (
+                disk.mount_point().to_path_buf(),
+                DriveInfo {
+                    total: disk.total_space(),
+                    available: disk.available_space(),
+                    removable: disk.is_removable(),
+                    network: NETWORK_FS.iter().any(|n| fs.starts_with(n)),
+                },
+            )
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Places,
+    Drives,
+    Pinned,
+}
+
+impl Section {
+    const ALL: [Section; 3] = [Section::Places, Section::Drives, Section::Pinned];
+
+    fn title(self) -> &'static str {
+        match self {
+            Section::Places => "Places",
+            Section::Drives => "Drives",
+            Section::Pinned => "Pinned",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Section::Places => "place",
+            Section::Drives => "drive",
+            Section::Pinned => "pin",
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Item {
+    Heading(Section),
+    Row(Section, usize),
+    Placeholder,
+    Tail,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 struct PillRect {
     y: Pixels,
     h: Pixels,
+    strong: bool,
 }
 
 struct DisplayRow {
     source: Arc<SidebarRow>,
     label: SharedString,
-    detail: Option<SharedString>,
     icon_path: SharedString,
     id: ElementId,
     unpin_id: Option<ElementId>,
+    eject_id: Option<ElementId>,
     group: SharedString,
-    emphasized: bool,
+}
+
+fn row_key(row: &SidebarRow, index: usize) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    match row.path() {
+        Some(path) => path.hash(&mut hasher),
+        None if !row.label().is_empty() => row.label().hash(&mut hasher),
+        None => index.hash(&mut hasher),
+    }
+    hasher.finish()
+}
+
+fn element_id(section: Section, key: u64, part: &str) -> ElementId {
+    ElementId::Name(SharedString::from(format!(
+        "sidebar-{}-{key:x}-{part}",
+        section.key()
+    )))
 }
 
 impl DisplayRow {
-    fn new(section: &'static str, index: usize, row: SidebarRow) -> Self {
+    fn new(section: Section, index: usize, row: SidebarRow) -> Self {
+        let key = row_key(&row, index);
         let label = SharedString::from(row.label());
-        let detail = row
-            .detail()
-            .map(str::to_owned)
-            .or_else(|| match &row {
-                SidebarRow::Pin { path } => path
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .map(|p| p.to_string_lossy().into_owned()),
-                _ => None,
-            })
-            .map(SharedString::from);
 
         let icon_path = SharedString::new_static(match &row {
             SidebarRow::Place { label, .. } => match *label {
@@ -90,19 +182,14 @@ impl DisplayRow {
             SidebarRow::Pin { .. } => system_icons::SIDEBAR_STAR_ICON,
         });
 
-        let emphasized = matches!(row, SidebarRow::Place { .. });
-        let unpin_id = matches!(row, SidebarRow::Pin { .. })
-            .then(|| SidebarView::row_id(section, index, "unpin"));
-
         Self {
             source: Arc::new(row),
             label,
-            detail,
             icon_path,
-            id: SidebarView::row_id(section, index, "row"),
-            unpin_id,
-            group: SharedString::from(format!("sidebar-{section}-{index}")),
-            emphasized,
+            id: element_id(section, key, "row"),
+            unpin_id: (section == Section::Pinned).then(|| element_id(section, key, "unpin")),
+            eject_id: (section == Section::Drives).then(|| element_id(section, key, "eject")),
+            group: SharedString::from(format!("sidebar-{}-{key:x}", section.key())),
         }
     }
 
@@ -131,20 +218,29 @@ pub struct SidebarView {
     places: Vec<DisplayRow>,
     drives: Vec<DisplayRow>,
     pins: Vec<DisplayRow>,
+    drive_info: HashMap<PathBuf, DriveInfo>,
+    collapsed: [bool; 3],
+    missing: HashSet<PathBuf>,
+
     nav: NavSnapshot,
     config_path: PathBuf,
     settings: Option<SettingsStore>,
     resize: Option<ResizeGesture>,
+
     load_generation: u64,
     pin_write_generation: Arc<AtomicU64>,
     pin_write_lock: Arc<Mutex<()>>,
-    active_pills: Vec<PillRect>,
-    prev_pills: Vec<PillRect>,
-    exiting_pills: Vec<PillRect>,
+
+    selected: Option<(Section, usize, bool)>,
+    pill: Option<PillRect>,
+    prev_pill: Option<PillRect>,
+    exiting_pill: Option<PillRect>,
     pill_generation: u64,
     pill_anim_started: Option<Instant>,
-    last_pill_path: PathBuf,
-    last_row_count: usize,
+
+    focus_handle: FocusHandle,
+    focused: Option<(Section, usize)>,
+    pin_drag_active: bool,
 }
 
 impl SidebarView {
@@ -153,6 +249,9 @@ impl SidebarView {
             places: Vec::new(),
             drives: Vec::new(),
             pins: Vec::new(),
+            drive_info: HashMap::new(),
+            collapsed: [false; 3],
+            missing: HashSet::new(),
             nav: NavSnapshot {
                 path: PathBuf::new(),
                 can_go_parent: false,
@@ -166,15 +265,38 @@ impl SidebarView {
             load_generation: 0,
             pin_write_generation: Arc::new(AtomicU64::new(0)),
             pin_write_lock: Arc::new(Mutex::new(())),
-            active_pills: Vec::new(),
-            prev_pills: Vec::new(),
-            exiting_pills: Vec::new(),
+            selected: None,
+            pill: None,
+            prev_pill: None,
+            exiting_pill: None,
             pill_generation: 0,
             pill_anim_started: None,
-            last_pill_path: PathBuf::new(),
-            last_row_count: 0,
+            focus_handle: cx.focus_handle(),
+            focused: None,
+            pin_drag_active: false,
         };
         this.reload(cx);
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            loop {
+                let info = cx
+                    .background_executor()
+                    .spawn(async { read_drives() })
+                    .await;
+                let alive = this.update(cx, |this, cx| {
+                    if this.drive_info != info {
+                        this.drive_info = info;
+                        this.sync_pill();
+                        cx.notify();
+                    }
+                    this.reload(cx);
+                });
+                if alive.is_err() {
+                    break;
+                }
+                cx.background_executor().timer(DRIVE_POLL).await;
+            }
+        })
+        .detach();
         this
     }
 
@@ -183,84 +305,222 @@ impl SidebarView {
     }
 
     pub fn set_nav_state(&mut self, snapshot: NavSnapshot, cx: &mut Context<Self>) {
-        let changed = self.nav.path != snapshot.path
-            || self.nav.can_go_back != snapshot.can_go_back
-            || self.nav.can_go_forward != snapshot.can_go_forward
-            || self.nav.can_go_parent != snapshot.can_go_parent;
+        let changed = self.nav.path != snapshot.path;
         self.nav = snapshot;
         if changed {
+            self.sync_pill();
             cx.notify();
         }
     }
 
-    fn is_blocked_from_pinning(&self, candidate: &Path) -> bool {
-        let normalized = normalize_path(candidate);
-        self.places
-            .iter()
-            .chain(&self.drives)
-            .chain(&self.pins)
-            .filter_map(DisplayRow::path)
-            .any(|existing| existing == candidate || normalize_path(existing) == normalized)
-    }
-
-    fn row_height(has_detail: bool) -> Pixels {
-        if has_detail {
-            ROW_HEIGHT_DETAIL
-        } else {
-            ROW_HEIGHT_SINGLE
+    fn rows(&self, section: Section) -> &[DisplayRow] {
+        match section {
+            Section::Places => &self.places,
+            Section::Drives => &self.drives,
+            Section::Pinned => &self.pins,
         }
     }
 
-    fn compute_pills(&self) -> Vec<PillRect> {
-        let target = self.nav.path.as_path();
-        if target.as_os_str().is_empty() {
-            return Vec::new();
+    fn drive_info_for(&self, section: Section, row: &DisplayRow) -> Option<DriveInfo> {
+        (section == Section::Drives)
+            .then(|| row.path().and_then(|p| self.drive_info.get(p).copied()))
+            .flatten()
+    }
+
+    fn item_height(&self, item: Item) -> Pixels {
+        match item {
+            Item::Heading(_) => HEADING_HEIGHT,
+            Item::Row(section, index) => {
+                if self
+                    .drive_info_for(section, &self.rows(section)[index])
+                    .is_some()
+                {
+                    DRIVE_ROW_HEIGHT
+                } else {
+                    ROW_HEIGHT
+                }
+            }
+            Item::Placeholder => PLACEHOLDER_HEIGHT,
+            Item::Tail => TAIL_HEIGHT,
         }
+    }
 
-        let mut pills = Vec::new();
-        let mut y = px(0.);
-
-        for (idx, section) in [&self.places, &self.drives, &self.pins]
-            .into_iter()
-            .enumerate()
-        {
-            if idx > 0 && section.is_empty() {
+    fn items(&self) -> Vec<Item> {
+        let mut items = Vec::new();
+        for section in Section::ALL {
+            let rows = self.rows(section);
+            if section != Section::Pinned && rows.is_empty() {
                 continue;
             }
-            y += HEADING_HEIGHT + LIST_GAP;
-            for row in section {
-                let h = Self::row_height(row.detail.is_some());
-                if row.path() == Some(target) {
-                    pills.push(PillRect { y, h });
-                }
-                y += h + LIST_GAP;
+            items.push(Item::Heading(section));
+            if self.collapsed[section.index()] {
+                continue;
+            }
+            items.extend((0..rows.len()).map(|i| Item::Row(section, i)));
+            if section == Section::Pinned {
+                items.push(if rows.is_empty() {
+                    Item::Placeholder
+                } else {
+                    Item::Tail
+                });
             }
         }
-        pills
+        items
     }
 
-    fn sync_pills(&mut self) {
-        let next = self.compute_pills();
-        let total_rows = self.places.len() + self.drives.len() + self.pins.len();
+    fn visible_rows(&self) -> Vec<(Section, usize)> {
+        self.items()
+            .into_iter()
+            .filter_map(|item| match item {
+                Item::Row(s, i) => Some((s, i)),
+                _ => None,
+            })
+            .collect()
+    }
 
-        if self.last_pill_path != self.nav.path || self.last_row_count != total_rows {
-            self.last_pill_path = self.nav.path.clone();
-            self.last_row_count = total_rows;
-            if next != self.active_pills {
-                self.pill_generation = self.pill_generation.wrapping_add(1);
-                self.pill_anim_started = Some(Instant::now());
-                if next.is_empty() {
-                    self.exiting_pills = std::mem::take(&mut self.active_pills);
-                    self.prev_pills.clear();
-                } else {
-                    self.exiting_pills.clear();
-                    self.prev_pills = std::mem::replace(&mut self.active_pills, next);
+    fn is_blocked_from_pinning(&self, candidate: &Path) -> bool {
+        Section::ALL
+            .into_iter()
+            .flat_map(|s| self.rows(s))
+            .filter_map(DisplayRow::path)
+            .any(|existing| existing == candidate)
+    }
+
+    fn find_selected(&self) -> Option<(Section, usize, bool)> {
+        let target = self.nav.path.as_path();
+        if target.as_os_str().is_empty() {
+            return None;
+        }
+        let mut best: Option<(Section, usize, bool, usize)> = None;
+        for section in Section::ALL {
+            for (index, row) in self.rows(section).iter().enumerate() {
+                let Some(path) = row.path() else { continue };
+                let exact = path == target;
+                let depth = path.components().count();
+                if !exact && (depth < ANCESTOR_MIN_DEPTH || !target.starts_with(path)) {
+                    continue;
+                }
+                let better = match best {
+                    None => true,
+                    Some((_, _, best_exact, best_depth)) => {
+                        (exact && !best_exact) || (exact == best_exact && depth > best_depth)
+                    }
+                };
+                if better {
+                    best = Some((section, index, exact, depth));
                 }
             }
-        } else {
-            self.active_pills = next;
-            self.exiting_pills.clear();
         }
+        best.map(|(s, i, e, _)| (s, i, e))
+    }
+
+    fn pill_rect(&self, section: Section, index: usize, strong: bool) -> Option<PillRect> {
+        let mut y = px(0.);
+        for item in self.items() {
+            let h = self.item_height(item);
+            if let Item::Row(s, i) = item
+                && s == section
+                && i == index
+            {
+                return Some(PillRect { y, h, strong });
+            }
+            y += h + LIST_GAP;
+        }
+        None
+    }
+
+    fn sync_pill(&mut self) {
+        self.selected = self.find_selected();
+        let next = self
+            .selected
+            .and_then(|(s, i, exact)| self.pill_rect(s, i, exact));
+        if next == self.pill {
+            return;
+        }
+        self.pill_generation = self.pill_generation.wrapping_add(1);
+        self.pill_anim_started = Some(Instant::now());
+        if next.is_some() {
+            self.exiting_pill = None;
+            self.prev_pill = self.pill;
+        } else {
+            self.exiting_pill = self.pill;
+            self.prev_pill = None;
+        }
+        self.pill = next;
+    }
+
+    fn render_pills(&self, tokens: &SemanticThemeTokens) -> Vec<AnyElement> {
+        let margin = tokens.spacing.sm;
+        let fill = tokens.colors.selection;
+        let radius = tokens.radius.full;
+        let generation = self.pill_generation;
+        let animating = self
+            .pill_anim_started
+            .is_some_and(|t| t.elapsed() < PILL_SPRING_DURATION);
+        let id = |name: &'static str| ElementId::NamedInteger(name.into(), generation);
+        let mut elements = Vec::new();
+
+        if animating && let Some(pill) = self.exiting_pill {
+            elements.push(
+                div()
+                    .id(id("sidebar-pill-exit"))
+                    .absolute()
+                    .top(pill.y)
+                    .h(pill.h)
+                    .rounded(radius)
+                    .bg(fill)
+                    .with_animation(
+                        id("pill-exit"),
+                        Animation::new(PILL_EXIT_DURATION).with_easing(spring_ease),
+                        move |el, delta| {
+                            let inset = px(6. * delta);
+                            el.opacity((1. - delta).clamp(0., 1.))
+                                .left(margin + inset)
+                                .right(margin + inset)
+                        },
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        if let Some(target) = self.pill {
+            let base = div()
+                .id(id("sidebar-pill"))
+                .absolute()
+                .left(margin)
+                .right(margin)
+                .rounded(radius)
+                .bg(if target.strong { fill } else { fill.alpha(0.5) });
+
+            elements.push(match (animating, self.prev_pill) {
+                (true, Some(from)) => base
+                    .with_animation(
+                        id("pill-slide"),
+                        Animation::new(PILL_SPRING_DURATION).with_easing(spring_ease),
+                        move |el, delta| {
+                            el.top(from.y + (target.y - from.y) * delta)
+                                .h(from.h + (target.h - from.h) * delta)
+                        },
+                    )
+                    .into_any_element(),
+                (true, None) => base
+                    .top(target.y)
+                    .h(target.h)
+                    .with_animation(
+                        id("pill-enter"),
+                        Animation::new(PILL_SPRING_DURATION).with_easing(spring_ease),
+                        move |el, delta| {
+                            let inset = px(6. * (1. - delta));
+                            el.opacity(delta.clamp(0., 1.))
+                                .left(margin + inset)
+                                .right(margin + inset)
+                        },
+                    )
+                    .into_any_element(),
+                _ => base.top(target.y).h(target.h).into_any_element(),
+            });
+        }
+        elements
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
@@ -283,9 +543,9 @@ impl SidebarView {
     }
 
     fn apply_rows(&mut self, rows: super::model::SidebarRows, cx: &mut Context<Self>) {
-        let places = Self::build_rows("place", rows.places);
-        let drives = Self::build_rows("drive", rows.drives);
-        let pins = Self::build_rows("pin", rows.pins);
+        let places = Self::build_rows(Section::Places, rows.places);
+        let drives = Self::build_rows(Section::Drives, rows.drives);
+        let pins = Self::build_rows(Section::Pinned, rows.pins);
         if same_rows(&self.places, &places)
             && same_rows(&self.drives, &drives)
             && same_rows(&self.pins, &pins)
@@ -295,14 +555,37 @@ impl SidebarView {
         self.places = places;
         self.drives = drives;
         self.pins = pins;
+        self.sync_pill();
+        self.refresh_missing(cx);
         cx.notify();
     }
 
-    fn build_rows(section: &'static str, rows: Vec<SidebarRow>) -> Vec<DisplayRow> {
+    fn build_rows(section: Section, rows: Vec<SidebarRow>) -> Vec<DisplayRow> {
         rows.into_iter()
             .enumerate()
             .map(|(i, row)| DisplayRow::new(section, i, row))
             .collect()
+    }
+
+    fn refresh_missing(&mut self, cx: &mut Context<Self>) {
+        let paths: Vec<PathBuf> = self
+            .pins
+            .iter()
+            .filter_map(|r| r.path().map(Path::to_path_buf))
+            .collect();
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let missing: HashSet<PathBuf> = cx
+                .background_executor()
+                .spawn(async move { paths.into_iter().filter(|p| !p.exists()).collect() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.missing != missing {
+                    this.missing = missing;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn pin(&mut self, path: impl Into<PathBuf>, cx: &mut Context<Self>) {
@@ -322,12 +605,16 @@ impl SidebarView {
         for path in paths {
             if !self.is_blocked_from_pinning(&path) {
                 let index = self.pins.len();
-                self.pins
-                    .push(DisplayRow::new("pin", index, SidebarRow::Pin { path }));
+                self.pins.push(DisplayRow::new(
+                    Section::Pinned,
+                    index,
+                    SidebarRow::Pin { path },
+                ));
                 changed = true;
             }
         }
         if changed {
+            self.collapsed[Section::Pinned.index()] = false;
             self.commit_pins(cx);
         }
     }
@@ -339,19 +626,24 @@ impl SidebarView {
         let Some(from) = self.pins.iter().position(|r| r.path() == Some(path)) else {
             return;
         };
-        let Some(mut target) = self.pins.iter().position(|r| r.path() == Some(to)) else {
+        let moved = self.pins.remove(from);
+        let Some(target) = self.pins.iter().position(|r| r.path() == Some(to)) else {
+            self.pins.insert(from, moved);
             return;
         };
-        let mut rows = std::mem::take(&mut self.pins);
-        let moved = rows.remove(from);
-        if from < target {
-            target = target.saturating_sub(1);
+        self.pins.insert(target, moved);
+        self.commit_pins(cx);
+    }
+
+    pub fn move_pin_to_end(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let Some(from) = self.pins.iter().position(|r| r.path() == Some(path)) else {
+            return;
+        };
+        if from + 1 == self.pins.len() {
+            return;
         }
-        rows.insert(target, moved);
-        self.pins = Self::build_rows(
-            "pin",
-            rows.into_iter().map(|r| (*r.source).clone()).collect(),
-        );
+        let moved = self.pins.remove(from);
+        self.pins.push(moved);
         self.commit_pins(cx);
     }
 
@@ -374,29 +666,235 @@ impl SidebarView {
                 }
             })
             .detach();
+        self.sync_pill();
+        self.refresh_missing(cx);
         cx.notify();
     }
 
-    fn row_id(section: &'static str, index: usize, part: &'static str) -> ElementId {
-        ElementId::Name(SharedString::from(format!(
-            "sidebar-{section}-{index}-{part}"
-        )))
+    fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let rows = self.visible_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let last = rows.len() - 1;
+        let current = self.focused.and_then(|f| rows.iter().position(|r| *r == f));
+
+        let next = match event.keystroke.key.as_str() {
+            "down" => Some(current.map_or(0, |i| (i + 1).min(last))),
+            "up" => Some(current.map_or(0, |i| i.saturating_sub(1))),
+            "home" => Some(0),
+            "end" => Some(last),
+            "enter" => {
+                if let Some(i) = current {
+                    let (section, index) = rows[i];
+                    cx.emit(activate_event(&self.rows(section)[index].source));
+                }
+                None
+            }
+            "delete" | "backspace" => {
+                if let Some(i) = current
+                    && rows[i].0 == Section::Pinned
+                    && let Some(ev) = unpin_event(&self.rows(Section::Pinned)[rows[i].1].source)
+                {
+                    cx.emit(ev);
+                }
+                None
+            }
+            _ => return,
+        };
+
+        if let Some(i) = next {
+            self.focused = Some(rows[i]);
+        }
+        cx.stop_propagation();
+        cx.notify();
     }
 
     fn static_id(name: &'static str) -> ElementId {
         ElementId::Name(SharedString::new_static(name))
     }
 
+    fn accept_pin_drops(
+        element: Stateful<Div>,
+        tokens: &SemanticThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let fill = tokens.colors.primary.alpha(0.12);
+        element
+            .drag_over::<DndPayload>(move |s, _, _, _| s.bg(fill))
+            .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(fill))
+            .on_drop::<DndPayload>(cx.listener(|_, payload: &DndPayload, _, cx| {
+                let paths = payload_paths(payload);
+                if !paths.is_empty() {
+                    cx.emit(SidebarEvent::PinPaths(paths));
+                }
+            }))
+            .on_drop::<ExternalPaths>(cx.listener(|_, paths: &ExternalPaths, _, cx| {
+                let paths = paths.paths().to_vec();
+                if !paths.is_empty() {
+                    cx.emit(SidebarEvent::PinPaths(paths));
+                }
+            }))
+    }
+
+    fn insertion_line(group: SharedString, inset: Pixels, tokens: &SemanticThemeTokens) -> Div {
+        let accent = tokens.colors.primary;
+        div()
+            .absolute()
+            .top(px(-2.))
+            .left(inset)
+            .right(inset)
+            .h(px(2.))
+            .rounded(px(1.))
+            .bg(transparent_black())
+            .group_drag_over::<PinDrag>(group, move |s| s.bg(accent))
+    }
+
+    fn heading(
+        &self,
+        section: Section,
+        tokens: &SemanticThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let collapsed = self.collapsed[section.index()];
+        let element = div()
+            .id(ElementId::Name(SharedString::from(format!(
+                "sidebar-heading-{}",
+                section.key()
+            ))))
+            .h(HEADING_HEIGHT)
+            .flex_shrink_0()
+            .mx(tokens.spacing.sm)
+            .px(tokens.spacing.lg)
+            .rounded(tokens.radius.full)
+            .flex()
+            .items_center()
+            .gap(tokens.spacing.xs)
+            .text_size(tokens.typography.xs.size)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(tokens.colors.muted_foreground)
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.collapsed[section.index()] = !this.collapsed[section.index()];
+                this.sync_pill();
+                cx.notify();
+            }))
+            .child(
+                Icon::new(if collapsed {
+                    IconName::ChevronRight
+                } else {
+                    IconName::ChevronDown
+                })
+                .with_size(Size::XSmall)
+                .text_color(tokens.colors.muted_foreground),
+            )
+            .child(SharedString::new_static(section.title()));
+
+        if section == Section::Pinned {
+            Self::accept_pin_drops(element, tokens, cx)
+        } else {
+            element
+        }
+    }
+
+    fn placeholder(tokens: &SemanticThemeTokens, cx: &mut Context<Self>) -> Stateful<Div> {
+        let element = div()
+            .id(Self::static_id("sidebar-pin-placeholder"))
+            .h(PLACEHOLDER_HEIGHT)
+            .flex_shrink_0()
+            .mx(tokens.spacing.sm)
+            .px(tokens.spacing.lg)
+            .rounded(tokens.radius.full)
+            .border_1()
+            .border_dashed()
+            .border_color(tokens.colors.muted_foreground.alpha(0.35))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(tokens.typography.xs.size)
+            .text_color(tokens.colors.muted_foreground)
+            .child("Drag folders here to pin");
+        Self::accept_pin_drops(element, tokens, cx)
+    }
+
+    fn tail(tokens: &SemanticThemeTokens, cx: &mut Context<Self>) -> Stateful<Div> {
+        let group = SharedString::new_static("sidebar-pin-tail");
+        let element = div()
+            .id(Self::static_id("sidebar-pin-tail"))
+            .group(group.clone())
+            .relative()
+            .h(TAIL_HEIGHT)
+            .flex_shrink_0()
+            .mx(tokens.spacing.sm)
+            .rounded(tokens.radius.full)
+            .child(Self::insertion_line(group, tokens.spacing.lg, tokens))
+            .on_drop::<PinDrag>(cx.listener(|this, drag: &PinDrag, _, cx| {
+                this.pin_drag_active = false;
+                this.move_pin_to_end(&drag.path, cx);
+            }));
+        Self::accept_pin_drops(element, tokens, cx)
+    }
+
+    fn unpin_zone(tokens: &SemanticThemeTokens, cx: &mut Context<Self>) -> Stateful<Div> {
+        let destructive = tokens.colors.destructive;
+        div()
+            .id(Self::static_id("sidebar-unpin-zone"))
+            .h(UNPIN_ZONE_HEIGHT)
+            .flex_shrink_0()
+            .mx(tokens.spacing.sm)
+            .mb(tokens.spacing.sm)
+            .rounded(tokens.radius.full)
+            .border_1()
+            .border_dashed()
+            .border_color(destructive.alpha(0.5))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(tokens.typography.xs.size)
+            .text_color(destructive)
+            .child("Drop here to unpin")
+            .drag_over::<PinDrag>(move |s, _, _, _| {
+                s.bg(destructive.alpha(0.14)).border_color(destructive)
+            })
+            .on_drop::<PinDrag>(cx.listener(|this, drag: &PinDrag, _, cx| {
+                this.pin_drag_active = false;
+                cx.emit(SidebarEvent::Unpin(drag.path.clone()));
+            }))
+    }
+
     fn resize_handle(&self, tokens: &SemanticThemeTokens, cx: &mut Context<Self>) -> Stateful<Div> {
         let unit = tokens.spacing.xxl;
+        let line = tokens.colors.primary.alpha(0.6);
+        let group = SharedString::new_static("sidebar-resize");
         div()
             .id(Self::static_id("sidebar-resize-handle"))
+            .group(group.clone())
             .absolute()
             .right_0()
             .top_0()
             .bottom_0()
-            .w(tokens.spacing.sm)
+            .w(px(6.))
             .cursor_col_resize()
+            .child(
+                div()
+                    .absolute()
+                    .right_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(2.))
+                    .bg(transparent_black())
+                    .group_hover(group, move |s| s.bg(line)),
+            )
+            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                if event.click_count() == 2
+                    && let Some(settings) = this.settings.clone()
+                {
+                    let mut next = settings.snapshot();
+                    next.sidebar_width = DEFAULT_WIDTH_UNITS;
+                    settings.update(next);
+                    settings.queue_write(cx.background_executor());
+                    cx.emit(SidebarEvent::Resized);
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this: &mut Self, event: &MouseDownEvent, _, _| {
@@ -428,288 +926,140 @@ impl SidebarView {
             ))
     }
 
-    fn sidebar_drop_highlight(
-        element: Stateful<Div>,
-        tokens: &SemanticThemeTokens,
-    ) -> Stateful<Div> {
-        let fill = tokens.colors.primary.alpha(0.08);
-        let outline = tokens.colors.primary.alpha(0.65);
-        let border = px(1.5);
-        element
-            .drag_over::<DndPayload>(move |s, _, _, _| {
-                s.bg(fill).border(border).border_color(outline)
-            })
-            .drag_over::<ExternalPaths>(move |s, _, _, _| {
-                s.bg(fill).border(border).border_color(outline)
-            })
-            .drag_over::<PinDrag>(move |s, _, _, _| s.bg(fill).border(border).border_color(outline))
-    }
-
-    fn pin_row_drop_highlight(
-        element: Stateful<Div>,
-        tokens: &SemanticThemeTokens,
-    ) -> Stateful<Div> {
-        let fill = tokens.colors.primary.alpha(0.14);
-        let accent = tokens.colors.primary;
-        let line = px(2.);
-        element
-            .drag_over::<PinDrag>(move |s, _, _, _| s.bg(fill).border_t(line).border_color(accent))
-            .drag_over::<DndPayload>(move |s, _, _, _| {
-                s.bg(fill).border_t(line).border_color(accent)
-            })
-            .drag_over::<ExternalPaths>(move |s, _, _, _| {
-                s.bg(fill).border_t(line).border_color(accent)
-            })
-    }
-
-    fn nav_button(
-        name: &'static str,
-        icon: IconName,
-        label: &'static str,
-        enabled: bool,
-        event: SidebarEvent,
-        action: &dyn gpui::Action,
-        tokens: &SemanticThemeTokens,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let variant = ButtonCustomVariant::new(cx)
-            .foreground(tokens.colors.foreground)
-            .hover(tokens.colors.muted.alpha(0.5))
-            .active(tokens.colors.selection);
-
-        Button::new(Self::static_id(name))
-            .icon(Icon::new(icon).text_color(if enabled {
-                tokens.colors.foreground
-            } else {
-                tokens.colors.muted_foreground
-            }))
-            .accessibility_label(SharedString::new_static(label))
-            .tooltip_with_action(SharedString::new_static(label), action, None)
-            .custom(variant)
+    fn row_button(id: ElementId, tokens: &SemanticThemeTokens) -> Stateful<Div> {
+        div()
+            .id(id)
+            .w(BUTTON_SIZE)
+            .h(BUTTON_SIZE)
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
             .rounded(tokens.radius.full)
-            .with_size(Size::Large)
-            .disabled(!enabled)
-            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(event.clone())))
-    }
-
-    fn nav_controls(
-        nav: &NavSnapshot,
-        tokens: &SemanticThemeTokens,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        div()
-            .flex_shrink_0()
-            .px(tokens.spacing.md)
-            .pt(tokens.spacing.sm)
-            .pb(tokens.spacing.xs)
-            .flex()
-            .items_center()
-            .gap(tokens.spacing.xs)
-            .child(Self::nav_button(
-                "sidebar-nav-back",
-                IconName::ArrowLeft,
-                "Back",
-                nav.can_go_back,
-                SidebarEvent::GoBack,
-                &actions::GoBack,
-                tokens,
-                cx,
-            ))
-            .child(Self::nav_button(
-                "sidebar-nav-forward",
-                IconName::ArrowRight,
-                "Forward",
-                nav.can_go_forward,
-                SidebarEvent::GoForward,
-                &actions::GoForward,
-                tokens,
-                cx,
-            ))
-            .child(Self::nav_button(
-                "sidebar-nav-parent",
-                IconName::ArrowUp,
-                "Parent folder",
-                nav.can_go_parent,
-                SidebarEvent::GoToParent,
-                &actions::GoToParent,
-                tokens,
-                cx,
-            ))
-    }
-
-    fn heading(label: &'static str, tokens: &SemanticThemeTokens) -> impl IntoElement {
-        div()
-            .h(HEADING_HEIGHT)
-            .flex_shrink_0()
-            .px(tokens.spacing.lg)
-            .pt(tokens.spacing.xs)
-            .flex()
-            .items_center()
-            .text_size(tokens.typography.sm.size)
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(tokens.colors.muted_foreground)
-            .child(SharedString::new_static(label))
-    }
-
-    fn render_pills(&self, tokens: &SemanticThemeTokens) -> Vec<AnyElement> {
-        let margin = tokens.spacing.sm;
-        let fill = tokens.colors.selection;
-        let radius = tokens.radius.full;
-        let generation = self.pill_generation;
-        let is_animating = self
-            .pill_anim_started
-            .is_some_and(|t| t.elapsed() < PILL_SPRING_DURATION);
-
-        let mut elements = Vec::new();
-
-        if is_animating {
-            for (idx, pill) in self.exiting_pills.iter().copied().enumerate() {
-                elements.push(
-                    div()
-                        .id(ElementId::Name(SharedString::from(format!(
-                            "sidebar-pill-exit-{generation}-{idx}"
-                        ))))
-                        .absolute()
-                        .top(pill.y)
-                        .h(pill.h)
-                        .rounded(radius)
-                        .bg(fill)
-                        .with_animation(
-                            SharedString::from(format!("pill-exit-{generation}-{idx}")),
-                            Animation::new(Duration::from_millis(220)).with_easing(spring_ease),
-                            move |el, delta| {
-                                let inset = px(6. * delta);
-                                el.opacity((1. - delta).clamp(0., 1.))
-                                    .left(margin + inset)
-                                    .right(margin + inset)
-                            },
-                        )
-                        .into_any_element(),
-                );
-            }
-        }
-
-        for (idx, target) in self.active_pills.iter().copied().enumerate() {
-            let pill_el = div()
-                .id(ElementId::Name(SharedString::from(format!(
-                    "sidebar-pill-active-{generation}-{idx}"
-                ))))
-                .absolute()
-                .left(margin)
-                .right(margin)
-                .rounded(radius)
-                .bg(fill);
-
-            if !is_animating {
-                elements.push(pill_el.top(target.y).h(target.h).into_any_element());
-                continue;
-            }
-
-            let origin = self
-                .prev_pills
-                .get(idx)
-                .copied()
-                .or_else(|| self.prev_pills.last().copied());
-
-            let animated = match origin {
-                Some(from) => pill_el.with_animation(
-                    SharedString::from(format!("pill-slide-{generation}-{idx}")),
-                    Animation::new(PILL_SPRING_DURATION).with_easing(spring_ease),
-                    move |el, delta| {
-                        el.top(from.y + (target.y - from.y) * delta)
-                            .h(from.h + (target.h - from.h) * delta)
-                    },
-                ),
-                None => pill_el.top(target.y).h(target.h).with_animation(
-                    SharedString::from(format!("pill-enter-{generation}-{idx}")),
-                    Animation::new(PILL_SPRING_DURATION).with_easing(spring_ease),
-                    move |el, delta| {
-                        let inset = px(6. * (1. - delta));
-                        el.opacity(delta.clamp(0., 1.))
-                            .left(margin + inset)
-                            .right(margin + inset)
-                    },
-                ),
-            };
-            elements.push(animated.into_any_element());
-        }
-
-        elements
     }
 
     fn row(
         &self,
-        display: &DisplayRow,
+        section: Section,
+        index: usize,
         tokens: &SemanticThemeTokens,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let selected = display
-            .path()
-            .is_some_and(|path| path == self.nav.path.as_path());
-        let source = Arc::clone(&display.source);
-        let navigate = Arc::clone(&display.source);
-        let unpin = Arc::clone(&display.source);
-        let text_color = if selected {
+    ) -> impl IntoElement {
+        let display = &self.rows(section)[index];
+        let is_pin = section == Section::Pinned;
+        let info = self.drive_info_for(section, display);
+
+        let current = self
+            .selected
+            .is_some_and(|(s, i, _)| s == section && i == index);
+        let exact = current && self.selected.is_some_and(|(_, _, e)| e);
+        let missing = display.path().is_some_and(|p| self.missing.contains(p));
+
+        let text_color = if missing {
+            tokens.colors.muted_foreground
+        } else {
+            tokens.colors.foreground
+        };
+        let icon_color = if missing {
+            tokens.colors.muted_foreground
+        } else if current {
             tokens.colors.primary
         } else {
             tokens.colors.foreground
         };
-        let icon_size = tokens.typography.md.size;
+        let icon_size = tokens.typography.lg.size;
+        let icon_path = match info {
+            Some(i) if i.network => {
+                SharedString::new_static(system_icons::SIDEBAR_NETWORK_DRIVE_ICON)
+            }
+            Some(i) if i.removable => {
+                SharedString::new_static(system_icons::SIDEBAR_USB_DRIVE_ICON)
+            }
+            _ => display.icon_path.clone(),
+        };
 
-        let mut text = div()
+        let free_text = info.map(|i| {
+            SharedString::from(format!(
+                "{} free of {}",
+                format_size(i.available),
+                format_size(i.total)
+            ))
+        });
+        let used = info.map_or(0., |i| {
+            if i.total == 0 {
+                0.
+            } else {
+                1. - i.available as f32 / i.total as f32
+            }
+        });
+        let bar_color = if used > 0.9 {
+            tokens.colors.destructive
+        } else {
+            tokens.colors.primary
+        };
+
+        let text = div()
             .flex_1()
-            .min_w(tokens.spacing.xxl)
+            .min_w_0()
             .flex()
             .flex_col()
             .justify_center()
+            .gap(px(4.))
             .child(
                 div()
                     .truncate()
-                    .text_size(if display.emphasized {
-                        tokens.typography.md.size
-                    } else {
-                        tokens.typography.sm.size
-                    })
-                    .font_weight(if display.emphasized {
-                        tokens.typography.md.weight
-                    } else {
-                        tokens.typography.sm.weight
-                    })
+                    .text_size(tokens.typography.md.size)
+                    .font_weight(tokens.typography.md.weight)
                     .text_color(text_color)
                     .child(display.label.clone()),
-            );
+            )
+            .when_some(free_text, |text, free| {
+                text.child(
+                    div()
+                        .h(px(4.))
+                        .w_full()
+                        .rounded(tokens.radius.full)
+                        .bg(tokens.colors.muted.alpha(0.6))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(used.clamp(0., 1.)))
+                                .rounded(tokens.radius.full)
+                                .bg(bar_color),
+                        ),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(tokens.typography.xs.size)
+                        .text_color(tokens.colors.muted_foreground)
+                        .child(free),
+                )
+            });
 
-        if let Some(detail) = &display.detail {
-            text = text.child(
-                div()
-                    .truncate()
-                    .text_size(tokens.typography.xs.size)
-                    .text_color(if selected {
-                        tokens.colors.primary.alpha(0.85)
-                    } else {
-                        tokens.colors.muted_foreground
-                    })
-                    .child(detail.clone()),
-            );
-        }
+        let navigate = Arc::clone(&display.source);
+        let source = Arc::clone(&display.source);
 
         let mut container = div()
             .id(display.id.clone())
             .group(display.group.clone())
-            .h(Self::row_height(display.detail.is_some()))
+            .relative()
+            .h(self.item_height(Item::Row(section, index)))
             .flex_shrink_0()
             .mx(tokens.spacing.sm)
-            .px(tokens.spacing.md)
+            .px(tokens.spacing.lg)
             .flex()
             .items_center()
             .gap(tokens.spacing.md)
             .rounded(tokens.radius.full)
-            .when(!selected, |row| {
-                row.hover(|style| style.bg(tokens.colors.muted.alpha(0.5)))
+            .when(!exact, |row| {
+                row.hover(|s| s.bg(tokens.colors.muted.alpha(0.5)))
             })
-            .on_click(
-                cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(activate_event(&navigate))),
-            )
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.focused = Some((section, index));
+                window.focus(&this.focus_handle, cx);
+                cx.emit(activate_event(&navigate));
+            }))
             .child(
                 div()
                     .w(icon_size)
@@ -718,120 +1068,147 @@ impl SidebarView {
                     .justify_center()
                     .child(
                         svg()
-                            .path(display.icon_path.clone())
+                            .path(icon_path)
                             .w(icon_size)
                             .h(icon_size)
-                            .text_color(text_color),
+                            .text_color(icon_color),
                     ),
             )
-            .child(text);
+            .child(text)
+            .when(missing, |row| {
+                row.child(
+                    Icon::new(IconName::TriangleAlert)
+                        .with_size(Size::Small)
+                        .text_color(tokens.colors.destructive),
+                )
+            });
 
-        if display.unpin_id.is_some()
-            && let Some(path) = display.path().map(Path::to_path_buf)
-        {
+        if is_pin {
+            container = Self::accept_pin_drops(container, tokens, cx);
+        }
+
+        if is_pin && let Some(path) = display.path().map(Path::to_path_buf) {
             let reorder_to = path.clone();
-            container = Self::pin_row_drop_highlight(
-                container
-                    .on_drag(PinDrag { path }, |_, _, _, app| app.new(|_| Empty))
-                    .on_drop::<PinDrag>(cx.listener(move |_, drag: &PinDrag, _, cx| {
-                        if drag.path != reorder_to {
-                            cx.emit(SidebarEvent::ReorderPin {
-                                path: drag.path.clone(),
-                                to: reorder_to.clone(),
-                            });
-                        }
-                    }))
-                    .on_drop::<DndPayload>(cx.listener(|_, payload: &DndPayload, _, cx| {
-                        let paths = payload_paths(payload);
-                        if !paths.is_empty() {
-                            cx.emit(SidebarEvent::PinPaths(paths));
-                        }
-                    }))
-                    .on_drop::<ExternalPaths>(cx.listener(|_, paths: &ExternalPaths, _, cx| {
-                        let paths = paths.paths().to_vec();
-                        if !paths.is_empty() {
-                            cx.emit(SidebarEvent::PinPaths(paths));
-                        }
-                    })),
-                tokens,
-            );
+            let weak = cx.entity().downgrade();
+            container = container
+                .child(Self::insertion_line(
+                    display.group.clone(),
+                    tokens.spacing.lg,
+                    tokens,
+                ))
+                .on_drag(PinDrag { path }, move |_, _, _, app| {
+                    let _ = weak.update(app, |this, cx| {
+                        this.pin_drag_active = true;
+                        cx.notify();
+                    });
+                    app.new(|_| Empty)
+                })
+                .on_drop::<PinDrag>(cx.listener(move |this, drag: &PinDrag, _, cx| {
+                    this.pin_drag_active = false;
+                    this.reorder_pin(&drag.path, &reorder_to, cx);
+                }));
         }
 
         if let Some(unpin_id) = &display.unpin_id {
-            let unpin_group = display.group.clone();
-            container = container
-                .on_aux_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
-                    if event.is_secondary()
-                        && let Some(ev) = unpin_event(&unpin)
-                    {
-                        cx.emit(ev);
-                    }
-                }))
-                .child(
-                    div()
-                        .id(unpin_id.clone())
-                        .w(tokens.spacing.lg)
-                        .h(tokens.spacing.lg)
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(tokens.radius.full)
-                        .opacity(0.)
-                        .group_hover(unpin_group, |style| style.opacity(1.))
-                        .hover(|style| {
-                            style
-                                .bg(tokens.colors.destructive.alpha(0.14))
-                                .text_color(tokens.colors.destructive)
-                        })
-                        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                            cx.stop_propagation();
-                            if let Some(ev) = unpin_event(&source) {
-                                cx.emit(ev);
-                            }
-                        }))
-                        .child(
-                            Icon::new(IconName::Close)
-                                .with_size(Size::Small)
-                                .text_color(tokens.colors.muted_foreground),
-                        ),
-                );
+            let unpin_source = Arc::clone(&display.source);
+            container = container.child(
+                Self::row_button(unpin_id.clone(), tokens)
+                    .opacity(0.)
+                    .group_hover(display.group.clone(), |s| s.opacity(1.))
+                    .hover(|s| s.bg(tokens.colors.destructive.alpha(0.14)))
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(ev) = unpin_event(&unpin_source) {
+                            cx.emit(ev);
+                        }
+                    }))
+                    .child(
+                        Icon::new(IconName::Close)
+                            .with_size(Size::Small)
+                            .text_color(tokens.colors.muted_foreground),
+                    ),
+            );
         }
-        container
+
+        let eject_path = info
+            .filter(|i| i.removable)
+            .and_then(|_| display.path().map(Path::to_path_buf));
+        if let (Some(eject_id), Some(path)) = (&display.eject_id, eject_path.clone()) {
+            container = container.child(
+                Self::row_button(eject_id.clone(), tokens)
+                    .hover(|s| s.bg(tokens.colors.muted.alpha(0.8)))
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        cx.emit(SidebarEvent::Eject(path.clone()));
+                    }))
+                    .child(
+                        svg()
+                            .path(SharedString::new_static(system_icons::SIDEBAR_EJECT_ICON))
+                            .w(px(16.))
+                            .h(px(16.))
+                            .text_color(tokens.colors.muted_foreground),
+                    ),
+            );
+        }
+
+        let weak = cx.entity().downgrade();
+        let path = display.path().map(Path::to_path_buf);
+        container.context_menu(move |menu, _window, _cx| {
+            let open_weak = weak.clone();
+            let open_source = Arc::clone(&source);
+            let mut menu = menu.item(PopupMenuItem::new("Open").on_click(move |_, _, cx| {
+                let _ = open_weak.update(cx, |_, cx| cx.emit(activate_event(&open_source)));
+            }));
+
+            if let Some(path) = path.clone() {
+                menu = menu.item(PopupMenuItem::new("Copy path").on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(
+                        path.to_string_lossy().into_owned(),
+                    ));
+                }));
+            }
+
+            if let Some(path) = eject_path.clone() {
+                let eject_weak = weak.clone();
+                menu =
+                    menu.separator()
+                        .item(PopupMenuItem::new("Eject").on_click(move |_, _, cx| {
+                            let _ = eject_weak
+                                .update(cx, |_, cx| cx.emit(SidebarEvent::Eject(path.clone())));
+                        }));
+            }
+
+            if is_pin {
+                let unpin_weak = weak.clone();
+                let unpin_source = Arc::clone(&source);
+                menu =
+                    menu.separator()
+                        .item(PopupMenuItem::new("Unpin").on_click(move |_, _, cx| {
+                            if let Some(ev) = unpin_event(&unpin_source) {
+                                let _ = unpin_weak.update(cx, |_, cx| cx.emit(ev));
+                            }
+                        }));
+            }
+            menu
+        })
     }
 }
 
 impl EventEmitter<SidebarEvent> for SidebarView {}
 
+impl Focusable for SidebarView {
+    fn focus_handle(&self, _: &gpui::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
 impl Render for SidebarView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = cx.theme().semantic_tokens();
-        self.sync_pills();
 
-        let body = div()
-            .id(Self::static_id("sidebar"))
-            .size_full()
-            .relative()
-            .flex()
-            .flex_col()
-            .bg(tokens.colors.surface)
-            .text_color(tokens.colors.foreground)
-            .text_size(tokens.typography.sm.size)
-            .on_drop::<DndPayload>(cx.listener(|_, payload: &DndPayload, _, cx| {
-                let paths = payload_paths(payload);
-                if !paths.is_empty() {
-                    cx.emit(SidebarEvent::PinPaths(paths));
-                }
-            }))
-            .on_drop::<ExternalPaths>(cx.listener(|_, paths: &ExternalPaths, _, cx| {
-                let paths = paths.paths().to_vec();
-                if !paths.is_empty() {
-                    cx.emit(SidebarEvent::PinPaths(paths));
-                }
-            }))
-            .on_drop::<PinDrag>(cx.listener(|_, drag: &PinDrag, _, cx| {
-                cx.emit(SidebarEvent::Unpin(drag.path.clone()));
-            }));
+        if !cx.has_active_drag() {
+            self.pin_drag_active = false;
+        }
 
         let mut list = div()
             .id(Self::static_id("sidebar-scroll"))
@@ -845,26 +1222,36 @@ impl Render for SidebarView {
             .pb(tokens.spacing.sm)
             .children(self.render_pills(&tokens));
 
-        for (idx, (title, rows)) in [
-            ("Places", &self.places),
-            ("Drives", &self.drives),
-            ("Pinned", &self.pins),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if idx > 0 && rows.is_empty() {
-                continue;
-            }
-            list = list.child(Self::heading(title, &tokens));
-            for display in rows {
-                list = list.child(self.row(display, &tokens, cx));
+        for item in self.items() {
+            match item {
+                Item::Heading(section) => list = list.child(self.heading(section, &tokens, cx)),
+                Item::Row(section, index) => {
+                    list = list.child(self.row(section, index, &tokens, cx))
+                }
+                Item::Placeholder => list = list.child(Self::placeholder(&tokens, cx)),
+                Item::Tail => list = list.child(Self::tail(&tokens, cx)),
             }
         }
 
-        Self::sidebar_drop_highlight(body, &tokens)
-            .child(Self::nav_controls(&self.nav, &tokens, cx))
+        let list = Self::accept_pin_drops(list, &tokens, cx);
+
+        div()
+            .id(Self::static_id("sidebar"))
+            .key_context("Sidebar")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .pt(tokens.spacing.sm)
+            .bg(tokens.colors.surface)
+            .text_color(tokens.colors.foreground)
+            .text_size(tokens.typography.sm.size)
             .child(list)
+            .when(self.pin_drag_active, |el| {
+                el.child(Self::unpin_zone(&tokens, cx))
+            })
             .child(self.resize_handle(&tokens, cx))
     }
 }

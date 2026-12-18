@@ -8,8 +8,8 @@ use std::sync::atomic::Ordering;
 
 use crate::api::{
     ApplyOptions, Backend, Conflict, ConflictReason, CoreError, CoreResult, Entry, EntryId,
-    EntryKind, INVALID_UNDO_TOKEN, ListOptions, Operation, Plan, Progress, ProgressSink,
-    SortDirection, SortKey, UndoToken, WatchSink,
+    EntryKind, INVALID_UNDO_TOKEN, ListOptions, Operation, Plan, Progress, ProgressSink, UndoToken,
+    WatchSink,
 };
 use crate::lock_or_recover;
 use crate::undo::UndoStack;
@@ -50,8 +50,11 @@ impl FakeBackend {
                 name: OsString::from("/"),
                 path: root,
                 kind: EntryKind::Directory,
+                link_target: None,
                 size: 0,
                 modified: 0,
+                created: 0,
+                accessed: 0,
             },
         );
         Self {
@@ -128,8 +131,11 @@ impl FakeBackend {
                                 name,
                                 path: path.clone(),
                                 kind,
+                                link_target: None,
                                 size: 0,
                                 modified: 0,
+                                created: 0,
+                                accessed: 0,
                             },
                         );
                         *next += 1;
@@ -215,23 +221,7 @@ impl Backend for FakeBackend {
             .cloned()
             .collect();
 
-        result.sort_by(|a, b| {
-            let key_order = match options.sort_key {
-                SortKey::Name => a.name.cmp(&b.name),
-                SortKey::Size => a.size.cmp(&b.size),
-                SortKey::Modified => a.modified.cmp(&b.modified),
-                SortKey::Kind => a.kind.cmp(&b.kind),
-            };
-            match options.sort_direction {
-                SortDirection::Ascending => key_order,
-                SortDirection::Descending => key_order.reverse(),
-            }
-        });
-
-        result.sort_by_key(|entry| match entry.kind {
-            EntryKind::Directory => 0,
-            _ => 1,
-        });
+        result.sort_by(|a, b| crate::listing::compare_entries(a, b, options));
         Ok(result)
     }
 
@@ -352,8 +342,11 @@ mod tests {
                 .unwrap_or_default(),
             path: PathBuf::from(path),
             kind,
+            link_target: None,
             size: 0,
             modified: 0,
+            created: 0,
+            accessed: 0,
         }
     }
 

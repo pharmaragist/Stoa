@@ -29,7 +29,7 @@ fn wait_for(receiver: &Receiver<Change>, needle: &str) -> bool {
 }
 
 #[test]
-fn registering_a_second_watch_keeps_the_first_watch_alive() {
+fn registering_a_second_watch_replaces_the_first() {
     let temp = tempfile::tempdir().unwrap();
     let first_dir = temp.path().join("first");
     let second_dir = temp.path().join("second");
@@ -59,15 +59,16 @@ fn registering_a_second_watch_keeps_the_first_watch_alive() {
     };
     assert!(second.is_ok());
 
-    common::write_file(&first_dir.join("one.txt"), b"one");
     common::write_file(&second_dir.join("two.txt"), b"two");
-
-    assert!(
-        wait_for(&first_rx, "one.txt"),
-        "first watch stopped after the second registration"
-    );
     assert!(
         wait_for(&second_rx, "two.txt"),
         "second watch did not receive its own change"
+    );
+    assert!(
+        matches!(
+            first_rx.recv_timeout(Duration::from_millis(100)),
+            Err(RecvTimeoutError::Disconnected)
+        ),
+        "first watch is still connected after replacement"
     );
 }

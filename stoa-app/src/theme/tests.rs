@@ -116,11 +116,11 @@ fn spacing_tokens_use_the_m3_grid() {
 fn shape_tokens_use_soft_hairline_radii() {
     let shape = TokenSet::light().shape;
     assert_eq!(shape.hairline, Rem(0.0625));
-    assert_eq!(shape.extra_small, Rem(0.125));
-    assert_eq!(shape.small, Rem(0.25));
-    assert_eq!(shape.medium, Rem(0.375));
-    assert_eq!(shape.large, Rem(0.5));
-    assert_eq!(shape.extra_large, Rem(0.75));
+    assert_eq!(shape.extra_small, Rem(0.25));
+    assert_eq!(shape.small, Rem(0.5));
+    assert_eq!(shape.medium, Rem(0.75));
+    assert_eq!(shape.large, Rem(1.));
+    assert_eq!(shape.extra_large, Rem(1.75));
     assert_eq!(TokenSet::dark().shape, shape);
 }
 

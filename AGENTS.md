@@ -16,7 +16,9 @@ Non-negotiables in one line:
 Default compile gate, when a gate is assigned:
 
 ```sh
-CARGO_TARGET_DIR=/dev/shm/stoa-gates-target CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 cargo check -p stoa-app --bin stoa
+cargo check -p stoa-app --bin stoa
 ```
 
-No global Cargo profile changes, no mold settings committed globally, and no workspace-wide gates unless explicitly asked. Serialize compiler work; one gate at a time.
+Never pass `CARGO_TARGET_DIR`, `CARGO_PROFILE_DEV_DEBUG`, or `CARGO_INCREMENTAL`: the repository fixes the dev profile, incremental mode, and `target/` directory. Different flags or target dirs force full GPUI rebuilds.
+
+No global Cargo profile changes beyond the committed `[profile.dev] debug = 0`, no mold settings committed globally, and no workspace-wide gates unless explicitly asked. Run one gate at a time; never cap Cargo job parallelism.

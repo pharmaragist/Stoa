@@ -1,52 +1,10 @@
-use std::cmp::Ordering;
-use std::os::unix::ffi::OsStrExt;
-
-use stoa_core::api::{Entry, EntryKind, ListOptions, SortDirection, SortKey};
+use stoa_core::api::{Entry, ListOptions};
+use stoa_core::listing::compare_entries;
 
 use super::matching::filter_entries;
 
-fn rank(entry: &Entry) -> u8 {
-    match entry.kind {
-        EntryKind::Directory => 0,
-        _ => 1,
-    }
-}
-
-fn name_order(a: &Entry, b: &Entry) -> Ordering {
-    a.name.as_bytes().cmp(b.name.as_bytes())
-}
-
-fn path_order(a: &Entry, b: &Entry) -> Ordering {
-    a.path
-        .as_os_str()
-        .as_bytes()
-        .cmp(b.path.as_os_str().as_bytes())
-}
-
 pub fn order_entries(entries: &mut [Entry], options: &ListOptions) {
-    let descending = options.sort_direction == SortDirection::Descending;
-    entries.sort_by(|a, b| {
-        let folders_first = rank(a).cmp(&rank(b));
-        if folders_first != Ordering::Equal {
-            return folders_first;
-        }
-
-        let by_key = match options.sort_key {
-            SortKey::Name => name_order(a, b),
-            SortKey::Size => a.size.cmp(&b.size),
-            SortKey::Modified => a.modified.cmp(&b.modified),
-            SortKey::Kind => a.kind.cmp(&b.kind),
-        };
-        let directed = if descending { by_key.reverse() } else { by_key };
-        let with_name = if options.sort_key == SortKey::Name {
-            directed
-        } else {
-            directed.then_with(|| name_order(a, b))
-        };
-        with_name
-            .then_with(|| path_order(a, b))
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    entries.sort_by(|a, b| compare_entries(a, b, options).then_with(|| a.id.cmp(&b.id)));
 }
 
 pub fn filter_and_order(entries: &[Entry], query: &str, options: &ListOptions) -> Vec<Entry> {
@@ -70,8 +28,11 @@ mod tests {
             name: OsString::from(name),
             path: PathBuf::from(name),
             kind,
+            link_target: None,
             size,
             modified: 0,
+            created: 0,
+            accessed: 0,
         }
     }
 
@@ -159,12 +120,7 @@ mod tests {
 
     #[test]
     fn every_sort_key_handles_empty_and_duplicate_ids() {
-        for sort_key in [
-            SortKey::Name,
-            SortKey::Size,
-            SortKey::Modified,
-            SortKey::Kind,
-        ] {
+        for sort_key in SortKey::ALL {
             for sort_direction in [SortDirection::Ascending, SortDirection::Descending] {
                 let options = ListOptions {
                     sort_key,
@@ -224,12 +180,7 @@ mod tests {
             entry("skip-a", 10, EntryKind::Directory, 0),
             entry("keep-b", 20, EntryKind::File, 2),
         ];
-        for sort_key in [
-            SortKey::Name,
-            SortKey::Size,
-            SortKey::Modified,
-            SortKey::Kind,
-        ] {
+        for sort_key in SortKey::ALL {
             for sort_direction in [SortDirection::Ascending, SortDirection::Descending] {
                 let options = ListOptions {
                     sort_key,

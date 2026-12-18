@@ -9,10 +9,13 @@
 
 mod display;
 mod selection;
+mod sort_memory;
 mod view;
 
 // Settings produce these options; the shell passes them into `FileList`.
 pub use display::{DisplayOptions, ViewMode};
+// Per-folder sort order is owned by the shell and handed to the list.
+pub use sort_memory::{SortMemory, SortPreference};
 // `EntryKey` is part of `Selection`'s public focus/iterator API (used for the
 // filter snapshot), so it is not merely an internal selection detail.
 pub use selection::{EntryKey, Selection};

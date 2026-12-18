@@ -33,12 +33,12 @@ fn defaults_parse_without_conflicts() {
         assert!(keymap.bindings().any(|binding| binding.context == context));
     }
     assert_eq!(
-        keymap.shortcut_label("stoa::Copy", KeymapContext::Global),
+        keymap.shortcut_label("stoa::Copy", KeymapContext::List),
         Some("Ctrl+C".into())
     );
     assert_eq!(
-        keymap.shortcut_label("Copy", KeymapContext::Dialog),
-        Some("Ctrl+C".into())
+        keymap.shortcut_label("stoa::Confirm", KeymapContext::Dialog),
+        Some("Enter".into())
     );
     assert_eq!(
         keymap.shortcut_label("stoa::Open", KeymapContext::List),
@@ -55,6 +55,29 @@ fn defaults_parse_without_conflicts() {
 }
 
 #[test]
+fn right_arrow_moves_selection_instead_of_opening() {
+    let keymap = Keymap::defaults();
+    assert_eq!(
+        keymap
+            .action_for_key("right", KeymapContext::List)
+            .as_deref(),
+        Some("stoa::MoveRight")
+    );
+    assert_eq!(
+        keymap
+            .action_for_key("left", KeymapContext::List)
+            .as_deref(),
+        Some("stoa::MoveLeft")
+    );
+    assert_eq!(
+        keymap
+            .action_for_key("enter", KeymapContext::List)
+            .as_deref(),
+        Some("stoa::Open")
+    );
+}
+
+#[test]
 fn user_bindings_override_defaults() {
     let user = Keymap::from_toml(
         r#"
@@ -63,6 +86,7 @@ version = 1
 "ctrl-c" = "stoa::Paste"
 [list]
 "j" = "stoa::MoveUp"
+"k" = "stoa::MoveUp"
 "#,
     )
     .unwrap();
@@ -131,11 +155,11 @@ fn invalid_bindings_are_rejected() {
 
 #[test]
 fn unbind_removes_default_binding() {
-    let user = Keymap::from_toml("[global]\n\"ctrl-c\" = \"unbind\"\n").unwrap();
+    let user = Keymap::from_toml("[list]\n\"ctrl-c\" = \"unbind\"\n").unwrap();
     let effective = Keymap::merged(&Keymap::defaults(), &user);
     assert!(
         effective
-            .shortcut_labels("stoa::Copy", KeymapContext::Global)
+            .shortcut_labels("stoa::Copy", KeymapContext::List)
             .is_empty()
     );
     assert!(
@@ -309,14 +333,11 @@ version = 1
 #[test]
 fn lookups_and_labels_are_context_scoped() {
     let keymap = Keymap::defaults();
-    assert_eq!(
-        keymap.action_for_key("j", KeymapContext::List).as_deref(),
-        Some("stoa::MoveDown")
-    );
+    assert_eq!(keymap.action_for_key("j", KeymapContext::List), None);
     assert_eq!(keymap.action_for_key("j", KeymapContext::Search), None);
     assert_eq!(
         keymap
-            .action_for_key("ctrl-c", KeymapContext::Search)
+            .action_for_key("ctrl-c", KeymapContext::List)
             .as_deref(),
         Some("stoa::Copy")
     );
@@ -338,7 +359,7 @@ fn lookups_and_labels_are_context_scoped() {
         Some("Enter".into())
     );
     assert_eq!(
-        keymap.shortcut_label("stoa::Copy", KeymapContext::Search),
+        keymap.shortcut_label("stoa::Copy", KeymapContext::List),
         Some("Ctrl+C".into())
     );
 }

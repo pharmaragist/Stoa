@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use super::{BreadcrumbPath, History, LocationBar, resolve_location};
+use super::{BreadcrumbPath, History, HistoryState, LocationBar, resolve_location};
 use crate::list::ViewMode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +57,15 @@ impl NavController {
 
     pub fn current(&self) -> &Path {
         self.history.current()
+    }
+
+    pub fn history_state(&self) -> HistoryState<PathBuf> {
+        self.history.state()
+    }
+
+    pub fn restore_history(&mut self, state: HistoryState<PathBuf>) {
+        self.history = History::restore(state);
+        self.location.close();
     }
 
     pub fn snapshot(&self) -> NavSnapshot {
@@ -149,6 +158,9 @@ impl NavController {
         if !self.location.is_open() {
             return None;
         }
+        if self.location.text().trim().is_empty() {
+            return None;
+        }
         let path = resolve_location(self.location.text(), self.current(), home)?;
         self.location.close();
         self.navigate(path, NavSource::Location)
@@ -208,5 +220,40 @@ impl NavController {
             return None;
         }
         Some(NavEvent::Navigated { path, source })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_location_commit_keeps_the_input_open() {
+        let mut nav = NavController::new(PathBuf::from("/home/user"));
+        assert!(matches!(
+            nav.open_location(),
+            Some(NavEvent::LocationOpened)
+        ));
+        nav.set_location_text("   ");
+        assert!(nav.commit_location(None).is_none());
+        assert!(nav.is_location_open());
+        assert_eq!(nav.current(), Path::new("/home/user"));
+    }
+
+    #[test]
+    fn location_commit_navigates_and_closes_the_input() {
+        let mut nav = NavController::new(PathBuf::from("/home/user"));
+        nav.open_location();
+        nav.set_location_text("/tmp");
+        let event = nav.commit_location(None);
+        assert_eq!(
+            event,
+            Some(NavEvent::Navigated {
+                path: PathBuf::from("/tmp"),
+                source: NavSource::Location,
+            })
+        );
+        assert!(!nav.is_location_open());
+        assert_eq!(nav.current(), Path::new("/tmp"));
     }
 }

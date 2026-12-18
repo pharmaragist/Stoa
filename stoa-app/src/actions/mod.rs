@@ -68,22 +68,51 @@ define_unit_actions!(
     Undo,
     SortByName,
     SortBySize,
-    SortByDate,
+    SortByModified,
+    SortByCreated,
+    SortByAccessed,
     SortByType,
+    SortAscending,
+    SortDescending,
     ToggleSortDirection,
     ToggleHidden,
     TogglePreview,
-    ShowContextMenu,
     ToggleSidebar,
+    NewTab,
+    CloseTab,
+    NextTab,
+    PreviousTab,
     ShowSettings,
     ShowProperties,
     PinCurrentFolder,
     ViewAsList,
     ViewAsGrid,
+    OpenWithSecondary,
+    ChangeDefaultApp,
+    ChooseApplication,
 );
 
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = stoa, no_json)]
 pub struct NavigateToPath {
     pub path: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = stoa, no_json)]
+pub struct NewFromTemplate {
+    pub template: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = stoa, no_json)]
+pub struct OpenWith {
+    pub desktop_entry: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = stoa, no_json)]
+pub struct ExtensionAction {
+    pub plugin: String,
+    pub command: String,
 }

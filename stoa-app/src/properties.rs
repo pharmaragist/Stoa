@@ -4,16 +4,19 @@ use std::rc::Rc;
 
 use gpui::{
     App, AppContext as _, ClickEvent, Context, Entity, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _, WeakEntity,
-    Window, div,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
+    WeakEntity, Window, div, px,
 };
 use gpui_component::ActiveTheme as _;
+use gpui_component::Sizable as _;
+use gpui_component::Size;
 use gpui_component::WindowExt as _;
-use gpui_component::button::Button;
+use gpui_component::description_list::{DescriptionItem, DescriptionList};
 use gpui_component::dialog::DialogFooter;
 use stoa_core::api::{Entry, EntryKind};
 
 use crate::actions::{Cancel as CancelDialogAction, Confirm as ConfirmDialogAction};
+use crate::chrome::{dialog_surface, dialog_text, dialog_title};
 use crate::dialogs::DIALOG_CONTEXT;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -113,8 +116,61 @@ pub fn aggregate_summary(entries: impl AsRef<[Entry]>) -> String {
 
 type CloseCallback = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
 
+fn property_rows(entries: &[Entry]) -> Vec<(SharedString, SharedString)> {
+    match entries.len() {
+        0 => vec![("Selection".into(), "No items selected".into())],
+        1 => {
+            let entry = &entries[0];
+            let location = entry
+                .path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map(display_path)
+                .unwrap_or_else(|| display_path(&entry.path));
+            let mut rows = vec![
+                ("Name".into(), SharedString::from(display_entry_name(entry))),
+                ("Type".into(), SharedString::from(type_label(entry))),
+                ("MIME".into(), SharedString::from(mime_essence(&entry.path))),
+                ("Location".into(), SharedString::from(location)),
+                ("Size".into(), SharedString::from(format_size(entry.size))),
+                (
+                    "Modified".into(),
+                    SharedString::from(format_modified(entry.modified)),
+                ),
+                (
+                    "Created".into(),
+                    SharedString::from(format_modified(entry.created)),
+                ),
+                (
+                    "Accessed".into(),
+                    SharedString::from(format_modified(entry.accessed)),
+                ),
+            ];
+            if let Some(target) = entry.link_target {
+                rows.push((
+                    "Link target".into(),
+                    SharedString::from(crate::display::kind_label(target)),
+                ));
+            }
+            rows
+        }
+        _ => {
+            let summary = aggregate(entries);
+            vec![
+                ("Items".into(), SharedString::from(summary.count.to_string())),
+                (
+                    "Total size".into(),
+                    SharedString::from(format_size(summary.total_size)),
+                ),
+                ("Types".into(), SharedString::from(summary.kinds_text())),
+            ]
+        }
+    }
+}
+
 pub struct PropertiesPopup {
     entries: Vec<Entry>,
+    rows: Vec<(SharedString, SharedString)>,
     focus_handle: FocusHandle,
     on_close: Option<CloseCallback>,
     closed: bool,
@@ -141,6 +197,7 @@ impl PropertiesPopup {
         on_close: Option<CloseCallback>,
     ) -> Entity<Self> {
         let popup = cx.new(|cx| Self {
+            rows: property_rows(&entries),
             entries,
             focus_handle: cx.focus_handle(),
             on_close,
@@ -163,6 +220,8 @@ impl PropertiesPopup {
 
             let mut content_div = div()
                 .id("properties-dialog-content")
+                .w_full()
+                .min_w_0()
                 .track_focus(&focus)
                 .key_context(DIALOG_CONTEXT)
                 .on_action(move |_: &CancelDialogAction, window, cx| {
@@ -175,29 +234,33 @@ impl PropertiesPopup {
                 content_div = content_div.child(popup);
             }
 
-            dialog
-                .keyboard(false)
-                .overlay_closable(false)
-                .title("Properties")
-                .child(content_div)
-                .footer(
-                    div()
-                        .id("properties-dialog-footer")
-                        .key_context(DIALOG_CONTEXT)
-                        .on_action(move |_: &CancelDialogAction, window, cx| {
-                            let _ = cancel_footer.update(cx, |this, cx| this.close(window, cx));
-                        })
-                        .on_action(move |_: &ConfirmDialogAction, window, cx| {
-                            let _ = confirm_footer.update(cx, |this, cx| this.close(window, cx));
-                        })
-                        .child(DialogFooter::new().child(
-                            Button::new("properties-close").label("Close").on_click(
-                                move |_: &ClickEvent, window, cx| {
-                                    let _ = close.update(cx, |this, cx| this.close(window, cx));
-                                },
-                            ),
-                        )),
-                )
+            dialog_surface(
+                dialog
+                    .keyboard(false)
+                    .overlay_closable(false)
+                    .title(dialog_title("Properties", cx))
+                    .child(content_div)
+                    .footer(
+                        div()
+                            .id("properties-dialog-footer")
+                            .key_context(DIALOG_CONTEXT)
+                            .on_action(move |_: &CancelDialogAction, window, cx| {
+                                let _ = cancel_footer.update(cx, |this, cx| this.close(window, cx));
+                            })
+                            .on_action(move |_: &ConfirmDialogAction, window, cx| {
+                                let _ =
+                                    confirm_footer.update(cx, |this, cx| this.close(window, cx));
+                            })
+                            .child(DialogFooter::new().child(
+                                dialog_text("properties-close", "Close", cx).on_click(
+                                    move |_: &ClickEvent, window, cx| {
+                                        let _ = close.update(cx, |this, cx| this.close(window, cx));
+                                    },
+                                ),
+                            )),
+                    ),
+                cx,
+            )
         });
         popup
     }
@@ -251,92 +314,27 @@ impl Focusable for PropertiesPopup {
 impl Render for PropertiesPopup {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = cx.theme().semantic_tokens();
-
-        let section = |text: &'static str| {
-            div()
-                .pb(tokens.spacing.xs)
-                .border_b_1()
-                .border_color(tokens.colors.border)
-                .text_size(tokens.typography.xs.size)
-                .text_color(tokens.colors.muted_foreground)
-                .child(text)
-        };
-        let row = |label: &'static str, value: String, wrap: bool| {
-            let value = if wrap {
-                div().flex_1().whitespace_normal().child(value)
-            } else {
-                div().flex_1().truncate().child(value)
-            };
-            div()
-                .flex()
-                .items_start()
-                .gap(tokens.spacing.md)
-                .py(tokens.spacing.xs)
-                .child(
-                    div()
-                        .w(tokens.spacing.xxl * 4.5)
-                        .flex_shrink_0()
-                        .text_color(tokens.colors.muted_foreground)
-                        .child(label),
-                )
-                .child(value)
-        };
-
-        let body = match self.entries.len() {
-            0 => div()
-                .flex()
-                .flex_col()
-                .gap(tokens.spacing.xs)
-                .child(section("Selection"))
-                .child(
-                    div()
-                        .py(tokens.spacing.xs)
-                        .text_color(tokens.colors.muted_foreground)
-                        .child("No items selected"),
-                ),
-            1 => {
-                let entry = &self.entries[0];
-                let location = entry
-                    .path
-                    .parent()
-                    .filter(|parent| !parent.as_os_str().is_empty())
-                    .map(display_path)
-                    .unwrap_or_else(|| display_path(&entry.path));
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(tokens.spacing.xs)
-                    .child(section("General"))
-                    .child(row("Name", display_entry_name(entry), false))
-                    .child(row("Type", type_label(entry), false))
-                    .child(row("MIME", mime_essence(&entry.path).to_owned(), false))
-                    .child(row("Location", location, true))
-                    .child(row("Size", format_size(entry.size), false))
-                    .child(row("Modified", format_modified(entry.modified), false))
-            }
-            _ => {
-                let summary = aggregate(&self.entries);
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(tokens.spacing.xs)
-                    .child(section("Selection"))
-                    .child(row("Items", summary.count.to_string(), false))
-                    .child(row("Total size", format_size(summary.total_size), false))
-                    .child(row("Types", summary.kinds_text(), false))
-            }
-        };
+        let items = self
+            .rows
+            .iter()
+            .map(|(label, value)| DescriptionItem::new(label.clone()).value(value.clone()));
 
         div()
             .id("properties-popup")
-            .min_w(tokens.spacing.xxl * 14.)
-            .max_w(tokens.spacing.xxl * 18.)
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(tokens.spacing.sm)
-            .p(tokens.spacing.md)
             .text_color(tokens.colors.foreground)
-            .text_size(tokens.typography.sm.size)
-            .child(body)
+            .text_size(tokens.typography.md.size)
+            .child(
+                DescriptionList::horizontal()
+                    .columns(1)
+                    .bordered(false)
+                    .label_width(px(140.))
+                    .with_size(Size::Small)
+                    .children(items),
+            )
     }
 }

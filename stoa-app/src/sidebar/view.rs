@@ -14,10 +14,13 @@ use gpui::{
     ParentElement as _, Pixels, Render, SharedString, Stateful, StatefulInteractiveElement as _,
     Styled as _, WeakEntity, Window, div, px, relative, svg, transparent_black,
 };
+use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_component::{ActiveTheme as _, Icon, IconName, SemanticThemeTokens, Sizable as _, Size};
 
+use crate::display::format_size;
 use crate::dnd::DndPayload;
+use crate::extensions::ExtensionRegistry;
 use crate::nav::NavSnapshot;
 use crate::settings::SettingsStore;
 use crate::system_icons;
@@ -47,27 +50,13 @@ fn spring_ease(t: f32) -> f32 {
     1. - (-7.5 * t).exp() * (9.5 * t).cos()
 }
 
-fn format_size(bytes: u64) -> String {
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1000. && unit < 4 {
-        value /= 1000.;
-        unit += 1;
-    }
-    let unit = ["B", "kB", "MB", "GB", "TB"][unit];
-    if value >= 100. || unit == "B" {
-        format!("{value:.0} {unit}")
-    } else {
-        format!("{value:.1} {unit}")
-    }
-}
-
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 struct DriveInfo {
     total: u64,
     available: u64,
     removable: bool,
     network: bool,
+    free_text: SharedString,
 }
 
 fn read_drives() -> HashMap<PathBuf, DriveInfo> {
@@ -75,48 +64,39 @@ fn read_drives() -> HashMap<PathBuf, DriveInfo> {
         .iter()
         .map(|disk| {
             let fs = disk.file_system().to_string_lossy().to_lowercase();
+            let total = disk.total_space();
+            let available = disk.available_space();
+            let free_text = SharedString::from(format!(
+                "{} free of {}",
+                format_size(available),
+                format_size(total)
+            ));
             (
                 disk.mount_point().to_path_buf(),
                 DriveInfo {
-                    total: disk.total_space(),
-                    available: disk.available_space(),
+                    total,
+                    available,
                     removable: disk.is_removable(),
                     network: NETWORK_FS.iter().any(|n| fs.starts_with(n)),
+                    free_text,
                 },
             )
         })
         .collect()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Section {
     Places,
     Drives,
+    Extension(usize),
     Pinned,
 }
 
-impl Section {
-    const ALL: [Section; 3] = [Section::Places, Section::Drives, Section::Pinned];
-
-    fn title(self) -> &'static str {
-        match self {
-            Section::Places => "Places",
-            Section::Drives => "Drives",
-            Section::Pinned => "Pinned",
-        }
-    }
-
-    fn key(self) -> &'static str {
-        match self {
-            Section::Places => "place",
-            Section::Drives => "drive",
-            Section::Pinned => "pin",
-        }
-    }
-
-    fn index(self) -> usize {
-        self as usize
-    }
+struct ExtensionSectionDisplay {
+    plugin: SharedString,
+    title: SharedString,
+    rows: Vec<DisplayRow>,
 }
 
 #[derive(Clone, Copy)]
@@ -146,50 +126,63 @@ struct DisplayRow {
 
 fn row_key(row: &SidebarRow, index: usize) -> u64 {
     let mut hasher = DefaultHasher::new();
-    match row.path() {
-        Some(path) => path.hash(&mut hasher),
-        None if !row.label().is_empty() => row.label().hash(&mut hasher),
-        None => index.hash(&mut hasher),
+    match row {
+        SidebarRow::Extension { plugin, id, .. } => {
+            plugin.hash(&mut hasher);
+            id.hash(&mut hasher);
+        }
+        _ => match row.path() {
+            Some(path) => path.hash(&mut hasher),
+            None if !row.label().is_empty() => row.label().hash(&mut hasher),
+            None => index.hash(&mut hasher),
+        },
     }
     hasher.finish()
 }
 
-fn element_id(section: Section, key: u64, part: &str) -> ElementId {
+fn element_id(section_key: &str, key: u64, part: &str) -> ElementId {
     ElementId::Name(SharedString::from(format!(
-        "sidebar-{}-{key:x}-{part}",
-        section.key()
+        "sidebar-{section_key}-{key:x}-{part}"
     )))
 }
 
 impl DisplayRow {
-    fn new(section: Section, index: usize, row: SidebarRow) -> Self {
+    fn new(section: Section, section_key: &str, index: usize, row: SidebarRow) -> Self {
         let key = row_key(&row, index);
         let label = SharedString::from(row.label());
 
-        let icon_path = SharedString::new_static(match &row {
-            SidebarRow::Place { label, .. } => match *label {
+        let icon_path = match &row {
+            SidebarRow::Place { label, .. } => SharedString::new_static(match label.as_str() {
                 "Home" => system_icons::SIDEBAR_USER_HOME_ICON,
                 "Desktop" => system_icons::SIDEBAR_FRAME_ICON,
                 "Documents" => system_icons::SIDEBAR_FOLDER_DOCUMENTS_ICON,
+                "Templates" => system_icons::SIDEBAR_FOLDER_TEMPLATES_ICON,
                 "Downloads" => system_icons::SIDEBAR_FOLDER_DOWNLOAD_ICON,
                 "Music" => system_icons::SIDEBAR_FOLDER_MUSIC_ICON,
                 "Pictures" => system_icons::SIDEBAR_GALLERY_ICON,
                 "Videos" => system_icons::SIDEBAR_FOLDER_VIDEOS_ICON,
                 "Trash" => system_icons::SIDEBAR_TRASH_ICON,
                 _ => system_icons::SIDEBAR_FOLDER_ICON,
-            },
-            SidebarRow::Drive { .. } => system_icons::SIDEBAR_HARD_DRIVE_ICON,
-            SidebarRow::Pin { .. } => system_icons::SIDEBAR_STAR_ICON,
-        });
+            }),
+            SidebarRow::Drive { .. } => {
+                SharedString::new_static(system_icons::SIDEBAR_HARD_DRIVE_ICON)
+            }
+            SidebarRow::Pin { .. } => {
+                SharedString::new_static(system_icons::SIDEBAR_FOLDER_ICON)
+            }
+            SidebarRow::Extension { icon, .. } => SharedString::from(icon.clone()),
+        };
 
         Self {
             source: Arc::new(row),
             label,
             icon_path,
-            id: element_id(section, key, "row"),
-            unpin_id: (section == Section::Pinned).then(|| element_id(section, key, "unpin")),
-            eject_id: (section == Section::Drives).then(|| element_id(section, key, "eject")),
-            group: SharedString::from(format!("sidebar-{}-{key:x}", section.key())),
+            id: element_id(section_key, key, "row"),
+            unpin_id: (section == Section::Pinned)
+                .then(|| element_id(section_key, key, "unpin")),
+            eject_id: (section == Section::Drives)
+                .then(|| element_id(section_key, key, "eject")),
+            group: SharedString::from(format!("sidebar-{section_key}-{key:x}")),
         }
     }
 
@@ -202,10 +195,6 @@ fn same_rows(left: &[DisplayRow], right: &[DisplayRow]) -> bool {
     left.len() == right.len() && left.iter().zip(right).all(|(a, b)| a.source == b.source)
 }
 
-fn payload_paths(payload: &DndPayload) -> Vec<PathBuf> {
-    payload.items().iter().map(|i| i.path.clone()).collect()
-}
-
 #[derive(Clone, Copy)]
 struct ResizeGesture {
     start_x: Pixels,
@@ -215,11 +204,13 @@ struct ResizeGesture {
 struct ResizeDrag;
 
 pub struct SidebarView {
+    registry: Arc<ExtensionRegistry>,
     places: Vec<DisplayRow>,
     drives: Vec<DisplayRow>,
+    extensions: Vec<ExtensionSectionDisplay>,
     pins: Vec<DisplayRow>,
     drive_info: HashMap<PathBuf, DriveInfo>,
-    collapsed: [bool; 3],
+    collapsed: HashSet<Section>,
     missing: HashSet<PathBuf>,
 
     nav: NavSnapshot,
@@ -244,13 +235,19 @@ pub struct SidebarView {
 }
 
 impl SidebarView {
-    pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        _window: &mut Window,
+        registry: Arc<ExtensionRegistry>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut this = Self {
+            registry,
             places: Vec::new(),
             drives: Vec::new(),
+            extensions: Vec::new(),
             pins: Vec::new(),
             drive_info: HashMap::new(),
-            collapsed: [false; 3],
+            collapsed: HashSet::new(),
             missing: HashSet::new(),
             nav: NavSnapshot {
                 path: PathBuf::new(),
@@ -276,6 +273,8 @@ impl SidebarView {
             pin_drag_active: false,
         };
         this.reload(cx);
+        cx.observe_global::<system_icons::IconTheme>(|_, cx| cx.notify())
+            .detach();
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             loop {
                 let info = cx
@@ -313,17 +312,56 @@ impl SidebarView {
         }
     }
 
+    fn sections(&self) -> Vec<Section> {
+        let mut sections = vec![Section::Places, Section::Drives];
+        sections.extend((0..self.extensions.len()).map(Section::Extension));
+        sections.push(Section::Pinned);
+        sections
+    }
+
     fn rows(&self, section: Section) -> &[DisplayRow] {
         match section {
             Section::Places => &self.places,
             Section::Drives => &self.drives,
+            Section::Extension(index) => self
+                .extensions
+                .get(index)
+                .map_or(&[], |extension| extension.rows.as_slice()),
             Section::Pinned => &self.pins,
         }
     }
 
+    fn section_title(&self, section: Section) -> SharedString {
+        match section {
+            Section::Places => SharedString::new_static("Places"),
+            Section::Drives => SharedString::new_static("Drives"),
+            Section::Extension(index) => self
+                .extensions
+                .get(index)
+                .map_or_else(|| SharedString::new_static("Extensions"), |extension| extension.title.clone()),
+            Section::Pinned => SharedString::new_static("Pinned"),
+        }
+    }
+
+    fn section_key(&self, section: Section) -> &str {
+        match section {
+            Section::Places => "place",
+            Section::Drives => "drive",
+            Section::Extension(index) => self
+                .extensions
+                .get(index)
+                .map_or("extension", |extension| extension.plugin.as_ref()),
+            Section::Pinned => "pin",
+        }
+    }
+
+    fn is_collapsed(&self, section: Section) -> bool {
+        self.collapsed.contains(&section)
+    }
+
     fn drive_info_for(&self, section: Section, row: &DisplayRow) -> Option<DriveInfo> {
         (section == Section::Drives)
-            .then(|| row.path().and_then(|p| self.drive_info.get(p).copied()))
+            .then(|| row.path().and_then(|p| self.drive_info.get(p)).cloned())
             .flatten()
     }
 
@@ -347,13 +385,13 @@ impl SidebarView {
 
     fn items(&self) -> Vec<Item> {
         let mut items = Vec::new();
-        for section in Section::ALL {
+        for section in self.sections() {
             let rows = self.rows(section);
             if section != Section::Pinned && rows.is_empty() {
                 continue;
             }
             items.push(Item::Heading(section));
-            if self.collapsed[section.index()] {
+            if self.is_collapsed(section) {
                 continue;
             }
             items.extend((0..rows.len()).map(|i| Item::Row(section, i)));
@@ -379,7 +417,7 @@ impl SidebarView {
     }
 
     fn is_blocked_from_pinning(&self, candidate: &Path) -> bool {
-        Section::ALL
+        self.sections()
             .into_iter()
             .flat_map(|s| self.rows(s))
             .filter_map(DisplayRow::path)
@@ -392,7 +430,7 @@ impl SidebarView {
             return None;
         }
         let mut best: Option<(Section, usize, bool, usize)> = None;
-        for section in Section::ALL {
+        for section in self.sections() {
             for (index, row) in self.rows(section).iter().enumerate() {
                 let Some(path) = row.path() else { continue };
                 let exact = path == target;
@@ -528,10 +566,11 @@ impl SidebarView {
         self.load_generation = generation;
         let config_path = self.config_path.clone();
         let guard_path = config_path.clone();
+        let registry = self.registry.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let rows = cx
                 .background_executor()
-                .spawn(async move { load_rows(&config_path) })
+                .spawn(async move { load_rows(&config_path, &registry) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.load_generation == generation && this.config_path == guard_path {
@@ -543,27 +582,53 @@ impl SidebarView {
     }
 
     fn apply_rows(&mut self, rows: super::model::SidebarRows, cx: &mut Context<Self>) {
-        let places = Self::build_rows(Section::Places, rows.places);
-        let drives = Self::build_rows(Section::Drives, rows.drives);
-        let pins = Self::build_rows(Section::Pinned, rows.pins);
+        let places = Self::build_rows(Section::Places, "place", rows.places);
+        let drives = Self::build_rows(Section::Drives, "drive", rows.drives);
+        let extensions: Vec<ExtensionSectionDisplay> = rows
+            .extensions
+            .into_iter()
+            .enumerate()
+            .map(|(index, section)| {
+                let key = section.plugin.clone();
+                let rows = Self::build_rows(Section::Extension(index), &key, section.rows);
+                ExtensionSectionDisplay {
+                    plugin: SharedString::from(section.plugin),
+                    title: SharedString::from(section.title),
+                    rows,
+                }
+            })
+            .collect();
+        let pins = Self::build_rows(Section::Pinned, "pin", rows.pins);
+        let same_extensions = self.extensions.len() == extensions.len()
+            && self
+                .extensions
+                .iter()
+                .zip(&extensions)
+                .all(|(left, right)| {
+                    left.plugin == right.plugin
+                        && left.title == right.title
+                        && same_rows(&left.rows, &right.rows)
+                });
         if same_rows(&self.places, &places)
             && same_rows(&self.drives, &drives)
+            && same_extensions
             && same_rows(&self.pins, &pins)
         {
             return;
         }
         self.places = places;
         self.drives = drives;
+        self.extensions = extensions;
         self.pins = pins;
         self.sync_pill();
         self.refresh_missing(cx);
         cx.notify();
     }
 
-    fn build_rows(section: Section, rows: Vec<SidebarRow>) -> Vec<DisplayRow> {
+    fn build_rows(section: Section, key: &str, rows: Vec<SidebarRow>) -> Vec<DisplayRow> {
         rows.into_iter()
             .enumerate()
-            .map(|(i, row)| DisplayRow::new(section, i, row))
+            .map(|(i, row)| DisplayRow::new(section, key, i, row))
             .collect()
     }
 
@@ -603,10 +668,11 @@ impl SidebarView {
     pub fn pin_many(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let mut changed = false;
         for path in paths {
-            if !self.is_blocked_from_pinning(&path) {
+            if path.is_dir() && !self.is_blocked_from_pinning(&path) {
                 let index = self.pins.len();
                 self.pins.push(DisplayRow::new(
                     Section::Pinned,
+                    "pin",
                     index,
                     SidebarRow::Pin { path },
                 ));
@@ -614,7 +680,7 @@ impl SidebarView {
             }
         }
         if changed {
-            self.collapsed[Section::Pinned.index()] = false;
+            self.collapsed.remove(&Section::Pinned);
             self.commit_pins(cx);
         }
     }
@@ -721,10 +787,24 @@ impl SidebarView {
     ) -> Stateful<Div> {
         let fill = tokens.colors.primary.alpha(0.12);
         element
-            .drag_over::<DndPayload>(move |s, _, _, _| s.bg(fill))
+            // Highlight only for payloads that can actually be pinned: a
+            // directory drag. Internal file drags get no highlight and emit
+            // no request.
+            .drag_over::<DndPayload>(move |s, payload, _, _| {
+                if payload.items().iter().any(|item| item.is_dir) {
+                    s.bg(fill)
+                } else {
+                    s
+                }
+            })
             .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(fill))
             .on_drop::<DndPayload>(cx.listener(|_, payload: &DndPayload, _, cx| {
-                let paths = payload_paths(payload);
+                let paths: Vec<PathBuf> = payload
+                    .items()
+                    .iter()
+                    .filter(|item| item.is_dir)
+                    .map(|item| item.path.clone())
+                    .collect();
                 if !paths.is_empty() {
                     cx.emit(SidebarEvent::PinPaths(paths));
                 }
@@ -756,12 +836,17 @@ impl SidebarView {
         tokens: &SemanticThemeTokens,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let collapsed = self.collapsed[section.index()];
+        let collapsed = self.is_collapsed(section);
         let element = div()
-            .id(ElementId::Name(SharedString::from(format!(
-                "sidebar-heading-{}",
-                section.key()
-            ))))
+            .id(match section {
+                Section::Places => Self::static_id("sidebar-heading-place"),
+                Section::Drives => Self::static_id("sidebar-heading-drive"),
+                Section::Pinned => Self::static_id("sidebar-heading-pin"),
+                Section::Extension(_) => ElementId::Name(SharedString::from(format!(
+                    "sidebar-heading-{}",
+                    self.section_key(section)
+                ))),
+            })
             .h(HEADING_HEIGHT)
             .flex_shrink_0()
             .mx(tokens.spacing.sm)
@@ -774,7 +859,9 @@ impl SidebarView {
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(tokens.colors.muted_foreground)
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.collapsed[section.index()] = !this.collapsed[section.index()];
+                if !this.collapsed.remove(&section) {
+                    this.collapsed.insert(section);
+                }
                 this.sync_pill();
                 cx.notify();
             }))
@@ -787,7 +874,7 @@ impl SidebarView {
                 .with_size(Size::XSmall)
                 .text_color(tokens.colors.muted_foreground),
             )
-            .child(SharedString::new_static(section.title()));
+            .child(self.section_title(section));
 
         if section == Section::Pinned {
             Self::accept_pin_drops(element, tokens, cx)
@@ -926,18 +1013,6 @@ impl SidebarView {
             ))
     }
 
-    fn row_button(id: ElementId, tokens: &SemanticThemeTokens) -> Stateful<Div> {
-        div()
-            .id(id)
-            .w(BUTTON_SIZE)
-            .h(BUTTON_SIZE)
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(tokens.radius.full)
-    }
-
     fn row(
         &self,
         section: Section,
@@ -968,7 +1043,7 @@ impl SidebarView {
             tokens.colors.foreground
         };
         let icon_size = tokens.typography.lg.size;
-        let icon_path = match info {
+        let icon_path = match &info {
             Some(i) if i.network => {
                 SharedString::new_static(system_icons::SIDEBAR_NETWORK_DRIVE_ICON)
             }
@@ -978,14 +1053,8 @@ impl SidebarView {
             _ => display.icon_path.clone(),
         };
 
-        let free_text = info.map(|i| {
-            SharedString::from(format!(
-                "{} free of {}",
-                format_size(i.available),
-                format_size(i.total)
-            ))
-        });
-        let used = info.map_or(0., |i| {
+        let free_text = info.as_ref().map(|i| i.free_text.clone());
+        let used = info.as_ref().map_or(0., |i| {
             if i.total == 0 {
                 0.
             } else {
@@ -1112,31 +1181,38 @@ impl SidebarView {
         if let Some(unpin_id) = &display.unpin_id {
             let unpin_source = Arc::clone(&display.source);
             container = container.child(
-                Self::row_button(unpin_id.clone(), tokens)
+                Button::new(unpin_id.clone())
+                    .icon(IconName::Close)
+                    .ghost()
+                    .with_size(Size::Small)
+                    .w(BUTTON_SIZE)
+                    .h(BUTTON_SIZE)
+                    .rounded_full()
+                    .tooltip("Unpin")
                     .opacity(0.)
                     .group_hover(display.group.clone(), |s| s.opacity(1.))
-                    .hover(|s| s.bg(tokens.colors.destructive.alpha(0.14)))
                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                         cx.stop_propagation();
                         if let Some(ev) = unpin_event(&unpin_source) {
                             cx.emit(ev);
                         }
-                    }))
-                    .child(
-                        Icon::new(IconName::Close)
-                            .with_size(Size::Small)
-                            .text_color(tokens.colors.muted_foreground),
-                    ),
+                    })),
             );
         }
 
         let eject_path = info
+            .as_ref()
             .filter(|i| i.removable)
             .and_then(|_| display.path().map(Path::to_path_buf));
         if let (Some(eject_id), Some(path)) = (&display.eject_id, eject_path.clone()) {
             container = container.child(
-                Self::row_button(eject_id.clone(), tokens)
-                    .hover(|s| s.bg(tokens.colors.muted.alpha(0.8)))
+                Button::new(eject_id.clone())
+                    .ghost()
+                    .with_size(Size::Small)
+                    .w(BUTTON_SIZE)
+                    .h(BUTTON_SIZE)
+                    .rounded_full()
+                    .tooltip("Eject")
                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                         cx.stop_propagation();
                         cx.emit(SidebarEvent::Eject(path.clone()));
@@ -1232,8 +1308,6 @@ impl Render for SidebarView {
                 Item::Tail => list = list.child(Self::tail(&tokens, cx)),
             }
         }
-
-        let list = Self::accept_pin_drops(list, &tokens, cx);
 
         div()
             .id(Self::static_id("sidebar"))

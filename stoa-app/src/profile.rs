@@ -19,7 +19,7 @@ use gpui::{
     PlatformInput, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, WeakEntity, point, px,
 };
 
-use crate::StoaApp;
+use crate::workspace::Workspace;
 
 const PATH_ENV: &str = "STOA_PROFILE_PATH";
 const OUT_ENV: &str = "STOA_PROFILE_OUT";
@@ -69,13 +69,18 @@ fn env_usize(name: &str) -> Option<usize> {
     std::env::var(name).ok()?.parse::<usize>().ok()
 }
 
-pub fn run(app: WeakEntity<StoaApp>, window: AnyWindowHandle, config: ProfileConfig, cx: &mut App) {
+pub fn run(
+    app: WeakEntity<Workspace>,
+    window: AnyWindowHandle,
+    config: ProfileConfig,
+    cx: &mut App,
+) {
     cx.spawn(async move |cx| run_async(app, window, config, cx).await)
         .detach();
 }
 
 async fn run_async(
-    app: WeakEntity<StoaApp>,
+    app: WeakEntity<Workspace>,
     window: AnyWindowHandle,
     config: ProfileConfig,
     cx: &mut AsyncApp,
@@ -131,7 +136,7 @@ async fn run_async(
 }
 
 async fn wait_for_entries(
-    app: &WeakEntity<StoaApp>,
+    app: &WeakEntity<Workspace>,
     path: &Path,
     expected_entries: usize,
     executor: &BackgroundExecutor,

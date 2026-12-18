@@ -153,15 +153,25 @@ impl DisplayOptions {
         self.icon_size(tokens) * 2.0
     }
 
-    /// Minimum tile width before the grid wraps to fewer columns.
-    pub fn grid_tile_width(self, tokens: &SemanticThemeTokens) -> Pixels {
-        self.grid_icon_size(tokens) + tokens.spacing.lg * 4.0
+    /// Space between grid tiles, both between columns and between bands.
+    pub fn grid_gap(self, tokens: &SemanticThemeTokens) -> Pixels {
+        tokens.spacing.lg
     }
 
-    /// Height of one virtualized grid band: one image, one label, and balanced
-    /// token padding.
+    /// Minimum tile width before the grid wraps to fewer columns.
+    pub fn grid_tile_width(self, tokens: &SemanticThemeTokens) -> Pixels {
+        self.grid_icon_size(tokens) + tokens.spacing.xl * 3.0
+    }
+
+    /// Height of one virtualized grid band: one image, one label, balanced
+    /// token padding, and the gap before the next band.
     pub fn grid_row_height(self, tokens: &SemanticThemeTokens) -> Pixels {
-        self.grid_icon_size(tokens) + tokens.typography.sm.line_height + tokens.spacing.lg * 2.0
+        self.grid_icon_size(tokens) + tokens.typography.sm.line_height + tokens.spacing.xl * 2.0
+    }
+
+    /// Visible tile height inside a grid band, leaving a full gap between rows.
+    pub fn grid_tile_height(self, tokens: &SemanticThemeTokens) -> Pixels {
+        (self.grid_row_height(tokens) - self.grid_gap(tokens)).max(Pixels::ZERO)
     }
 }
 
@@ -215,6 +225,17 @@ const GRID_ICON_PATHS: IconPathSet = IconPathSet {
     question: system_icons::GRID_FILE_QUESTION_ICON,
 };
 
+fn mime_icon_path(mime: &str) -> Option<SharedString> {
+    if mime.is_empty() || mime == "application/octet-stream" || mime == "inode/directory" {
+        return None;
+    }
+    let name: String = mime
+        .chars()
+        .map(|ch| if ch == '/' { '-' } else { ch })
+        .collect();
+    system_icons::has_icon(&name).then(|| SharedString::from(format!("system-icons/full/{name}")))
+}
+
 /// Virtual asset path for a row's leading visual, derived once from exact
 /// kind plus MIME essence. Views only clone this path; loading and formatting
 /// stay out of `render_rows`.
@@ -237,24 +258,82 @@ fn icon_path_from(kind: EntryKind, mime: &str, name: &str, paths: &IconPathSet) 
         EntryKind::Directory => paths.folder,
         EntryKind::Symlink => paths.symlink,
         EntryKind::Other => paths.question,
-        EntryKind::File => match mime {
-            mime if mime.starts_with("image/") => paths.image,
-            mime if mime.starts_with("audio/") => paths.audio,
-            mime if mime.starts_with("video/") => paths.video,
-            "application/pdf" => paths.pdf,
-            "application/zip"
+        EntryKind::File => {
+            if let Some(path) = mime_icon_path(mime) {
+                return path;
+            }
+            match mime {
+                mime if mime.starts_with("image/") => paths.image,
+                mime if mime.starts_with("audio/") => paths.audio,
+                mime if mime.starts_with("video/") => paths.video,
+                "application/pdf" => paths.pdf,
+                mime if is_archive(mime) => paths.archive,
+                mime if is_text(mime) => paths.text,
+                _ => paths.file,
+            }
+        }
+    };
+    SharedString::new_static(path)
+}
+
+/// Archive, package and compressed-stream types share the archive visual
+/// when the active theme has no exact MIME icon. This covers the formats a
+/// file manager actually meets in a downloads folder (rpm, deb, apk, iso …)
+/// instead of painting them as generic text files.
+fn is_archive(mime: &str) -> bool {
+    matches!(
+        mime,
+        "application/zip"
             | "application/x-tar"
             | "application/gzip"
             | "application/x-gzip"
             | "application/x-compressed-tar"
             | "application/x-7z-compressed"
             | "application/vnd.rar"
-            | "application/x-rar-compressed" => paths.archive,
-            mime if mime.starts_with("text/") => paths.text,
-            _ => paths.file,
-        },
-    };
-    SharedString::new_static(path)
+            | "application/x-rar"
+            | "application/x-rar-compressed"
+            | "application/x-rpm"
+            | "application/x-redhat-package-manager"
+            | "application/x-deb"
+            | "application/x-debian-package"
+            | "application/vnd.debian.binary-package"
+            | "application/vnd.android.package-archive"
+            | "application/x-apk"
+            | "application/x-msi"
+            | "application/x-iso9660-image"
+            | "application/x-cd-image"
+            | "application/vnd.appimage"
+            | "application/x-appimage"
+            | "application/zstd"
+            | "application/x-zstd"
+            | "application/x-xz"
+            | "application/x-bzip2"
+            | "application/x-lzma"
+            | "application/x-lzip"
+            | "application/x-lz4"
+            | "application/x-compress"
+            | "application/x-archive"
+            | "application/x-cpio"
+    )
+}
+
+fn is_text(mime: &str) -> bool {
+    mime.starts_with("text/")
+        || matches!(
+            mime,
+            "application/json"
+                | "application/xml"
+                | "application/x-yaml"
+                | "application/yaml"
+                | "application/toml"
+                | "application/javascript"
+                | "application/x-shellscript"
+                | "application/x-perl"
+                | "application/x-python"
+                | "application/sql"
+                | "application/x-httpd-php"
+                | "application/x-desktop"
+        )
 }
 
 pub(crate) fn icon_path(kind: EntryKind, mime: &str, name: &str) -> SharedString {
@@ -415,6 +494,18 @@ mod tests {
         assert_eq!(
             path(EntryKind::File, "application/zip", ""),
             SharedString::new_static(system_icons::FILE_ARCHIVE_ICON)
+        );
+        assert_eq!(
+            path(EntryKind::File, "application/x-rpm", ""),
+            SharedString::new_static(system_icons::FILE_ARCHIVE_ICON)
+        );
+        assert_eq!(
+            path(EntryKind::File, "application/vnd.debian.binary-package", ""),
+            SharedString::new_static(system_icons::FILE_ARCHIVE_ICON)
+        );
+        assert_eq!(
+            path(EntryKind::File, "application/json", ""),
+            SharedString::new_static(system_icons::FILE_TEXT_ICON)
         );
         assert_eq!(
             path(EntryKind::File, "text/plain", ""),

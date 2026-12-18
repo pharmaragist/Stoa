@@ -27,8 +27,25 @@ pub struct Entry {
     pub name: OsString,
     pub path: PathBuf,
     pub kind: EntryKind,
+    /// For a symlink, the kind of the entry it points at when it resolves.
+    /// `None` for every other kind or when the link is broken.
+    pub link_target: Option<EntryKind>,
     pub size: u64,
     pub modified: i64,
+    pub created: i64,
+    pub accessed: i64,
+}
+
+impl Entry {
+    /// The kind to present in the UI: a symlink shows its target's kind and
+    /// falls back to `Symlink` for a broken link.
+    pub fn visual_kind(&self) -> EntryKind {
+        self.link_target.unwrap_or(self.kind)
+    }
+
+    pub fn is_dir(&self) -> bool {
+        self.visual_kind() == EntryKind::Directory
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -37,15 +54,28 @@ pub enum SortKey {
     Name,
     Size,
     Modified,
+    Created,
+    Accessed,
     Kind,
 }
 
 impl SortKey {
+    pub const ALL: [Self; 6] = [
+        Self::Name,
+        Self::Size,
+        Self::Modified,
+        Self::Created,
+        Self::Accessed,
+        Self::Kind,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Name => "name",
             Self::Size => "size",
             Self::Modified => "modified",
+            Self::Created => "created",
+            Self::Accessed => "accessed",
             Self::Kind => "kind",
         }
     }
@@ -55,6 +85,8 @@ impl SortKey {
             "name" => Ok(Self::Name),
             "size" => Ok(Self::Size),
             "modified" => Ok(Self::Modified),
+            "created" => Ok(Self::Created),
+            "accessed" => Ok(Self::Accessed),
             "kind" => Ok(Self::Kind),
             other => Err(CoreError::Invalid(format!("unknown sort key: {other}"))),
         }
@@ -362,12 +394,7 @@ mod tests {
 
     #[test]
     fn sort_parsing_is_strict_and_round_trips() {
-        for key in [
-            SortKey::Name,
-            SortKey::Size,
-            SortKey::Modified,
-            SortKey::Kind,
-        ] {
+        for key in SortKey::ALL {
             assert_eq!(SortKey::parse(key.as_str()).unwrap(), key);
         }
         for direction in [SortDirection::Ascending, SortDirection::Descending] {

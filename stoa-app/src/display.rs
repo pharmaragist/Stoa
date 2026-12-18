@@ -82,17 +82,39 @@ pub fn kind_label(kind: EntryKind) -> &'static str {
     }
 }
 
+fn mime_info() -> &'static xdg_mime::SharedMimeInfo {
+    static INFO: OnceLock<xdg_mime::SharedMimeInfo> = OnceLock::new();
+    INFO.get_or_init(xdg_mime::SharedMimeInfo::new)
+}
+
 /// MIME essence inferred from the exact path, without reading the file. Empty
 /// and extensionless paths fall back to `application/octet-stream`; missing,
 /// invalid and non-UTF-8 paths are handled by extension alone.
 pub fn mime_essence(path: &Path) -> String {
-    static INFO: OnceLock<xdg_mime::SharedMimeInfo> = OnceLock::new();
-    let info = INFO.get_or_init(xdg_mime::SharedMimeInfo::new);
-    info.guess_mime_type()
+    mime_info()
+        .guess_mime_type()
         .path(path)
         .guess()
         .mime_type()
         .to_string()
+}
+
+/// MIME type inferred from the file name alone, without opening the file.
+pub fn mime_from_name(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    mime_info()
+        .get_mime_types_from_file_name(name)
+        .into_iter()
+        .next()
+        .map(|mime| mime.to_string())
+}
+
+/// Whether `mime` is `base` or a subtype of it in the shared MIME database.
+pub fn mime_is_subclass(mime: &str, base: &str) -> bool {
+    let (Ok(mime), Ok(base)) = (mime.parse::<mime::Mime>(), base.parse::<mime::Mime>()) else {
+        return false;
+    };
+    mime_info().mime_type_subclass(&mime, &base)
 }
 
 /// Type label matching the file list: folders, links and other kinds get a

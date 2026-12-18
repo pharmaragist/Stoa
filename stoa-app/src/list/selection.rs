@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use stoa_core::api::{Entry, EntryId, EntryKind, ListOptions, SortDirection, SortKey};
+use stoa_core::api::{Entry, EntryId, ListOptions};
+use stoa_core::listing::compare_entries;
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct EntryKey {
@@ -188,6 +189,38 @@ impl Selection {
         self.anchor = None;
     }
 
+    /// Replaces (or extends) the selection with exactly the given indices.
+    /// Indices need not be contiguous: a band over a grid selects the tiles it
+    /// touches, not every index between the first and last tile.
+    pub fn select_indices(&mut self, entries: &[Entry], indices: &[usize], additive: bool) {
+        if !additive {
+            self.keys.clear();
+            self.anchor = None;
+        }
+        let mut first = None;
+        let mut last = None;
+        for &index in indices {
+            let Some(entry) = entries.get(index) else {
+                continue;
+            };
+            let key = EntryKey::from_entry(entry);
+            if first.is_none() {
+                first = Some(key.clone());
+            }
+            self.keys.insert(key.clone());
+            last = Some((key, index));
+        }
+        let Some((focus, focus_index)) = last else {
+            return;
+        };
+        if self.anchor.is_none() {
+            self.anchor = first;
+        }
+        self.focus = Some(focus);
+        self.focus_index = Some(focus_index);
+        self.update_neighbors(entries, Some(focus_index));
+    }
+
     /// Restores an ordered set of exact keys in one pass. The last restorable
     /// key becomes the focus, matching repeated toggle clicks without one
     /// notification per key.
@@ -335,25 +368,7 @@ impl Selection {
 }
 
 fn entry_order(left: &Entry, right: &Entry, options: &ListOptions) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-
-    let left_folder = left.kind == EntryKind::Directory;
-    let right_folder = right.kind == EntryKind::Directory;
-    let folders = right_folder.cmp(&left_folder);
-    if folders != Ordering::Equal {
-        return folders;
-    }
-    let order = match options.sort_key {
-        SortKey::Name => left.name.cmp(&right.name),
-        SortKey::Size => left.size.cmp(&right.size),
-        SortKey::Modified => left.modified.cmp(&right.modified),
-        SortKey::Kind => left.kind.cmp(&right.kind),
-    };
-    let order = match options.sort_direction {
-        SortDirection::Ascending => order,
-        SortDirection::Descending => order.reverse(),
-    };
-    order.then_with(|| left.path.cmp(&right.path))
+    compare_entries(left, right, options)
 }
 
 pub fn sort_entries(entries: &mut [Entry], options: &ListOptions) {
@@ -384,8 +399,11 @@ mod tests {
             name: OsString::from(name),
             path: PathBuf::from("/root").join(name),
             kind,
+            link_target: None,
             size,
             modified,
+            created: modified,
+            accessed: modified,
         }
     }
 
@@ -627,6 +645,14 @@ mod tests {
                 vec!["folder", "alpha.txt", "beta.txt", "gamma.txt"],
             ),
             (
+                SortKey::Created,
+                vec!["folder", "alpha.txt", "beta.txt", "gamma.txt"],
+            ),
+            (
+                SortKey::Accessed,
+                vec!["folder", "alpha.txt", "beta.txt", "gamma.txt"],
+            ),
+            (
                 SortKey::Kind,
                 vec!["folder", "alpha.txt", "beta.txt", "gamma.txt"],
             ),
@@ -657,8 +683,11 @@ mod tests {
             name: name.clone(),
             path: PathBuf::from("/root").join(&name),
             kind: EntryKind::File,
+            link_target: None,
             size: 1,
             modified: 1,
+            created: 1,
+            accessed: 1,
         };
         assert_eq!(display_name(&entry.name), "a\u{fffd}b");
         let key = EntryKey::from_entry(&entry);
@@ -683,8 +712,11 @@ mod tests {
             name: raw.clone(),
             path: PathBuf::from("/root").join(&raw),
             kind: EntryKind::File,
+            link_target: None,
             size: 5,
             modified: 5,
+            created: 5,
+            accessed: 5,
         };
         let entries = vec![plain, odd];
         let mut selection = Selection::default();
@@ -749,16 +781,22 @@ mod tests {
                 name: first.clone(),
                 path: PathBuf::from("/root").join(&first),
                 kind: EntryKind::File,
+                link_target: None,
                 size: 1,
                 modified: 1,
+                created: 1,
+                accessed: 1,
             },
             Entry {
                 id: 2,
                 name: second.clone(),
                 path: PathBuf::from("/root").join(&second),
                 kind: EntryKind::File,
+                link_target: None,
                 size: 2,
                 modified: 2,
+                created: 2,
+                accessed: 2,
             },
         ];
         assert_eq!(
@@ -960,5 +998,57 @@ mod tests {
         assert_eq!(selection.len(), 1);
         assert!(selection.contains(&EntryKey::from_entry(&refreshed[1])));
         assert!(!selection.contains(&EntryKey::from_entry(&refreshed[0])));
+    }
+
+    #[test]
+    fn band_selects_exactly_the_given_indices() {
+        let entries = entries();
+        let mut selection = Selection::default();
+        selection.select_indices(&entries, &[1, 2], false);
+
+        assert_eq!(selection.len(), 2);
+        assert!(selection.contains(&EntryKey::from_entry(&entries[1])));
+        assert!(selection.contains(&EntryKey::from_entry(&entries[2])));
+        assert_eq!(selection.focus_index(), Some(2));
+        assert_eq!(selection.anchor(), Some(&EntryKey::from_entry(&entries[1])));
+    }
+
+    #[test]
+    fn non_contiguous_band_leaves_the_gaps_unselected() {
+        let entries = entries();
+        let mut selection = Selection::default();
+        selection.select_indices(&entries, &[0, 2], false);
+
+        assert_eq!(selection.len(), 2);
+        assert!(selection.contains(&EntryKey::from_entry(&entries[0])));
+        assert!(!selection.contains(&EntryKey::from_entry(&entries[1])));
+        assert!(selection.contains(&EntryKey::from_entry(&entries[2])));
+        assert!(!selection.contains(&EntryKey::from_entry(&entries[3])));
+        assert_eq!(selection.focus_index(), Some(2));
+    }
+
+    #[test]
+    fn additive_band_keeps_the_existing_selection() {
+        let entries = entries();
+        let mut selection = Selection::default();
+        selection.select_indices(&entries, &[0], false);
+        selection.select_indices(&entries, &[2, 3], true);
+
+        assert_eq!(selection.len(), 3);
+        assert!(selection.contains(&EntryKey::from_entry(&entries[0])));
+        assert!(selection.contains(&EntryKey::from_entry(&entries[2])));
+        assert!(selection.contains(&EntryKey::from_entry(&entries[3])));
+        assert_eq!(selection.focus_index(), Some(3));
+    }
+
+    #[test]
+    fn replacing_band_drops_the_previous_selection() {
+        let entries = entries();
+        let mut selection = Selection::default();
+        selection.select_indices(&entries, &[0, 1, 2], false);
+        selection.select_indices(&entries, &[3], false);
+
+        assert_eq!(selection.len(), 1);
+        assert!(selection.contains(&EntryKey::from_entry(&entries[3])));
     }
 }

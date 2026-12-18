@@ -316,8 +316,11 @@ mod tests {
             name: OsString::from(name),
             path: PathBuf::from(name),
             kind,
+            link_target: None,
             size,
             modified: 0,
+            created: 0,
+            accessed: 0,
         }
     }
 

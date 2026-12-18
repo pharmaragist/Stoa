@@ -39,26 +39,45 @@ fn make_entry_fields(
     name: OsString,
     path: PathBuf,
     kind: EntryKind,
+    link_target: Option<EntryKind>,
     size: u64,
     modified: i64,
+    created: i64,
+    accessed: i64,
 ) -> Entry {
     Entry {
         id: id_for_path(&path),
         name,
         path,
         kind,
+        link_target,
         size,
         modified,
+        created,
+        accessed,
     }
 }
 
+/// Resolves a symlink's target kind during listing. Only symlinks pay for the
+/// extra stat; a broken link keeps `None` and renders as a plain symlink.
+fn link_target_for(path: &Path, kind: EntryKind) -> Option<EntryKind> {
+    (kind == EntryKind::Symlink)
+        .then(|| std::fs::metadata(path).ok().map(|metadata| kind_for(&metadata)))
+        .flatten()
+}
+
 fn make_entry(name: OsString, path: PathBuf, metadata: &std::fs::Metadata) -> Entry {
+    let kind = kind_for(metadata);
+    let link_target = link_target_for(&path, kind);
     make_entry_fields(
         name,
         path,
-        kind_for(metadata),
+        kind,
+        link_target,
         metadata.len(),
-        modified_seconds(metadata),
+        time_seconds(metadata.modified()),
+        time_seconds(metadata.created()),
+        time_seconds(metadata.accessed()),
     )
 }
 
@@ -66,12 +85,12 @@ fn fallback_entry(name: OsString, path: PathBuf, file_type: Option<std::fs::File
     let kind = file_type
         .map(kind_from_file_type)
         .unwrap_or(EntryKind::Other);
-    make_entry_fields(name, path, kind, 0, 0)
+    make_entry_fields(name, path, kind, None, 0, 0, 0, 0)
 }
 
-fn modified_seconds(metadata: &std::fs::Metadata) -> i64 {
-    match metadata.modified() {
-        Ok(modified) => match modified.duration_since(UNIX_EPOCH) {
+fn time_seconds(time: std::io::Result<std::time::SystemTime>) -> i64 {
+    match time {
+        Ok(time) => match time.duration_since(UNIX_EPOCH) {
             Ok(duration) => i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
             Err(error) => -i64::try_from(error.duration().as_secs()).unwrap_or(i64::MAX),
         },
@@ -90,6 +109,8 @@ struct SortFields<'a> {
     kind: EntryKind,
     size: u64,
     modified: i64,
+    created: i64,
+    accessed: i64,
 }
 
 fn compare_fields(a: &SortFields<'_>, b: &SortFields<'_>, options: &ListOptions) -> Ordering {
@@ -97,6 +118,8 @@ fn compare_fields(a: &SortFields<'_>, b: &SortFields<'_>, options: &ListOptions)
         SortKey::Name => a.name.as_bytes().cmp(b.name.as_bytes()),
         SortKey::Size => a.size.cmp(&b.size),
         SortKey::Modified => a.modified.cmp(&b.modified),
+        SortKey::Created => a.created.cmp(&b.created),
+        SortKey::Accessed => a.accessed.cmp(&b.accessed),
         SortKey::Kind => a.kind.cmp(&b.kind),
     };
     let key_order = match options.sort_direction {
@@ -116,7 +139,8 @@ fn compare_fields(a: &SortFields<'_>, b: &SortFields<'_>, options: &ListOptions)
         })
 }
 
-fn compare_entries(a: &Entry, b: &Entry, options: &ListOptions) -> Ordering {
+/// The single ordering used by both directory listings and filtered results.
+pub fn compare_entries(a: &Entry, b: &Entry, options: &ListOptions) -> Ordering {
     compare_fields(
         &SortFields {
             folder: folder_rank(a.kind),
@@ -125,6 +149,8 @@ fn compare_entries(a: &Entry, b: &Entry, options: &ListOptions) -> Ordering {
             kind: a.kind,
             size: a.size,
             modified: a.modified,
+            created: a.created,
+            accessed: a.accessed,
         },
         &SortFields {
             folder: folder_rank(b.kind),
@@ -133,6 +159,8 @@ fn compare_entries(a: &Entry, b: &Entry, options: &ListOptions) -> Ordering {
             kind: b.kind,
             size: b.size,
             modified: b.modified,
+            created: b.created,
+            accessed: b.accessed,
         },
         options,
     )
@@ -172,6 +200,8 @@ struct WindowKey {
     kind: EntryKind,
     size: u64,
     modified: i64,
+    created: i64,
+    accessed: i64,
     metadata: Option<std::fs::Metadata>,
 }
 
@@ -184,6 +214,8 @@ impl WindowKey {
             kind: self.kind,
             size: self.size,
             modified: self.modified,
+            created: self.created,
+            accessed: self.accessed,
         }
     }
 }
@@ -200,7 +232,10 @@ pub fn list_window(
         return Ok(Vec::new());
     }
 
-    let needs_metadata = matches!(options.sort_key, SortKey::Size | SortKey::Modified);
+    let needs_metadata = matches!(
+        options.sort_key,
+        SortKey::Size | SortKey::Modified | SortKey::Created | SortKey::Accessed
+    );
     let mut keys = Vec::new();
     for item in directory {
         let Ok(item) = item else {
@@ -213,19 +248,21 @@ pub fn list_window(
 
         let entry_path: PathBuf = item.path();
         let file_type = item.file_type().ok();
-        let (kind, size, modified, metadata) = if needs_metadata {
+        let (kind, size, modified, created, accessed, metadata) = if needs_metadata {
             match metadata_for(&entry_path) {
                 Some(metadata) => (
                     kind_for(&metadata),
                     metadata.len(),
-                    modified_seconds(&metadata),
+                    time_seconds(metadata.modified()),
+                    time_seconds(metadata.created()),
+                    time_seconds(metadata.accessed()),
                     Some(metadata),
                 ),
                 None => {
                     let kind = file_type
                         .map(kind_from_file_type)
                         .unwrap_or(EntryKind::Other);
-                    (kind, 0, 0, None)
+                    (kind, 0, 0, 0, 0, None)
                 }
             }
         } else {
@@ -236,7 +273,7 @@ pub fn list_window(
                     None => EntryKind::Other,
                 },
             };
-            (kind, 0, 0, None)
+            (kind, 0, 0, 0, 0, None)
         };
         keys.push(WindowKey {
             name,
@@ -244,6 +281,8 @@ pub fn list_window(
             kind,
             size,
             modified,
+            created,
+            accessed,
             metadata,
         });
     }
@@ -259,8 +298,11 @@ pub fn list_window(
                     key.name,
                     key.path,
                     key.kind,
+                    None,
                     key.size,
                     key.modified,
+                    key.created,
+                    key.accessed,
                 )),
             },
         }
@@ -606,32 +648,36 @@ mod tests {
             name: first.clone(),
             path: PathBuf::from("a").join(&first),
             kind: EntryKind::File,
+            link_target: None,
             size: 10,
             modified: -5,
+            created: -5,
+            accessed: -5,
         };
         let b = Entry {
             id: 2,
             name: second.clone(),
             path: PathBuf::from("b").join(&second),
             kind: EntryKind::File,
+            link_target: None,
             size: 10,
             modified: -5,
+            created: -5,
+            accessed: -5,
         };
         let c = Entry {
             id: 3,
             name: first.clone(),
             path: PathBuf::from("c").join(&first),
             kind: EntryKind::Directory,
+            link_target: None,
             size: 99,
             modified: 99,
+            created: 99,
+            accessed: 99,
         };
 
-        for sort_key in [
-            SortKey::Name,
-            SortKey::Size,
-            SortKey::Modified,
-            SortKey::Kind,
-        ] {
+        for sort_key in SortKey::ALL {
             for sort_direction in [SortDirection::Ascending, SortDirection::Descending] {
                 let current = ListOptions {
                     sort_key,

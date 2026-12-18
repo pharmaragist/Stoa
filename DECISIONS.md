@@ -306,3 +306,15 @@ The operator requested a grid view mode, non-resizable sidebar icons that do not
 - The sidebar top buttons must use semantic surface/background roles so they no longer render with a black background.
 
 This change supersedes `SCOPE.md`'s M5 placement of grid view because of explicit operator direction. It does not change the profiler harness, acceptance gates, or the no-commit-until-acceptance rule.
+
+## 2026-12-11 — One target dir and one flag set
+
+The operator required the build setup fixed after repeated full GPUI rebuilds. The cause was gates alternating between the in-repo `target/` and the tmpfs `/dev/shm/stoa-gates-target`, plus command-line `CARGO_PROFILE_DEV_DEBUG` and `CARGO_INCREMENTAL` overrides that changed rustc fingerprints.
+
+Accepted decisions:
+
+- `target/` is the only target directory. `/dev/shm` is not used for gates or acceptance binaries, and `CARGO_TARGET_DIR` is never set.
+- `[profile.dev] debug = 0` moves into the root `Cargo.toml`, and `.cargo/config.toml` sets `[build] incremental = false`. This supersedes the earlier environment-variable gate recipe and records the operator's consent for the global dev profile change required by `docs/GPUI_PRACTICE.md` rule 10.
+- Gate and user builds now share one flag set: `CARGO_BUILD_JOBS=1 cargo check -p stoa-app --bin stoa` for gates, plain `cargo build --release -p stoa-app --bin stoa` for release. `CARGO_PROFILE_DEV_DEBUG` and `CARGO_INCREMENTAL` are never passed.
+- Unused workspace dependencies are removed: `rust-embed` (no user) and `rayon` (listed by `bench` but unused).
+- Cut marks dim list rows at `CUT_ENTRY_OPACITY = 0.35` under the hidden-entry fade, replace any previous cut set, clear on copy/paste, and `Ctrl+Z` clears the cut mark when no file operation is pending to undo.

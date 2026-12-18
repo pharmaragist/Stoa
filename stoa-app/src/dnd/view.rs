@@ -9,8 +9,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use gpui::{
-    AppContext, Context, Div, Entity, ExternalPaths, InteractiveElement, ParentElement, Render,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
+    AppContext, Context, Div, Entity, ExternalPaths, ImageSource, InteractiveElement,
+    ParentElement, Pixels, Point, Render, Resource, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Window, img, px,
 };
 use gpui_component::SemanticThemeTokens;
 
@@ -20,15 +21,11 @@ use super::model::{
 
 fn drag_over_styles(element: Stateful<Div>, tokens: &SemanticThemeTokens) -> Stateful<Div> {
     let highlight = tokens.colors.selection;
-    let outline = tokens.colors.border;
-    let width = tokens.spacing.hairline;
+    // Highlight only: applying a border here would change the hovered row's
+    // layout box on every pointer move, which reads as jitter during a drag.
     element
-        .drag_over::<DndPayload>(move |style, _, _, _| {
-            style.bg(highlight).border(width).border_color(outline)
-        })
-        .drag_over::<ExternalPaths>(move |style, _, _, _| {
-            style.bg(highlight).border(width).border_color(outline)
-        })
+        .drag_over::<DndPayload>(move |style, _, _, _| style.bg(highlight))
+        .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(highlight))
 }
 
 fn drop_listeners(
@@ -68,18 +65,54 @@ fn drop_listeners(
 
 struct DragPreview {
     label: SharedString,
+    icon: Option<Resource>,
+    count_label: Option<SharedString>,
+    /// Grab point inside the row. GPUI paints the preview at
+    /// `cursor - offset`, so padding by the same amount puts the chip exactly
+    /// under the pointer instead of at the row's left edge.
+    offset: Point<Pixels>,
 }
 
 impl Render for DragPreview {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl gpui::IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        use gpui_component::ActiveTheme as _;
+        let tokens = cx.theme().semantic_tokens();
+        let mut chip = gpui::div()
+            .flex()
+            .items_center()
+            .gap(tokens.spacing.sm)
+            .max_w(px(280.))
+            .px(tokens.spacing.sm)
+            .py(px(5.))
+            .rounded(tokens.radius.md)
+            .bg(tokens.colors.surface)
+            .border(tokens.spacing.hairline)
+            .border_color(tokens.colors.border)
+            .text_color(tokens.colors.foreground)
+            .text_size(tokens.typography.sm.size);
+        if let Some(icon) = self.icon.clone() {
+            chip = chip.child(
+                img(ImageSource::Resource(icon))
+                    .w(px(18.))
+                    .h(px(18.))
+                    .flex_shrink_0(),
+            );
+        }
+        chip = chip.child(gpui::div().truncate().child(self.label.clone()));
+        if let Some(count_label) = self.count_label.clone() {
+            chip = chip.child(
+                gpui::div()
+                    .flex_shrink_0()
+                    .px(tokens.spacing.xs)
+                    .rounded(tokens.radius.sm)
+                    .bg(tokens.colors.selection)
+                    .child(count_label),
+            );
+        }
         gpui::div()
-            .px(gpui::px(12.))
-            .py(gpui::px(8.))
-            .rounded(gpui::px(12.))
-            .bg(gpui::rgba(0x6750a4cc))
-            .text_color(gpui::white())
-            .text_size(gpui::px(13.))
-            .child(self.label.clone())
+            .pl(self.offset.x + px(6.))
+            .pt(self.offset.y + px(6.))
+            .child(chip)
     }
 }
 
@@ -93,28 +126,38 @@ pub fn draggable_row(
     controller: &Entity<DndController>,
     payload: &DndPayload,
     into: Option<Arc<Path>>,
+    preview_icon: Option<Resource>,
     tokens: &SemanticThemeTokens,
 ) -> Stateful<Div> {
     let dnd_start = controller.clone();
-    let preview_label = if payload.items().is_empty() {
-        SharedString::from("Empty")
-    } else if payload.items().len() == 1 {
-        payload.items()[0]
-            .path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(SharedString::from)
-            .unwrap_or_else(|| SharedString::from("File"))
-    } else {
-        SharedString::from(format!("{} items", payload.items().len()))
-    };
     let row = row
-        .on_drag(payload.clone(), move |_, _, _, app| {
+        .on_drag(payload.clone(), move |dragged, offset, _, app| {
             dnd_start.update(app, |controller, cx| {
                 controller.begin_internal_drag(cx);
             });
-            let label = preview_label.clone();
-            app.new(|_| DragPreview { label })
+            // Built once when the gesture starts, not on every frame the row
+            // is painted while the list sits under the drag.
+            let label = if dragged.items().is_empty() {
+                SharedString::from("Empty")
+            } else if dragged.items().len() == 1 {
+                dragged.items()[0]
+                    .path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(SharedString::from)
+                    .unwrap_or_else(|| SharedString::from("File"))
+            } else {
+                SharedString::from(format!("{} items", dragged.items().len()))
+            };
+            let count = dragged.items().len();
+            let count_label = (count > 1).then(|| SharedString::from(count.to_string()));
+            let icon = preview_icon.clone();
+            app.new(|_| DragPreview {
+                label,
+                icon,
+                count_label,
+                offset,
+            })
         })
         .external_drag_payload::<DndPayload>(|payload, _, _| Some(payload.external_payload()));
     drop_target_row(row, controller, into, tokens)
@@ -128,22 +171,31 @@ pub fn drop_target_row(
     tokens: &SemanticThemeTokens,
 ) -> Stateful<Div> {
     let dnd_exit = controller.clone();
-    drag_over_styles(
-        drop_listeners(row, controller, into).on_file_drop_exit(move |_, _, app| {
-            dnd_exit.update(app, |controller, cx| {
-                controller.cancel(cx);
-            });
-        }),
-        tokens,
-    )
+    let is_directory_target = into.is_some();
+    let row = drop_listeners(row, controller, into).on_file_drop_exit(move |_, _, app| {
+        dnd_exit.update(app, |controller, cx| {
+            controller.cancel(cx);
+        });
+    });
+    // Only real directory rows are drop targets that accept a drop into a
+    // folder. Highlighting every row made the whole list light up even where
+    // the drop was a no-op.
+    if is_directory_target {
+        drag_over_styles(row, tokens)
+    } else {
+        row
+    }
 }
 
 /// Adds drop handling, external-path capture and hover feedback to the list
 /// viewport. Attach this once to the list body, not to individual rows.
+///
+/// The viewport accepts drops in empty space (the current folder) but never
+/// paints a drag-over highlight: highlighting the whole list body read as the
+/// entire screen lighting up. Only concrete directory rows highlight.
 pub fn drop_target_viewport(
     viewport: Stateful<Div>,
     controller: &Entity<DndController>,
-    tokens: &SemanticThemeTokens,
 ) -> Stateful<Div> {
     let dnd_hover = controller.clone();
     let viewport = viewport.on_hover(move |hovered, _, app| {
@@ -174,5 +226,5 @@ pub fn drop_target_viewport(
         });
     });
 
-    drag_over_styles(drop_listeners(viewport, controller, None), tokens)
+    drop_listeners(viewport, controller, None)
 }

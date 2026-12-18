@@ -4,7 +4,6 @@ use gpui_component::{
     ColorTokens, MotionTokens, RadiusTokens, SemanticThemeTokens, ShadowTokens, SpacingTokens,
     TextStyleToken, Theme, ThemeColor, ThemeMode, ThemeTokens,
 };
-use std::sync::OnceLock;
 use std::time::Duration;
 
 /// Token `Rem` values are authored against gpui-component's 16px root.
@@ -23,19 +22,6 @@ const BORDER_OPACITY: f32 = 0.5;
 /// framework's clipped-friendly path paints a 1px line in this themed ink.
 const FOCUS_OPACITY: f32 = 0.65;
 
-/// Installed families preferred for the two semantic type roles. The virtual
-/// `.SystemUIFont` is absent: asking GPUI for it on every text run is the
-/// repeated miss the startup log shows. Platform mono defaults are only tried
-/// after installed families known to exist on this desktop.
-const UI_FONT_CANDIDATES: &[&str] = &["Adwaita Sans", "Cantarell", "Noto Sans", "DejaVu Sans"];
-const MONO_FONT_CANDIDATES: &[&str] = &[
-    "Noto Sans Mono",
-    "Liberation Mono",
-    "Cascadia Code",
-    "Adwaita Mono",
-    "DejaVu Sans Mono",
-];
-
 pub fn mode(cx: &App) -> ThemeMode {
     if cx.has_global::<Theme>() {
         Theme::global(cx).mode
@@ -44,73 +30,125 @@ pub fn mode(cx: &App) -> ThemeMode {
     }
 }
 
-/// Put installed families on the global theme before any text is laid out.
+/// The desktop's configured families: KDE's `[General] font` for UI text and
+/// `[General] fixed` for monospace. Stoa deliberately keeps no candidate
+/// list of its own, so the file manager always reads like the rest of the
+/// session.
+fn kde_fonts() -> Option<(SharedString, SharedString, Pixels)> {
+    let (family, size) = crate::kde::font()?;
+    let mono = crate::kde::fixed_font().unwrap_or_else(|| family.clone());
+    Some((SharedString::from(family), SharedString::from(mono), px(size)))
+}
+
+/// Put the KDE families on the global theme before any text is laid out.
 ///
 /// Called once at startup and before `Theme::change`, so gpui-component's
 /// font probes see explicit names and never request the missing virtual or
 /// platform-default families.
 pub fn resolve_fonts(cx: &mut App) {
-    let (font_family, mono_font_family) = installed_font_families(cx).clone();
+    let Some((font_family, mono_font_family, size)) = kde_fonts() else {
+        return;
+    };
     if !cx.has_global::<Theme>() {
         let mut theme = Theme::default();
         theme.font_family = font_family;
         theme.mono_font_family = mono_font_family;
+        theme.font_size = size;
         cx.set_global(theme);
         return;
     }
     {
         let theme = Theme::global(cx);
-        if theme.font_family == font_family && theme.mono_font_family == mono_font_family {
+        if theme.font_family == font_family
+            && theme.mono_font_family == mono_font_family
+            && theme.font_size == size
+        {
             return;
         }
     }
     Theme::update(cx, |theme| {
         theme.font_family = font_family.clone();
         theme.mono_font_family = mono_font_family;
+        theme.font_size = size;
     });
 }
 
-/// Enumerates system families once, not on every theme reload.
-fn installed_font_families(cx: &App) -> &'static (SharedString, SharedString) {
-    static FAMILIES: OnceLock<(SharedString, SharedString)> = OnceLock::new();
-    FAMILIES.get_or_init(|| {
-        let installed = cx.text_system().all_font_names();
-        (
-            first_installed(&installed, UI_FONT_CANDIDATES, "Adwaita Sans"),
-            first_installed(&installed, MONO_FONT_CANDIDATES, "Noto Sans Mono"),
-        )
-    })
+/// Apply a live `kdeglobals` font change, keeping UI and monospace families
+/// and the type scale in step with the configured values.
+pub fn apply_kde_font(cx: &mut App, font: Option<(String, f32)>) {
+    let Some((family, size)) = font else {
+        return;
+    };
+    let family = SharedString::from(family);
+    let mono = crate::kde::fixed_font()
+        .map(SharedString::from)
+        .unwrap_or_else(|| family.clone());
+    let size = px(size);
+    let Some(state) = cx.try_global::<crate::theme::ThemeState>() else {
+        return;
+    };
+    let sets = state.sets.clone();
+    let set = match state.mode {
+        ThemeMode::Light => &sets.light,
+        ThemeMode::Dark => &sets.dark,
+    };
+    let root = type_root(set);
+    let mut tokens = Theme::global(cx).semantic_tokens();
+    if tokens.typography.sans == family
+        && tokens.typography.mono == mono
+        && Theme::global(cx).font_size == size
+    {
+        return;
+    }
+    apply_typography(&mut tokens, set, root, &family, &mono);
+    Theme::update(cx, |theme| {
+        theme.font_family = family;
+        theme.mono_font_family = mono;
+        theme.font_size = size;
+        theme.apply_semantic_tokens(&tokens);
+    });
+    cx.refresh_windows();
 }
 
-fn first_installed(
-    installed: &[String],
-    candidates: &[&'static str],
-    fallback: &'static str,
-) -> SharedString {
-    candidates
-        .iter()
-        .find(|candidate| installed.iter().any(|name| name.as_str() == **candidate))
-        .map(|candidate| SharedString::new_static(candidate))
-        .or_else(|| {
-            installed
-                .first()
-                .map(|name| SharedString::from(name.as_str()))
-        })
-        .unwrap_or_else(|| SharedString::new_static(fallback))
+/// KDE's configured font size is the size of the body-medium role. Solving
+/// for the rem root keeps the rest of the M3 type scale proportional while
+/// matching the desktop's actual text size. Layout spacing stays on the fixed
+/// 16 px root, so a font change never moves the grid.
+fn type_root(set: &TokenSet) -> Pixels {
+    let Some((_, size)) = crate::kde::font() else {
+        return ROOT_FONT_SIZE;
+    };
+    let medium = set.typography.body_medium.size.0;
+    if medium > 0.0 {
+        px(size / medium)
+    } else {
+        ROOT_FONT_SIZE
+    }
 }
 
 pub fn apply(cx: &mut App, sets: &TokenSets, theme_mode: ThemeMode) {
-    let (font_family, mono_font_family) = installed_font_families(cx).clone();
-    if cx.has_global::<Theme>() {
-        // Set them before `Theme::change` so a mode switch cannot trigger
-        // another lookup of a family we know is missing on this machine.
-        let theme = Theme::global_mut(cx);
-        theme.font_family = font_family.clone();
-        theme.mono_font_family = mono_font_family.clone();
+    let configured = kde_fonts();
+    if let Some((font_family, mono_font_family, _)) = &configured {
+        if cx.has_global::<Theme>() {
+            // Set them before `Theme::change` so a mode switch cannot trigger
+            // another lookup of a family we know is missing on this machine.
+            let theme = Theme::global_mut(cx);
+            theme.font_family = font_family.clone();
+            theme.mono_font_family = mono_font_family.clone();
+        }
     }
     if !cx.has_global::<Theme>() || Theme::global(cx).mode != theme_mode {
         Theme::change(theme_mode, None, cx);
     }
+    let (font_family, mono_font_family) = match configured {
+        Some((font_family, mono_font_family, _)) => (font_family, mono_font_family),
+        None => {
+            // No KDE font configured: keep whatever the framework selected
+            // rather than substituting Stoa's own candidates.
+            let theme = Theme::global(cx);
+            (theme.font_family.clone(), theme.mono_font_family.clone())
+        }
+    };
     let set = match theme_mode {
         ThemeMode::Light => &sets.light,
         ThemeMode::Dark => &sets.dark,
@@ -148,6 +186,12 @@ pub fn apply(cx: &mut App, sets: &TokenSets, theme_mode: ThemeMode) {
         theme.colors = theme_colors;
         theme.tokens = ThemeTokens::from(theme_colors);
         theme.apply_semantic_tokens(&semantic);
+        // gpui-component's own controls size their corners from these two
+        // fields rather than the semantic radius tokens. Keep them on the same
+        // M3 scale as the rest of Stoa: small for controls, extra-large for
+        // dialogs, notifications and other elevated surfaces.
+        theme.radius = to_px(set.shape.small);
+        theme.radius_lg = to_px(set.shape.extra_large);
         theme.window_radius = to_px(set.shape.none);
         // The framework's default ring is a 3px halo outside the element. Stoa
         // uses the same 1px hairline as every other edge, in the themed ring
@@ -181,8 +225,6 @@ fn semantic_tokens(
 ) -> SemanticThemeTokens {
     let mut tokens = SemanticThemeTokens::default();
     tokens.colors = semantic_colors(set.colors);
-    tokens.typography.sans = font_family.clone();
-    tokens.typography.mono = mono_font_family.clone();
     let mut radius = RadiusTokens::default();
     radius.none = to_px(set.shape.none);
     radius.sm = to_px(set.shape.extra_small);
@@ -192,24 +234,41 @@ fn semantic_tokens(
     radius.full = to_px(set.shape.full);
     tokens.radius = radius;
     tokens.spacing = spacing(set, to_px);
-    tokens.typography.xs = text_style(set.typography.label_small, to_px);
-    tokens.typography.sm = text_style(set.typography.body_small, to_px);
-    tokens.typography.md = text_style(set.typography.body_medium, to_px);
-    tokens.typography.lg = text_style(set.typography.body_large, to_px);
-    tokens.typography.xl = text_style(set.typography.title_large, to_px);
-    // M3 has no separate mono scale. Reuse the declared body-medium role so
-    // mono text follows the same token overrides as the rest of the type scale.
-    tokens.typography.mono_md = text_style(set.typography.body_medium, to_px);
+    apply_typography(
+        &mut tokens,
+        set,
+        type_root(set),
+        font_family,
+        mono_font_family,
+    );
     tokens.shadow = elevations(set, to_px);
     tokens
 }
 
-fn text_style(style: TextStyle, to_px: &impl Fn(Rem) -> Pixels) -> TextStyleToken {
-    let mut token = TextStyleToken::default();
-    token.size = to_px(style.size);
-    token.line_height = to_px(style.line_height);
-    token.weight = style.weight;
-    token
+fn apply_typography(
+    tokens: &mut SemanticThemeTokens,
+    set: &TokenSet,
+    root: Pixels,
+    font_family: &SharedString,
+    mono_font_family: &SharedString,
+) {
+    let px = |style: TextStyle| {
+        let mut token = TextStyleToken::default();
+        token.size = px(style.size.0 * root.as_f32());
+        token.line_height = px(style.line_height.0 * root.as_f32());
+        token.weight = style.weight;
+        token
+    };
+    tokens.typography.sans = font_family.clone();
+    tokens.typography.mono = mono_font_family.clone();
+    tokens.typography.xs = px(set.typography.label_small);
+    tokens.typography.sm = px(set.typography.body_small);
+    tokens.typography.md = px(set.typography.body_medium);
+    tokens.typography.lg = px(set.typography.body_large);
+    tokens.typography.xl = px(set.typography.title_large);
+    // M3 has no separate mono scale. Reuse body-medium so mono text follows
+    // the same token overrides as the rest of the type scale.
+    tokens.typography.mono_md = px(set.typography.body_medium);
 }
 
 fn spacing(set: &TokenSet, to_px: &impl Fn(Rem) -> Pixels) -> SpacingTokens {
@@ -293,8 +352,11 @@ fn map_component_colors(colors: &mut ThemeColor, roles: ColorRoles) {
         };
     }
     map!(
-        accent => secondary_container,
-        accent_foreground => on_secondary_container,
+        // State layers are neutral ink on the current container, not a second
+        // lavender surface. Selected menu rows and list hovers read as a
+        // pressed layer instead of a separate accent block.
+        accent => surface_container_highest,
+        accent_foreground => on_surface,
         accordion => surface_container_low,
         background => surface,
         button => primary_container,
@@ -349,7 +411,7 @@ fn map_component_colors(colors: &mut ThemeColor, roles: ColorRoles) {
         list_highlight_foreground => on_primary_container,
         muted => surface_container_high,
         muted_foreground => on_surface_variant,
-        popover => surface_container_low,
+        popover => surface_container,
         popover_foreground => on_surface,
         primary => primary,
         primary_active => primary,
@@ -423,57 +485,6 @@ mod tests {
             SharedString::from("Adwaita Sans"),
             SharedString::from("Noto Sans Mono"),
         )
-    }
-
-    fn installed(names: &[&str]) -> Vec<String> {
-        names.iter().map(|name| (*name).to_owned()).collect()
-    }
-
-    #[test]
-    fn font_roles_prefer_installed_families() {
-        let installed = installed(&[
-            "Adwaita Mono",
-            "Noto Sans Mono",
-            "Cantarell",
-            "Adwaita Sans",
-        ]);
-
-        assert_eq!(
-            first_installed(&installed, UI_FONT_CANDIDATES, "Adwaita Sans").as_str(),
-            "Adwaita Sans"
-        );
-        assert_eq!(
-            first_installed(&installed, MONO_FONT_CANDIDATES, "Noto Sans Mono").as_str(),
-            "Noto Sans Mono"
-        );
-    }
-
-    #[test]
-    fn font_roles_skip_missing_candidates_without_virtual_families() {
-        let installed = installed(&["DejaVu Sans", "Liberation Mono"]);
-
-        assert_eq!(
-            first_installed(&installed, UI_FONT_CANDIDATES, "Adwaita Sans").as_str(),
-            "DejaVu Sans"
-        );
-        assert_eq!(
-            first_installed(&installed, MONO_FONT_CANDIDATES, "Noto Sans Mono").as_str(),
-            "Liberation Mono"
-        );
-    }
-
-    #[test]
-    fn font_roles_fall_back_without_a_font_database() {
-        let installed = Vec::new();
-
-        assert_eq!(
-            first_installed(&installed, UI_FONT_CANDIDATES, "Adwaita Sans").as_str(),
-            "Adwaita Sans"
-        );
-        assert_eq!(
-            first_installed(&installed, MONO_FONT_CANDIDATES, "Noto Sans Mono").as_str(),
-            "Noto Sans Mono"
-        );
     }
 
     #[test]

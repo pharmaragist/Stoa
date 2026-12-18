@@ -39,6 +39,8 @@ fn ordering_for(key: SortKey, left: &Entry, right: &Entry) -> Ordering {
         SortKey::Name => left.name.cmp(&right.name),
         SortKey::Size => left.size.cmp(&right.size),
         SortKey::Modified => left.modified.cmp(&right.modified),
+        SortKey::Created => left.created.cmp(&right.created),
+        SortKey::Accessed => left.accessed.cmp(&right.accessed),
         SortKey::Kind => left.kind.cmp(&right.kind),
     }
 }

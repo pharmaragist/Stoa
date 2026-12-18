@@ -1,20 +1,22 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Animation, AnimationExt as _, App, AppContext as _, ClickEvent, Context, Div, ElementId,
-    Entity, EventEmitter, FocusHandle, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, Render, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px,
-    transparent_black,
+    App, AppContext as _, ClickEvent, Context, Div, ElementId, Entity, EventEmitter, FocusHandle,
+    FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
+    Render, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Task, Window, div, px, transparent_black,
 };
+use gpui_component::button::{Button, ButtonVariants as _, Toggle, ToggleGroup};
 use gpui_component::input::{
     Enter, Escape, IndentInline, Input, InputEvent, InputState, OutdentInline,
 };
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{ActiveTheme as _, Icon, IconName, SemanticThemeTokens, Sizable as _, Size};
+use gpui_component::{
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, SemanticThemeTokens,
+    Sizable as _, Size,
+};
 
 use super::breadcrumb::BreadcrumbPath;
 use super::state::NavCommand;
@@ -45,12 +47,6 @@ fn set<T: PartialEq>(field: &mut T, value: T) -> bool {
     changed
 }
 
-fn spring(t: f32) -> f32 {
-    let (w, z) = (14.0_f32, 0.72_f32);
-    let wd = w * (1.0 - z * z).sqrt();
-    1.0 - (-z * w * t).exp() * ((wd * t).cos() + z * w / wd * (wd * t).sin())
-}
-
 fn icon(name: IconName, size: Size, color: Hsla) -> Icon {
     Icon::new(name).with_size(size).text_color(color)
 }
@@ -61,27 +57,37 @@ fn node(id: impl Into<ElementId>) -> Stateful<Div> {
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 
-fn pill(id: impl Into<ElementId>, hover: bool, t: &SemanticThemeTokens) -> Stateful<Div> {
-    let (soft, strong) = (t.colors.muted.alpha(0.65), t.colors.muted.alpha(0.95));
-    node(id)
-        .rounded_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .when(hover, move |el| {
-            el.cursor_pointer()
-                .hover(move |s| s.bg(soft))
-                .active(move |s| s.bg(strong))
-        })
+#[derive(Clone)]
+struct Crumb {
+    path: PathBuf,
+    label: SharedString,
 }
 
-fn circle(
-    id: impl Into<ElementId>,
-    hover: bool,
-    size: f32,
-    t: &SemanticThemeTokens,
-) -> Stateful<Div> {
-    pill(id, hover, t).size(px(size)).flex_shrink_0()
+struct Crumbs {
+    full_path: SharedString,
+    full: Vec<Crumb>,
+    short: Vec<Crumb>,
+}
+
+fn build_crumbs(path: &Path, home: Option<&Path>) -> Crumbs {
+    let full: Vec<Crumb> = BreadcrumbPath::parse_with_home(path, home)
+        .segments
+        .into_iter()
+        .map(|segment| Crumb {
+            path: segment.path,
+            label: SharedString::from(segment.label),
+        })
+        .collect();
+    let short = if full.len() > 1 {
+        full.last().cloned().into_iter().collect()
+    } else {
+        full.clone()
+    };
+    Crumbs {
+        full_path: SharedString::from(path.display().to_string()),
+        full,
+        short,
+    }
 }
 
 struct Cycle {
@@ -107,7 +113,9 @@ pub struct NavBar {
     always_show_breadcrumbs: bool,
     search_active: bool,
     view_mode: ViewMode,
-    view_mode_anim_gen: usize,
+    crumbs: Crumbs,
+    location_text: SharedString,
+    location_suffix: Option<SharedString>,
     _blur_subscription: Subscription,
 }
 
@@ -124,10 +132,14 @@ impl NavBar {
             &location_input,
             |this: &mut Self, _, event: &InputEvent, cx| match event {
                 InputEvent::Blur => this.dismiss_location(cx),
-                InputEvent::Change { .. } => this.refresh_suggestions(cx),
+                InputEvent::Change => {
+                    this.update_location_text(cx);
+                    this.refresh_suggestions(cx);
+                }
                 _ => {}
             },
         );
+        let crumbs = build_crumbs(&path, home.as_deref());
         Self {
             controller: NavController::new(path),
             location_input,
@@ -140,9 +152,25 @@ impl NavBar {
             always_show_breadcrumbs,
             search_active: false,
             view_mode: ViewMode::default(),
-            view_mode_anim_gen: 0,
+            crumbs,
+            location_text: SharedString::default(),
+            location_suffix: None,
             _blur_subscription,
         }
+    }
+
+    fn rebuild_crumbs(&mut self) {
+        self.crumbs = build_crumbs(self.controller.current(), self.home.as_deref());
+    }
+
+    fn update_location_text(&mut self, cx: &App) {
+        let (text, suffix) = {
+            let typed = self.location_input.read(cx).value();
+            let suffix = self.ghost_suffix(&typed).map(SharedString::from);
+            (typed, suffix)
+        };
+        self.location_text = text;
+        self.location_suffix = suffix;
     }
 
     pub fn set_always_show_breadcrumbs(&mut self, value: bool, cx: &mut Context<Self>) {
@@ -169,6 +197,20 @@ impl NavBar {
         self.controller.snapshot()
     }
 
+    pub fn history_state(&self) -> crate::nav::HistoryState<PathBuf> {
+        self.controller.history_state()
+    }
+
+    pub fn restore_history(
+        &mut self,
+        state: crate::nav::HistoryState<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        self.controller.restore_history(state);
+        self.rebuild_crumbs();
+        cx.notify();
+    }
+
     pub fn can_go_parent(&self) -> bool {
         self.controller.can_go_parent()
     }
@@ -180,6 +222,7 @@ impl NavBar {
     pub fn go_to(&mut self, path: &Path, cx: &mut Context<Self>) -> Option<NavEvent> {
         let event = guarded(None, || self.controller.go_breadcrumb(path));
         if let Some(ref e) = event {
+            self.rebuild_crumbs();
             cx.emit(e.clone());
             cx.notify();
         }
@@ -192,7 +235,7 @@ impl NavBar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<NavEvent> {
-        match command {
+        let event = match command {
             NavCommand::GoToParent => self.nav_and_focus(window, cx, |c| c.go_parent()),
             NavCommand::GoBack => self.nav_and_focus(window, cx, |c| c.back()),
             NavCommand::GoForward => self.nav_and_focus(window, cx, |c| c.forward()),
@@ -206,7 +249,11 @@ impl NavBar {
                 self.focus_list(window, cx);
                 None
             }
+        };
+        if event.is_some() {
+            self.rebuild_crumbs();
         }
+        event
     }
 
     fn dispatch(&mut self, command: NavCommand, window: &mut Window, cx: &mut Context<Self>) {
@@ -218,7 +265,6 @@ impl NavBar {
     fn switch_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) -> bool {
         let changed = set(&mut self.view_mode, mode);
         if changed {
-            self.view_mode_anim_gen = self.view_mode_anim_gen.wrapping_add(1);
             cx.notify();
         }
         changed
@@ -245,9 +291,10 @@ impl NavBar {
     }
 
     fn refresh_suggestions(&mut self, cx: &mut Context<Self>) {
-        let query = self.location_input.read(cx).value().to_string();
+        let query = self.location_text.to_string();
         if query.trim().is_empty() {
             self.clear_suggestions();
+            self.location_suffix = None;
             cx.notify();
             return;
         }
@@ -259,6 +306,7 @@ impl NavBar {
                 .await;
             _ = this.update(cx, |this, cx| {
                 this.suggestions = items;
+                this.update_location_text(cx);
                 cx.notify();
             });
         }));
@@ -268,6 +316,7 @@ impl NavBar {
         self.cycle = None;
         self.clear_suggestions();
         if let Some(event) = guarded(None, || self.controller.cancel_location()) {
+            self.update_location_text(cx);
             cx.emit(event);
             cx.notify();
         }
@@ -290,6 +339,7 @@ impl NavBar {
                 input.select_all(window, cx);
             });
         });
+        self.update_location_text(cx);
         if event.is_some() {
             cx.notify();
         }
@@ -349,129 +399,88 @@ impl NavBar {
         };
         self.location_input
             .update(cx, |input, cx| input.set_value(text, window, cx));
+        self.update_location_text(cx);
         cx.stop_propagation();
         cx.notify();
-    }
-
-    fn tap(
-        el: Stateful<Div>,
-        cx: &mut Context<Self>,
-        f: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) -> Stateful<Div> {
-        el.on_click(
-            cx.listener(move |this: &mut Self, _: &ClickEvent, window, cx| {
-                cx.stop_propagation();
-                f(this, window, cx)
-            }),
-        )
     }
 
     fn nav_button(
         id: &'static str,
         name: IconName,
         enabled: bool,
+        tooltip: &'static str,
         command: NavCommand,
-        t: &SemanticThemeTokens,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let color = if enabled {
-            t.colors.foreground.alpha(0.88)
-        } else {
-            t.colors.muted_foreground.alpha(0.28)
-        };
-        circle(id, enabled, 38., t)
-            .when(enabled, |el| {
-                Self::tap(el, cx, move |this, window, cx| {
-                    this.dispatch(command.clone(), window, cx)
-                })
-            })
-            .child(icon(name, Size::Medium, color))
-    }
-
-    fn search_button(&self, t: &SemanticThemeTokens, cx: &mut Context<Self>) -> Stateful<Div> {
-        let active = self.search_active;
-        let color = if active {
-            t.colors.accent
-        } else {
-            t.colors.foreground.alpha(0.88)
-        };
-        let el = circle("nav-search", true, 38., t)
-            .when(active, |el| el.bg(t.colors.accent.alpha(0.16)))
-            .child(icon(IconName::Search, Size::Medium, color));
-        Self::tap(el, cx, |_, _, cx| cx.emit(NavEvent::ToggleSearch))
-    }
-
-    fn view_switcher(&self, t: &SemanticThemeTokens, cx: &mut Context<Self>) -> Stateful<Div> {
-        let to = if self.view_mode == ViewMode::Grid {
-            34.
-        } else {
-            0.
-        };
-        let from = 34. - to;
-        let anim = ElementId::Name(SharedString::from(format!(
-            "nav-view-pill-{}",
-            self.view_mode_anim_gen
-        )));
-        let highlight = div()
-            .absolute()
-            .top(px(3.))
-            .left(px(3.))
-            .w(px(32.))
-            .h(px(30.))
+    ) -> Button {
+        Button::new(id)
+            .icon(name)
+            .ghost()
+            .with_size(Size::Medium)
+            .w(px(38.))
+            .h(px(38.))
             .rounded_full()
-            .bg(t.colors.accent)
-            .with_animation(
-                anim,
-                Animation::new(Duration::from_millis(320)).with_easing(spring),
-                move |el, delta| el.ml(px(from + (to - from) * delta)),
-            );
-        let segments = [
-            ("nav-view-list", ViewMode::List, IconName::Menu, "List View"),
-            (
-                "nav-view-grid",
-                ViewMode::Grid,
-                IconName::LayoutDashboard,
-                "Grid View",
-            ),
-        ];
-        div()
-            .id("nav-view-mode")
-            .relative()
-            .h(px(36.))
-            .p(px(3.))
-            .rounded_full()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap(px(2.))
-            .bg(t.colors.muted.alpha(0.45))
-            .child(highlight)
-            .children(segments.map(|(id, mode, name, tip)| {
-                let selected = self.view_mode == mode;
-                let color = if selected {
-                    t.colors.background
-                } else {
-                    t.colors.muted_foreground
-                };
-                let hover = t.colors.foreground;
-                let el = circle(id, false, 32., t)
-                    .h(px(30.))
-                    .relative()
-                    .cursor_pointer()
-                    .when(!selected, move |el| el.hover(move |s| s.text_color(hover)))
-                    .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-                    .child(icon(name, Size::Small, color));
-                Self::tap(el, cx, move |this, _, cx| {
-                    if this.switch_mode(mode, cx) {
-                        cx.emit(NavEvent::SetViewMode(mode));
-                    }
-                })
+            .tooltip(tooltip)
+            .disabled(!enabled)
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                this.dispatch(command.clone(), window, cx);
             }))
     }
 
+    fn search_button(&self, cx: &mut Context<Self>) -> Button {
+        Button::new("nav-search")
+            .icon(IconName::Search)
+            .ghost()
+            .with_size(Size::Medium)
+            .w(px(38.))
+            .h(px(38.))
+            .rounded_full()
+            .tooltip("Search")
+            .selected(self.search_active)
+            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                cx.emit(NavEvent::ToggleSearch);
+            }))
+    }
+
+    fn view_switcher(&self, cx: &mut Context<Self>) -> ToggleGroup {
+        let weak = cx.entity().downgrade();
+        ToggleGroup::new("nav-view-mode")
+            .segmented()
+            .single()
+            .with_size(Size::Medium)
+            .children([
+                Toggle::new("nav-view-list")
+                    .icon(IconName::Menu)
+                    .tooltip("List view")
+                    .checked(self.view_mode == ViewMode::List),
+                Toggle::new("nav-view-grid")
+                    .icon(IconName::LayoutDashboard)
+                    .tooltip("Grid view")
+                    .checked(self.view_mode == ViewMode::Grid),
+            ])
+            .on_click(move |checks, _, cx| {
+                let Some(index) = checks.iter().position(|checked| *checked) else {
+                    return;
+                };
+                let mode = if index == 0 {
+                    ViewMode::List
+                } else {
+                    ViewMode::Grid
+                };
+                if let Some(this) = weak.upgrade() {
+                    this.update(cx, |this, cx| {
+                        if this.switch_mode(mode, cx) {
+                            cx.emit(NavEvent::SetViewMode(mode));
+                        }
+                    });
+                }
+            })
+    }
+
     fn location_bar(&self, t: &SemanticThemeTokens, cx: &mut Context<Self>) -> Stateful<Div> {
-        let typed = self.location_input.read(cx).value().to_string();
-        let ghost = self.ghost_suffix(&typed);
+        let typed = self.location_text.clone();
+        let ghost = self.location_suffix.clone();
         let muted = t.colors.muted_foreground;
         let ghost_layer = div()
             .absolute()
@@ -485,21 +494,18 @@ impl NavBar {
                 el.child(div().text_color(transparent_black()).child(typed))
                     .child(div().text_color(muted.alpha(0.5)).child(suffix))
             });
-        let (close_soft, close_strong, close_fg) = (
-            t.colors.muted.alpha(0.8),
-            t.colors.muted,
-            t.colors.foreground,
-        );
-        let close = Self::tap(
-            circle("nav-location-close", false, 26., t)
-                .cursor_pointer()
-                .text_color(muted)
-                .hover(move |s| s.bg(close_soft).text_color(close_fg))
-                .active(move |s| s.bg(close_strong))
-                .child(Icon::new(IconName::Close).with_size(Size::XSmall)),
-            cx,
-            |this, window, cx| this.dispatch(NavCommand::CancelLocation, window, cx),
-        );
+        let close = Button::new("nav-location-close")
+            .icon(IconName::Close)
+            .ghost()
+            .with_size(Size::Small)
+            .w(px(26.))
+            .h(px(26.))
+            .rounded_full()
+            .tooltip("Cancel")
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                this.dispatch(NavCommand::CancelLocation, window, cx);
+            }));
         let bar = node("nav-location")
             .key_context("location")
             .flex_1()
@@ -563,14 +569,13 @@ impl NavBar {
     ) -> Stateful<Div> {
         let show_full =
             self.always_show_breadcrumbs || self.focus_handle.contains_focused(window, cx);
-        let mut segments =
-            BreadcrumbPath::parse_with_home(self.controller.current(), self.home.as_deref())
-                .segments;
-        if !show_full && segments.len() > 1 {
-            segments.drain(..segments.len() - 1);
-        }
+        let segments = if show_full {
+            &self.crumbs.full
+        } else {
+            &self.crumbs.short
+        };
         let total = segments.len();
-        let full_path = SharedString::from(self.controller.current().display().to_string());
+        let full_path = self.crumbs.full_path.clone();
         let (soft, strong, fg, mfg) = (
             t.colors.muted.alpha(0.75),
             t.colors.muted,
@@ -588,16 +593,16 @@ impl NavBar {
             .gap(px(4.))
             .overflow_hidden();
 
-        for (idx, segment) in segments.into_iter().enumerate() {
+        for (idx, segment) in segments.iter().enumerate() {
             let is_last = idx + 1 == total;
             let is_home = self.home.as_deref() == Some(segment.path.as_path());
-            let (path, tip) = (segment.path, full_path.clone());
+            let (path, tip) = (segment.path.clone(), full_path.clone());
             if idx > 0 {
                 trail = trail.child(
                     icon(IconName::ChevronRight, Size::XSmall, mfg.alpha(0.35)).flex_shrink_0(),
                 );
             }
-            let crumb = node(ElementId::Name(SharedString::from(format!("crumb-{idx}"))))
+            let crumb = node(("nav-crumb", idx))
                 .h(px(32.))
                 .px(px(14.))
                 .rounded_full()
@@ -631,15 +636,16 @@ impl NavBar {
                         .flex_shrink_0(),
                     )
                 })
-                .child(div().truncate().child(SharedString::from(segment.label)));
-            trail = trail.child(Self::tap(crumb, cx, move |this, window, cx| {
+                .child(div().truncate().child(segment.label.clone()));
+            trail = trail.child(crumb.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                cx.stop_propagation();
                 let command = if is_last {
                     NavCommand::OpenLocation
                 } else {
                     NavCommand::NavigateToPath(path.clone())
                 };
-                this.dispatch(command, window, cx)
-            }));
+                this.dispatch(command, window, cx);
+            })));
         }
 
         let space = node("nav-open-space")
@@ -647,9 +653,10 @@ impl NavBar {
             .min_w(px(if show_full { 32. } else { 0. }))
             .h_full()
             .cursor_text();
-        trail.child(Self::tap(space, cx, |this, window, cx| {
-            this.dispatch(NavCommand::OpenLocation, window, cx)
-        }))
+        trail.child(space.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            this.dispatch(NavCommand::OpenLocation, window, cx);
+        })))
     }
 }
 
@@ -699,21 +706,21 @@ impl Render for NavBar {
                     "nav-back",
                     IconName::ChevronLeft,
                     nav.can_go_back,
+                    "Back",
                     NavCommand::GoBack,
-                    &t,
                     cx,
                 ))
                 .child(Self::nav_button(
                     "nav-forward",
                     IconName::ChevronRight,
                     nav.can_go_forward,
+                    "Forward",
                     NavCommand::GoForward,
-                    &t,
                     cx,
                 )),
         )
         .child(middle)
-        .child(self.view_switcher(&t, cx))
-        .child(self.search_button(&t, cx))
+        .child(self.view_switcher(cx))
+        .child(self.search_button(cx))
     }
 }

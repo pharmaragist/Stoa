@@ -8,7 +8,7 @@ Evidence anchors: `SCOPE.md` defines the M0 gates and the 16 ms frame target. `D
 
 Rule: all performance claims require an optimized build. Use `cargo run --release -p stoa-app --bin stoa` or `cargo run --release -p stoa-bench` for measurement. `cargo check` is a compile gate only.
 
-Why: debug builds keep overflow checks, unoptimized inlining, larger data layouts, and debug instrumentation. A fast debug frame does not prove a release frame, and a slow debug frame says nothing about the release path. Setting `CARGO_PROFILE_DEV_DEBUG=0` reduces disk cost for gates; it does not turn a debug build into an optimized build.
+Why: debug builds keep overflow checks, unoptimized inlining, larger data layouts, and debug instrumentation. A fast debug frame does not prove a release frame, and a slow debug frame says nothing about the release path. The dev profile keeps `debug = 0` in the root manifest to reduce disk cost; that does not turn a debug build into an optimized build.
 
 Stoa application: the C7 report records 10k open p95 4.848 ms, 100k open p95 64.559 ms, filter p95 11.709 ms, and keypress proxy p95 0.001 ms in release. The keypress result is `proxy: true` and CPU-only. It does not prove the 16 ms GPUI frame gate. The S1 release build was killed externally, so real 100k draw p95 remains unmeasured. Do not reuse those numbers as frame evidence.
 
@@ -21,7 +21,7 @@ Rule: when investigating draw cost, build the app with the GPUI `profiler` featu
 Diagnostic invocation:
 
 ```sh
-CARGO_TARGET_DIR=/dev/shm/stoa-gates-target CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 cargo run --release -p stoa-app --bin stoa --features gpui-pre/profiler
+cargo run --release -p stoa-app --bin stoa --features gpui-pre/profiler
 ```
 
 Use `gpui::DebugFrameOverlayMode` with `Window::cycle_debug_frame_overlay_mode()` or `set_debug_frame_overlay_mode()`, and reset samples with `reset_debug_frame_overlay_stats()` after warmup. The overlay lives in `vendor/gpui-pre/src/debug_overlay.rs`; it paints current, high-percentile, max, and frame-count data directly into the scene without layout or view invalidation. For dirty timing and frame boundaries read `gpui::profiler::journal`, including `dirty_to_present_duration()`, `FrameTiming`, `ForegroundEvent`, and frame-skip records.
@@ -139,17 +139,19 @@ Stoa application: `bench/src/measure.rs` records `p50_ms`, `p95_ms`, `p99_ms`, `
 
 Enforcement: reviewers reject throughput-only reports, missing p99 or max, unlabeled refresh rate, or any claim that the C7 JSON proves the M0 frame gate.
 
-## 9. Serialize gates and use targeted Cargo commands
+## 9. Use targeted Cargo commands (one gate at a time, no job cap)
 
 Rule: the default compile gate is targeted and reproducible:
 
 ```sh
-CARGO_TARGET_DIR=/dev/shm/stoa-gates-target CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 cargo check -p stoa-app --bin stoa
+cargo check -p stoa-app --bin stoa
 ```
 
-Do not substitute `cargo check --workspace`, `cargo test --workspace`, or workspace Clippy unless explicitly asked. Run one compiler gate at a time with the same target directory.
+Do not substitute `cargo check --workspace`, `cargo test --workspace`, or workspace Clippy unless explicitly asked. Run one compiler gate at a time.
 
-Why: a prior burst of parallel compiler runs drove the machine to roughly 786 MiB free memory and nearly 4 GiB of swap, forcing an emergency halt. `/dev/shm` avoids root-disk pressure; `CARGO_BUILD_JOBS=1` bounds memory; `CARGO_INCREMENTAL=0` avoids stale incremental artifacts; `CARGO_PROFILE_DEV_DEBUG=0` reduces debug-info size; `-p stoa-app --bin stoa` avoids rebuilding unrelated crates.
+Never pass `CARGO_TARGET_DIR`, `CARGO_PROFILE_DEV_DEBUG`, or `CARGO_INCREMENTAL`. Every value is fixed in the repository (`target/` is the default; `[profile.dev] debug = 0` is in `Cargo.toml`; `[build] incremental = false` is in `.cargo/config.toml`), so plain `cargo build`, `cargo check`, and `cargo test` share the same fingerprints and artifacts.
+
+Why: a prior burst of parallel compiler runs drove the machine to roughly 786 MiB free memory and nearly 4 GiB of swap, forcing an emergency halt. The operator forbids `CARGO_BUILD_JOBS=1`; `-p stoa-app --bin stoa` keeps the gate targeted so unrelated crates are not rebuilt. Separate target dirs or flag overrides once forced repeated full rebuilds of the GPUI stack, which is what this rule now prevents.
 
 Stoa application: use this gate for app changes. Use similarly scoped commands for assigned crate work. Workspace-wide fmt, Clippy, and test gates are supervisor-requested events, not routine agent checks.
 
@@ -170,7 +172,7 @@ Rule: when mold is needed, apply it to the final `stoa-app` binary only. Do not 
 Use a one-shot final-target invocation under the same serialized environment:
 
 ```sh
-CARGO_TARGET_DIR=/dev/shm/stoa-gates-target CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 cargo rustc -p stoa-app --bin stoa -- -C link-arg=-fuse-ld=mold
+cargo rustc -p stoa-app --bin stoa -- -C link-arg=-fuse-ld=mold
 ```
 
 Why: `cargo rustc` passes the extra linker argument only to the selected target. Global rustflags would invalidate all dependency artifacts for a change that only matters at the final link step.
@@ -256,7 +258,7 @@ Enforcement: reviewers reject automated monitor launches, claims about the user'
 - [ ] Stale background results never call `cx.notify()`.
 - [ ] `cx.notify()` occurs only on real state changes and is coalesced in loops and watch batches.
 - [ ] Child entities are updated directly; `refresh_windows` appears only in theme or keymap hot reload.
-- [ ] Compile gates use `CARGO_TARGET_DIR=/dev/shm/stoa-gates-target CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 cargo check -p stoa-app --bin stoa` when assigned, one gate at a time.
+- [ ] Compile gates use `cargo check -p stoa-app --bin stoa` when assigned, one gate at a time, in the default `target/` directory.
 - [ ] No workspace-wide gate was run without explicit request.
 - [ ] No global profile, rustflags, or linker configuration changed without explicit consent in `DECISIONS.md`.
 - [ ] Mold, if used, relinks only `stoa-app` through a targeted `cargo rustc` invocation.

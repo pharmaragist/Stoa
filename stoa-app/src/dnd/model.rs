@@ -353,16 +353,22 @@ mod tests {
                 name: OsString::from_vec(path.as_os_str().as_encoded_bytes().to_vec()),
                 path: path.clone(),
                 kind: EntryKind::Directory,
+                link_target: None,
                 size: 0,
                 modified: 0,
+                created: 0,
+                accessed: 0,
             },
             Entry {
                 id: 2,
                 name: OsString::from_vec(path.as_os_str().as_encoded_bytes().to_vec()),
                 path: path.clone(),
                 kind: EntryKind::File,
+                link_target: None,
                 size: 1,
                 modified: 0,
+                created: 0,
+                accessed: 0,
             },
         ];
         let payload = DndPayload::from_entries(&entries);

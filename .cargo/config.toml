@@ -1,0 +1,6 @@
+# One target dir, one flag set. Do not pass CARGO_TARGET_DIR,
+# CARGO_PROFILE_DEV_DEBUG, or CARGO_INCREMENTAL on the command line: each
+# changes rustc fingerprints and forces a full dependency rebuild. Gates and
+# user builds share the default `target/` directory.
+[build]
+incremental = false

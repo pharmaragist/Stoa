@@ -2,7 +2,9 @@ use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
+use gpui::SharedString;
 use stoa_core::api::{
     Conflict, ConflictReason, ConflictResolution, CoreError, Operation, OperationState, Progress,
 };
@@ -71,14 +73,31 @@ pub struct ConflictChoiceState {
     pub apply_to_all: bool,
     pub error: Option<String>,
     pub cancelled: bool,
+    pub current_path: Option<SharedString>,
+    pub position_label: Option<SharedString>,
 }
 
 impl ConflictChoiceState {
     pub fn new(conflicts: Vec<Conflict>) -> Self {
-        Self {
+        let mut state = Self {
             conflicts,
             ..Self::default()
-        }
+        };
+        state.refresh_display();
+        state
+    }
+
+    fn refresh_display(&mut self) {
+        self.current_path = self
+            .current()
+            .map(|conflict| SharedString::from(conflict.path.to_string_lossy().into_owned()));
+        self.position_label = (self.has_next() && self.conflicts.len() > 1).then(|| {
+            SharedString::from(format!(
+                "Conflict {} of {}",
+                self.cursor + 1,
+                self.conflicts.len()
+            ))
+        });
     }
 
     pub fn current(&self) -> Option<&Conflict> {
@@ -145,6 +164,7 @@ impl ConflictChoiceState {
             .collect();
         self.cursor = end;
         self.error = None;
+        self.refresh_display();
         Some(decisions)
     }
 
@@ -152,6 +172,7 @@ impl ConflictChoiceState {
         self.cancelled = true;
         self.cursor = self.conflicts.len();
         self.error = None;
+        self.refresh_display();
     }
 
     fn rename_targets(&self, conflicts: &[Conflict]) -> Vec<Option<OsString>> {
@@ -295,6 +316,18 @@ impl PartialEq<PathBuf> for RenameCommit {
     }
 }
 
+/// Split a display name into its editable base and its extension suffix
+/// (including the leading dot). Hidden files and trailing dots have no
+/// extension, matching the usual file-manager convention.
+pub fn split_extension(name: &str) -> (&str, &str) {
+    match name.rfind('.') {
+        Some(position) if position > 0 && position + 1 < name.len() => {
+            (&name[..position], &name[position..])
+        }
+        _ => (name, ""),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InlineRenameState {
     pub original: PathBuf,
@@ -304,6 +337,10 @@ pub struct InlineRenameState {
     pub confirmed: bool,
     pub cancelled: bool,
     pub create: bool,
+    /// When true the initial input selection excludes the extension suffix,
+    /// so typing a new base name keeps the extension unless the user
+    /// explicitly edits it.
+    pub preserve_extension: bool,
 }
 
 impl Default for InlineRenameState {
@@ -316,24 +353,33 @@ impl Default for InlineRenameState {
             confirmed: false,
             cancelled: false,
             create: false,
+            preserve_extension: false,
         }
     }
 }
 
 impl InlineRenameState {
     pub fn new(original: PathBuf) -> Self {
+        Self::new_for_entry(original, false)
+    }
+
+    pub fn new_for_entry(original: PathBuf, is_dir: bool) -> Self {
         let original_name = original.file_name().unwrap_or_default().to_os_string();
         let value = original_name.to_string_lossy().into_owned();
         Self {
             original,
             original_name,
             value,
+            preserve_extension: !is_dir,
             ..Self::default()
         }
     }
 
     pub fn new_create(parent: PathBuf) -> Self {
-        let original_name = OsString::from("New folder");
+        Self::new_create_named(parent, OsString::from("New folder"))
+    }
+
+    pub fn new_create_named(parent: PathBuf, original_name: OsString) -> Self {
         let value = original_name.to_string_lossy().into_owned();
         Self {
             original: parent.join(&original_name),
@@ -342,6 +388,17 @@ impl InlineRenameState {
             create: true,
             ..Self::default()
         }
+    }
+
+    /// Byte range selected when the rename dialog opens. `None` keeps the
+    /// input's default caret/selection behavior (folders and new-folder names
+    /// are edited as a whole).
+    pub fn initial_selection(&self) -> Option<std::ops::Range<usize>> {
+        if self.create || !self.preserve_extension {
+            return None;
+        }
+        let (stem, extension) = split_extension(&self.value);
+        (!extension.is_empty()).then(|| 0..stem.len())
     }
 
     pub fn original_name(&self) -> &OsStr {
@@ -377,39 +434,282 @@ impl InlineRenameState {
         Some(self.original.with_file_name(OsString::from(name)))
     }
 
-    pub fn commit(&mut self) -> Result<RenameCommit, String> {
+    pub fn commit(&mut self) -> Option<RenameCommit> {
         if self.cancelled || self.confirmed {
-            return Err("Rename is already resolved".to_owned());
+            return None;
         }
-        let name = match self.edited_name() {
-            Some(name) => name.to_owned(),
-            None => {
-                self.error = Some("Enter a valid name".to_owned());
-                return Err(self.error.clone().unwrap_or_default());
-            }
+        let Some(name) = self.edited_name().map(str::to_owned) else {
+            self.error = Some("Enter a valid name".to_owned());
+            return None;
         };
         if !self.create && self.original.file_name().is_none() {
             self.error = Some("Enter a valid name".to_owned());
-            return Err(self.error.clone().unwrap_or_default());
+            return None;
         }
         let to = self.original.with_file_name(OsString::from(name));
         self.error = None;
         self.confirmed = true;
         if self.create {
-            return Ok(RenameCommit::Create(to));
+            return Some(RenameCommit::Create(to));
         }
         if self.is_changed() && to != self.original {
-            Ok(RenameCommit::Replacement {
+            Some(RenameCommit::Replacement {
                 from: self.original.clone(),
                 to,
             })
         } else {
-            Ok(RenameCommit::Unchanged(self.original.clone()))
+            Some(RenameCommit::Unchanged(self.original.clone()))
         }
     }
 
-    pub fn confirm(&mut self) -> Result<RenameCommit, String> {
+    pub fn confirm(&mut self) -> Option<RenameCommit> {
         self.commit()
+    }
+
+    pub fn fail(&mut self, reason: impl Into<String>) {
+        self.error = Some(reason.into());
+        self.confirmed = false;
+    }
+
+    pub fn cancel(&mut self) {
+        self.cancelled = true;
+        self.confirmed = false;
+        self.error = None;
+    }
+}
+
+/// Upper bound on preview rows kept by the batch dialog so a 100k-entry
+/// selection cannot build an unbounded element tree.
+pub const BATCH_RENAME_PREVIEW_LIMIT: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BatchRenameItem {
+    original: PathBuf,
+    original_name: OsString,
+    stem: OsString,
+    /// Extension suffix including the leading dot, or empty when the name has
+    /// no extension or is a folder.
+    extension: OsString,
+}
+
+impl BatchRenameItem {
+    fn new(original: PathBuf, is_dir: bool) -> Option<Self> {
+        let original_name = original.file_name()?.to_os_string();
+        if is_dir {
+            return Some(Self {
+                original,
+                stem: original_name.clone(),
+                original_name,
+                extension: OsString::new(),
+            });
+        }
+        let path = Path::new(&original_name);
+        let split = match (path.file_stem(), path.extension()) {
+            (Some(stem), Some(extension)) if !extension.is_empty() => {
+                let mut suffix = OsString::from(".");
+                suffix.push(extension);
+                Some((stem.to_os_string(), suffix))
+            }
+            _ => None,
+        };
+        Some(match split {
+            Some((stem, extension)) => Self {
+                original,
+                original_name,
+                stem,
+                extension,
+            },
+            None => Self {
+                stem: original_name.clone(),
+                original_name,
+                original,
+                extension: OsString::new(),
+            },
+        })
+    }
+
+    fn target_name(&self, pattern: &str, index: usize) -> Option<(OsString, bool)> {
+        if pattern == "{name}" {
+            return Some((self.original_name.clone(), true));
+        }
+        let stem = self.stem.to_string_lossy();
+        let base = render_pattern(pattern, &stem, index + 1);
+        if !is_valid_name(&base) {
+            return None;
+        }
+        let mut name = OsString::from(base);
+        name.push(&self.extension);
+        let changed = name != self.original_name;
+        Some((name, !changed))
+    }
+}
+
+fn render_pattern(pattern: &str, name: &str, index: usize) -> String {
+    let mut output = String::with_capacity(pattern.len() + name.len());
+    let mut rest = pattern;
+    while let Some(position) = rest.find('{') {
+        output.push_str(&rest[..position]);
+        let after = &rest[position..];
+        if let Some(stripped) = after.strip_prefix("{name}") {
+            output.push_str(name);
+            rest = stripped;
+        } else if let Some(stripped) = after.strip_prefix("{n}") {
+            output.push_str(&index.to_string());
+            rest = stripped;
+        } else {
+            output.push('{');
+            rest = &after[1..];
+        }
+    }
+    output.push_str(rest);
+    output
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchRenamePreviewRow {
+    pub from: SharedString,
+    pub to: SharedString,
+    pub changed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BatchRenameCommit {
+    Unchanged,
+    Replacements(Vec<(PathBuf, PathBuf)>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchRenameState {
+    items: Vec<BatchRenameItem>,
+    pub pattern: String,
+    /// Precomputed preview rows for the current pattern. Render only clones
+    /// this shared snapshot and never formats names itself.
+    pub preview: Rc<Vec<BatchRenamePreviewRow>>,
+    pub more_label: Option<SharedString>,
+    pub error: Option<String>,
+    pub confirmed: bool,
+    pub cancelled: bool,
+}
+
+impl BatchRenameState {
+    pub fn new(items: Vec<(PathBuf, bool)>) -> Self {
+        let items: Vec<BatchRenameItem> = items
+            .into_iter()
+            .filter_map(|(path, is_dir)| BatchRenameItem::new(path, is_dir))
+            .collect();
+        let mut state = Self {
+            items,
+            pattern: "{name}".to_owned(),
+            preview: Rc::new(Vec::new()),
+            more_label: None,
+            error: None,
+            confirmed: false,
+            cancelled: false,
+        };
+        state.refresh_preview();
+        state
+    }
+
+    pub fn set_pattern(&mut self, pattern: impl Into<String>) {
+        let pattern = pattern.into();
+        if self.pattern == pattern {
+            return;
+        }
+        self.pattern = pattern;
+        self.error = None;
+        self.confirmed = false;
+        self.refresh_preview();
+    }
+
+    fn refresh_preview(&mut self) {
+        let trimmed = self.pattern.trim();
+        let mut rows = Vec::new();
+        let mut error = None;
+        let mut targets = Vec::new();
+        let mut seen = HashSet::new();
+        let sources: HashSet<PathBuf> = self.items.iter().map(|item| item.original.clone()).collect();
+        let total = self.items.len();
+        for (index, item) in self.items.iter().enumerate() {
+            let Some((name, _unchanged)) = item.target_name(trimmed, index) else {
+                error = Some("Enter a valid name pattern".to_owned());
+                break;
+            };
+            let target = item.original.with_file_name(&name);
+            if !seen.insert(target.clone()) {
+                error = Some("Names must be unique — add {n} to the pattern".to_owned());
+                break;
+            }
+            if target != item.original && sources.contains(&target) {
+                error = Some("A new name conflicts with another selected item".to_owned());
+                break;
+            }
+            let changed = target != item.original;
+            if rows.len() < BATCH_RENAME_PREVIEW_LIMIT {
+                rows.push(BatchRenamePreviewRow {
+                    from: SharedString::from(item.original_name.to_string_lossy().into_owned()),
+                    to: SharedString::from(name.to_string_lossy().into_owned()),
+                    changed,
+                });
+            }
+            targets.push((item.original.clone(), target, changed));
+        }
+        if error.is_none() {
+            let hidden = total.saturating_sub(rows.len());
+            self.more_label = (hidden > 0).then(|| {
+                SharedString::from(format!("and {hidden} more selected item(s)"))
+            });
+            self.preview = Rc::new(rows);
+            self.error = None;
+        } else {
+            self.preview = Rc::new(Vec::new());
+            self.more_label = None;
+            self.error = error;
+        }
+    }
+
+    fn replacements(&self) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+        let trimmed = self.pattern.trim();
+        let mut operations = Vec::new();
+        let mut seen = HashSet::new();
+        let sources: HashSet<PathBuf> = self.items.iter().map(|item| item.original.clone()).collect();
+        for (index, item) in self.items.iter().enumerate() {
+            let Some((name, _)) = item.target_name(trimmed, index) else {
+                return Err("Enter a valid name pattern".to_owned());
+            };
+            let target = item.original.with_file_name(&name);
+            if !seen.insert(target.clone()) {
+                return Err("Names must be unique — add {n} to the pattern".to_owned());
+            }
+            if target != item.original && sources.contains(&target) {
+                return Err("A new name conflicts with another selected item".to_owned());
+            }
+            if target != item.original {
+                operations.push((item.original.clone(), target));
+            }
+        }
+        Ok(operations)
+    }
+
+    pub fn commit(&mut self) -> Option<BatchRenameCommit> {
+        if self.cancelled || self.confirmed {
+            return None;
+        }
+        match self.replacements() {
+            Ok(operations) if operations.is_empty() => {
+                self.error = None;
+                self.confirmed = true;
+                Some(BatchRenameCommit::Unchanged)
+            }
+            Ok(operations) => {
+                self.error = None;
+                self.confirmed = true;
+                Some(BatchRenameCommit::Replacements(operations))
+            }
+            Err(message) => {
+                self.error = Some(message.clone());
+                None
+            }
+        }
     }
 
     pub fn fail(&mut self, reason: impl Into<String>) {
@@ -664,7 +964,7 @@ mod tests {
         let expected_name = OsString::from_vec(b"a\xffb".to_vec());
         assert_eq!(state.original_name(), expected_name.as_os_str());
         assert_eq!(state.original, original);
-        assert!(state.commit().is_err());
+        assert!(state.commit().is_none());
     }
 
     #[test]
@@ -716,11 +1016,24 @@ mod tests {
 
         let mut whitespace = InlineRenameState::new_create(PathBuf::from("/parent"));
         whitespace.set_value("   ");
-        assert!(whitespace.commit().is_err());
+        assert!(whitespace.commit().is_none());
 
         let mut separated = InlineRenameState::new_create(PathBuf::from("/parent"));
         separated.set_value("a/b");
-        assert!(separated.commit().is_err());
+        assert!(separated.commit().is_none());
+    }
+
+    #[test]
+    fn template_create_prefills_the_template_name() {
+        let mut state = InlineRenameState::new_create_named(
+            PathBuf::from("/parent"),
+            OsString::from("Letter.odt"),
+        );
+        assert_eq!(state.value, "Letter.odt");
+        assert_eq!(state.original, PathBuf::from("/parent/Letter.odt"));
+        assert!(state.create);
+        let commit = state.commit().expect("template create commit");
+        assert_eq!(commit.target(), Path::new("/parent/Letter.odt"));
     }
 
     #[test]
@@ -728,7 +1041,7 @@ mod tests {
         let mut state = InlineRenameState::new_create(PathBuf::from("/parent"));
         state.set_value("Reports");
         state.cancel();
-        assert!(state.commit().is_err());
+        assert!(state.commit().is_none());
     }
 
     #[test]
@@ -748,12 +1061,12 @@ mod tests {
         for invalid in ["", "   ", ".", "..", "a/b", "a\0b"] {
             let mut state = InlineRenameState::new(original.clone());
             state.set_value(invalid);
-            assert!(state.commit().is_err(), "{invalid:?} should be rejected");
+            assert!(state.commit().is_none(), "{invalid:?} should be rejected");
             assert_eq!(state.error.as_deref(), Some("Enter a valid name"));
             assert!(!state.confirmed);
 
             state.set_value("good.txt");
-            assert!(state.commit().is_ok());
+            assert!(state.commit().is_some());
         }
     }
 
@@ -761,11 +1074,11 @@ mod tests {
     fn inline_rename_refuses_paths_without_a_file_name() {
         let mut root = InlineRenameState::new(PathBuf::from("/"));
         root.set_value("new");
-        assert!(root.commit().is_err());
+        assert!(root.commit().is_none());
 
         let mut empty = InlineRenameState::default();
         empty.set_value("new");
-        assert!(empty.commit().is_err());
+        assert!(empty.commit().is_none());
     }
 
     #[test]
@@ -782,12 +1095,12 @@ mod tests {
     fn cancel_after_commit_keeps_rename_resolved() {
         let mut state = InlineRenameState::new(PathBuf::from("/parent/file.txt"));
         state.set_value("next.txt");
-        assert!(state.commit().is_ok());
+        assert!(state.commit().is_some());
         state.cancel();
-        assert!(state.commit().is_err());
+        assert!(state.commit().is_none());
         assert!(state.target().is_none());
         state.fail("late failure");
-        assert!(state.commit().is_err());
+        assert!(state.commit().is_none());
     }
 
     #[test]

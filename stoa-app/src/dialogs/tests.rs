@@ -35,8 +35,11 @@ fn entry(path: &str) -> Entry {
             .unwrap_or_default(),
         path: PathBuf::from(path),
         kind: EntryKind::File,
+        link_target: None,
         size: 0,
         modified: 0,
+        created: 0,
+        accessed: 0,
     }
 }
 
@@ -50,8 +53,11 @@ fn directory(path: &Path) -> Entry {
         name: path.file_name().map(OsString::from).unwrap_or_default(),
         path: path.to_path_buf(),
         kind: EntryKind::Directory,
+        link_target: None,
         size: 0,
         modified: 0,
+        created: 0,
+        accessed: 0,
     }
 }
 
@@ -519,11 +525,11 @@ fn name_dialog_cancelled_commit_produces_no_operation() {
     state.set_value("Should not be created");
     state.cancel();
 
-    let operation = state.commit().ok().and_then(|commit| commit.operation());
+    let operation = state.commit().and_then(|commit| commit.operation());
     assert!(operation.is_none());
     assert!(state.target().is_none());
     assert_eq!(state.original_name(), OsStr::new("New folder"));
-    assert!(state.commit().is_err());
+    assert!(state.commit().is_none());
 }
 
 #[test]

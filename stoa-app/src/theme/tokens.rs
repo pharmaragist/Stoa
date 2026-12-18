@@ -327,11 +327,11 @@ impl ShapeTokens {
         Self {
             none: Rem(0.),
             hairline: Rem(0.0625),
-            extra_small: Rem(0.125),
-            small: Rem(0.25),
-            medium: Rem(0.375),
-            large: Rem(0.5),
-            extra_large: Rem(0.75),
+            extra_small: Rem(0.25),
+            small: Rem(0.5),
+            medium: Rem(0.75),
+            large: Rem(1.),
+            extra_large: Rem(1.75),
             full: Rem(9999.),
         }
     }

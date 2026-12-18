@@ -162,7 +162,43 @@ impl FilterBar {
         cx.notify();
     }
 
+    /// Opens the filter from a typed character, the way a file manager starts
+    /// a search when the list has focus. Further typing lands in the input;
+    /// typing again after an accepted search extends the existing query.
+    pub fn type_search(
+        &mut self,
+        ch: char,
+        selection: SelectionSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut query = if self.is_active() {
+            self.input.read(cx).value().to_string()
+        } else {
+            String::new()
+        };
+        query.push(ch);
+        self.input
+            .update(cx, |input, cx| input.set_value(query.clone(), window, cx));
+        self.editing = true;
+        self.error = None;
+        if !self.controller.is_active() {
+            self.selection = Some(selection.clone());
+            self.controller.begin(selection);
+            cx.emit(FilterEvent::Started);
+        }
+        self.on_query_changed(query, cx);
+        self.input.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
     pub fn accept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // An empty query is not a search: treat Enter as cancelling the filter
+        // instead of leaving an invisible active filter behind.
+        if self.input.read(cx).value().trim().is_empty() {
+            self.clear(window, cx);
+            return;
+        }
         self.editing = false;
         self.focus_list(window, cx);
         cx.notify();
@@ -430,8 +466,11 @@ mod tests {
             name: OsString::from(name.as_str()),
             path: PathBuf::from(name.as_str()),
             kind: EntryKind::File,
+            link_target: None,
             size: 0,
             modified: 0,
+            created: 0,
+            accessed: 0,
         }
     }
 

@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -7,17 +8,24 @@ use std::sync::{Arc, Mutex};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Action, App, AppContext as _, ClickEvent, Context, Entity, Focusable as _,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _, Window, div,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
+    Subscription, Window, div,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::FocusTrapElement as _;
 use gpui_component::WindowExt as _;
-use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_component::button::Button;
 use gpui_component::checkbox::Checkbox;
 use gpui_component::dialog::DialogFooter;
-use gpui_component::input::{Input, InputState};
+
+use crate::chrome::{
+    choice as choice_button, danger as danger_button, dialog_path_box, dialog_surface,
+    dialog_text, dialog_title, error_alert, filled as filled_button,
+};
+use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::progress::Progress;
-use stoa_core::api::{CancelHandle, Conflict, Operation};
+use gpui_component::scroll::ScrollableElement as _;
+use stoa_core::api::{CancelHandle, Conflict, ConflictReason, Operation};
 
 use crate::actions::{
     ApplyToAll, Cancel as CancelDialogAction, CancelOperation as CancelOperationAction,
@@ -26,8 +34,8 @@ use crate::actions::{
 use crate::dialogs::actions::DIALOG_CONTEXT;
 use crate::dialogs::cancel::{CancelOperation, OperationId, request_cancel};
 use crate::dialogs::state::{
-    ConflictAction, ConflictChoiceState, ConflictDecision, DeleteConfirmation, InlineRenameState,
-    OperationFailure, ProgressState, RenameCommit,
+    BatchRenameCommit, BatchRenameState, ConflictAction, ConflictChoiceState, ConflictDecision,
+    DeleteConfirmation, InlineRenameState, OperationFailure, ProgressState, RenameCommit,
 };
 
 type DialogHandler = Rc<dyn Fn(&mut Window, &mut App) -> bool>;
@@ -71,6 +79,35 @@ fn progress_lock(state: &Arc<Mutex<ProgressState>>) -> std::sync::MutexGuard<'_,
     state
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn conflict_reason(reason: ConflictReason) -> (&'static str, &'static str) {
+    match reason {
+        ConflictReason::Exists => (
+            "A file with this name already exists",
+            "Choose what to do with the existing item before continuing.",
+        ),
+        ConflictReason::SameFile => (
+            "Source and destination are the same file",
+            "The item is already in this folder.",
+        ),
+        ConflictReason::DestinationInsideSource => (
+            "The destination is inside the source folder",
+            "A folder cannot be copied or moved into itself.",
+        ),
+        ConflictReason::CrossDevice => (
+            "The destination is on another device",
+            "This operation cannot move items across filesystems.",
+        ),
+        ConflictReason::PermissionDenied => (
+            "Permission denied",
+            "The current user cannot modify this location.",
+        ),
+        ConflictReason::MissingSource => (
+            "The source item no longer exists",
+            "It may have been moved or deleted since the list was loaded.",
+        ),
+    }
 }
 
 pub fn open_conflict_dialog(
@@ -186,95 +223,174 @@ pub fn open_conflict_dialog(
         if initial_focus.replace(false) {
             input.focus_handle(cx).focus(window, cx);
         }
-        let current = state.read(cx).current().cloned();
-        let error = state.read(cx).error.clone();
-        let apply_to_all = state.read(cx).apply_to_all;
-        let action = state.read(cx).action;
+        let tokens = cx.theme().semantic_tokens();
+        let (current, has_current, error, apply_to_all, action, position_label) = {
+            let state = state.read(cx);
+            let current = state
+                .current()
+                .map(|conflict| conflict.reason)
+                .zip(state.current_path.clone());
+            (
+                current,
+                state.has_next(),
+                state.error.clone(),
+                state.apply_to_all,
+                state.action,
+                state.position_label.clone(),
+            )
+        };
         let select_skip = state.clone();
         let select_overwrite = state.clone();
         let select_rename = state.clone();
         let toggle_all = state.clone();
         let confirm_click = confirm_click.clone();
         let dismiss_click = dismiss_click.clone();
-        dialog
-            .keyboard(false)
-            .overlay_closable(false)
-            .title("File conflict")
-            .child(
-                div()
-                    .id("conflict-dialog-content")
-                    .track_focus(&scope_focus)
-                    .key_context(DIALOG_CONTEXT)
-                    .on_action(action_listener(on_confirm.clone()))
-                    .on_action(action_listener(on_cancel.clone()))
-                    .on_action(action_listener(on_cancel_operation.clone()))
-                    .on_action(action_listener(on_skip.clone()))
-                    .on_action(action_listener(on_overwrite.clone()))
-                    .on_action(action_listener(on_rename.clone()))
-                    .on_action(action_listener(on_apply_to_all.clone()))
-                    .child(div().child(match current {
-                        Some(conflict) => {
-                            format!("{}: {:?}", conflict.path.to_string_lossy(), conflict.reason)
-                        }
-                        None => "No remaining conflicts".to_owned(),
-                    }))
-                    .child(Input::new(&input))
-                    .when_some(error, |this, error| {
-                        this.child(div().text_color(cx.theme().danger).child(error))
-                    })
-                    .child(
-                        Checkbox::new("conflict-apply-to-all")
-                            .label("Apply to all")
-                            .checked(apply_to_all)
-                            .on_click(move |checked, _, cx| {
-                                toggle_all
-                                    .update(cx, |current, _| current.set_apply_to_all(*checked));
-                            }),
-                    ),
-            )
-            .footer(
-                div()
-                    .id("conflict-dialog-footer")
-                    .key_context(DIALOG_CONTEXT)
-                    .on_action(action_listener(on_confirm.clone()))
-                    .on_action(action_listener(on_cancel.clone()))
-                    .on_action(action_listener(on_cancel_operation.clone()))
-                    .on_action(action_listener(on_skip.clone()))
-                    .on_action(action_listener(on_overwrite.clone()))
-                    .on_action(action_listener(on_rename.clone()))
-                    .on_action(action_listener(on_apply_to_all.clone()))
-                    .child(
-                        DialogFooter::new()
-                            .child(
-                                Button::new("conflict-skip")
-                                    .label("Skip")
-                                    .when(action == ConflictAction::Skip, |button| {
-                                        button.with_variant(ButtonVariant::Primary)
-                                    })
-                                    .on_click(move |_, _, cx| {
-                                        select_skip.update(cx, |current, _| {
-                                            current.set_action(ConflictAction::Skip)
-                                        });
-                                    }),
+        dialog_surface(
+            dialog
+                .keyboard(false)
+                .overlay_closable(false)
+                .title(dialog_title("File conflict", cx))
+                .child(
+                    div()
+                        .id("conflict-dialog-content")
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(tokens.spacing.md)
+                        .track_focus(&scope_focus)
+                        .key_context(DIALOG_CONTEXT)
+                        .on_action(action_listener(on_confirm.clone()))
+                        .on_action(action_listener(on_cancel.clone()))
+                        .on_action(action_listener(on_cancel_operation.clone()))
+                        .on_action(action_listener(on_skip.clone()))
+                        .on_action(action_listener(on_overwrite.clone()))
+                        .on_action(action_listener(on_rename.clone()))
+                        .on_action(action_listener(on_apply_to_all.clone()))
+                        .when_some(current, |body, (reason, path)| {
+                            let (headline, detail) = conflict_reason(reason);
+                            body.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(tokens.spacing.xs)
+                                    .child(
+                                        div()
+                                            .text_size(tokens.typography.md.size)
+                                            .child(headline),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .whitespace_normal()
+                                            .text_size(tokens.typography.sm.size)
+                                            .text_color(tokens.colors.muted_foreground)
+                                            .child(detail),
+                                    )
+                                    .child(
+                                        div()
+                                            .mt(tokens.spacing.xs)
+                                            .child(dialog_path_box(path, cx)),
+                                    ),
                             )
-                            .child(
-                                Button::new("conflict-overwrite")
-                                    .label("Overwrite")
-                                    .when(action == ConflictAction::Overwrite, |button| {
-                                        button.with_variant(ButtonVariant::Primary)
-                                    })
-                                    .on_click(move |_, _, cx| {
-                                        select_overwrite.update(cx, |current, _| {
-                                            current.set_action(ConflictAction::Overwrite)
-                                        });
-                                    }),
+                        })
+                        .when(!has_current, |body| {
+                            body.child(
+                                div()
+                                    .text_color(tokens.colors.muted_foreground)
+                                    .child("No remaining conflicts"),
                             )
-                            .child(
-                                Button::new("conflict-rename")
-                                    .label("Rename")
-                                    .when(action == ConflictAction::Rename, |button| {
-                                        button.with_variant(ButtonVariant::Primary)
-                                    })
+                        })
+                        .when_some(position_label, |body, label| {
+                            body.child(
+                                div()
+                                    .text_size(tokens.typography.xs.size)
+                                    .text_color(tokens.colors.muted_foreground)
+                                    .child(label),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(tokens.spacing.xs)
+                                .child(
+                                    div()
+                                        .text_size(tokens.typography.xs.size)
+                                        .text_color(tokens.colors.muted_foreground)
+                                        .child("New name"),
+                                )
+                                .child(Input::new(&input)),
+                        )
+                        .when_some(error, |this, error| {
+                            this.child(error_alert("conflict-error", error))
+                        })
+                        .child(
+                            Checkbox::new("conflict-apply-to-all")
+                                .label("Apply to all")
+                                .checked(apply_to_all)
+                                .on_click(move |checked, _, cx| {
+                                    toggle_all.update(cx, |current, _| {
+                                        current.set_apply_to_all(*checked)
+                                    });
+                                }),
+                        ),
+                )
+                .footer(
+                    div()
+                        .id("conflict-dialog-footer")
+                        .key_context(DIALOG_CONTEXT)
+                        .on_action(action_listener(on_confirm.clone()))
+                        .on_action(action_listener(on_cancel.clone()))
+                        .on_action(action_listener(on_cancel_operation.clone()))
+                        .on_action(action_listener(on_skip.clone()))
+                        .on_action(action_listener(on_overwrite.clone()))
+                        .on_action(action_listener(on_rename.clone()))
+                        .on_action(action_listener(on_apply_to_all.clone()))
+                        .child(
+                            DialogFooter::new()
+                                .flex_wrap()
+                                .child(
+                                    dialog_text("conflict-cancel", "Cancel", cx)
+                                        .on_click(click_listener(dismiss_click)),
+                                )
+                                .child(
+                                    choice_button(
+                                        "conflict-skip",
+                                        "Skip",
+                                        action == ConflictAction::Skip,
+                                        cx,
+                                    )
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            select_skip.update(cx, |current, _| {
+                                                current.set_action(ConflictAction::Skip)
+                                            });
+                                        },
+                                    ),
+                                )
+                                .child(
+                                    choice_button(
+                                        "conflict-overwrite",
+                                        "Overwrite",
+                                        action == ConflictAction::Overwrite,
+                                        cx,
+                                    )
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            select_overwrite.update(cx, |current, _| {
+                                                current.set_action(ConflictAction::Overwrite)
+                                            });
+                                        },
+                                    ),
+                                )
+                                .child(
+                                    choice_button(
+                                        "conflict-rename",
+                                        "Rename",
+                                        action == ConflictAction::Rename,
+                                        cx,
+                                    )
                                     .on_click({
                                         let focus_input = input.clone();
                                         move |_, window, cx| {
@@ -284,20 +400,15 @@ pub fn open_conflict_dialog(
                                             focus_input.focus_handle(cx).focus(window, cx);
                                         }
                                     }),
-                            )
-                            .child(
-                                Button::new("conflict-apply")
-                                    .label("Apply")
-                                    .with_variant(ButtonVariant::Primary)
-                                    .on_click(click_listener(confirm_click)),
-                            )
-                            .child(
-                                Button::new("conflict-cancel")
-                                    .label("Cancel")
-                                    .on_click(click_listener(dismiss_click)),
-                            ),
-                    ),
-            )
+                                )
+                                .child(
+                                    filled_button("conflict-apply", "Apply", cx)
+                                        .on_click(click_listener(confirm_click)),
+                                ),
+                        ),
+                ),
+            cx,
+        )
     });
 }
 
@@ -308,6 +419,20 @@ pub fn open_delete_confirmation(
     on_confirm: impl Fn(Operation, &mut Window, &mut App) + 'static,
     on_cancel: impl Fn(&mut Window, &mut App) + 'static,
 ) {
+    let count = paths.len();
+    let lines: Rc<[gpui::SharedString]> = Rc::from(
+        paths
+            .iter()
+            .map(|path| gpui::SharedString::from(path.to_string_lossy().into_owned()))
+            .collect::<Vec<_>>(),
+    );
+    let message = gpui::SharedString::from(if count == 1 {
+        "This item will be permanently deleted. This cannot be undone.".to_owned()
+    } else {
+        format!(
+            "These {count} items will be permanently deleted. This cannot be undone."
+        )
+    });
     let state = cx.new(|_| DeleteConfirmation::new(paths, true));
     let scope_focus = cx.focus_handle();
     let initial_focus = Cell::new(true);
@@ -363,58 +488,90 @@ pub fn open_delete_confirmation(
         if initial_focus.replace(false) {
             scope_focus.focus(window, cx);
         }
-        let (count, lines) = {
-            let confirmation = state.read(cx);
-            (
-                confirmation.paths.len(),
-                confirmation
-                    .paths
-                    .iter()
-                    .map(|path| path.to_string_lossy().into_owned())
-                    .collect::<Vec<_>>(),
-            )
-        };
+        let tokens = cx.theme().semantic_tokens();
+        let message = message.clone();
+        let lines = lines.clone();
         let confirm_click = confirm_click.clone();
         let dismiss_click = dismiss_click.clone();
-        dialog
-            .keyboard(false)
-            .overlay_closable(false)
-            .title("Delete permanently?")
-            .child(
-                div()
-                    .id("delete-confirmation-content")
-                    .track_focus(&scope_focus)
-                    .key_context(DIALOG_CONTEXT)
-                    .on_action(action_listener(on_confirm.clone()))
-                    .on_action(action_listener(on_cancel.clone()))
-                    .child(format!("Permanently delete {count} item(s):"))
-                    .children(lines.into_iter().map(|line| div().child(line))),
-            )
-            .footer(
-                div()
-                    .id("delete-confirmation-footer")
-                    .key_context(DIALOG_CONTEXT)
-                    .on_action(action_listener(on_confirm.clone()))
-                    .on_action(action_listener(on_cancel.clone()))
-                    .child(
-                        DialogFooter::new()
-                            .child(
-                                Button::new("delete-permanently")
-                                    .label("Delete")
-                                    .with_variant(ButtonVariant::Danger)
-                                    .on_click(click_listener(confirm_click)),
-                            )
-                            .child(
-                                Button::new("delete-cancel")
-                                    .label("Cancel")
-                                    .on_click(click_listener(dismiss_click)),
-                            ),
-                    ),
-            )
+        dialog_surface(
+            dialog
+                .keyboard(false)
+                .overlay_closable(false)
+                .title(dialog_title("Delete permanently?", cx))
+                .child(
+                    div()
+                        .id("delete-confirmation-content")
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(tokens.spacing.md)
+                        .track_focus(&scope_focus)
+                        .key_context(DIALOG_CONTEXT)
+                        .on_action(action_listener(on_confirm.clone()))
+                        .on_action(action_listener(on_cancel.clone()))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_size(tokens.typography.md.size)
+                                .child(message),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .max_h(gpui::px(220.))
+                                .overflow_y_scrollbar()
+                                .flex()
+                                .flex_col()
+                                .gap(tokens.spacing.xxs)
+                                .rounded(tokens.radius.md)
+                                .bg(tokens.colors.muted)
+                                .px(tokens.spacing.md)
+                                .py(tokens.spacing.sm)
+                                .text_size(tokens.typography.sm.size)
+                                .text_color(tokens.colors.muted_foreground)
+                                .children(
+                                    lines
+                                        .iter()
+                                        .cloned()
+                                        .map(|line| div().w_full().min_w_0().truncate().child(line)),
+                                ),
+                        ),
+                )
+                .footer(
+                    div()
+                        .id("delete-confirmation-footer")
+                        .key_context(DIALOG_CONTEXT)
+                        .on_action(action_listener(on_confirm.clone()))
+                        .on_action(action_listener(on_cancel.clone()))
+                        .child(
+                            DialogFooter::new()
+                                .child(
+                                    dialog_text("delete-cancel", "Cancel", cx)
+                                        .on_click(click_listener(dismiss_click)),
+                                )
+                                .child(
+                                    danger_button("delete-permanently", "Delete", cx)
+                                        .on_click(click_listener(confirm_click)),
+                                ),
+                        ),
+                ),
+            cx,
+        )
     });
 }
 
 pub fn open_error_dialog(window: &mut Window, cx: &mut App, failure: OperationFailure) {
+    let headline = gpui::SharedString::from(format!(
+        "{} could not be completed.",
+        failure.operation
+    ));
+    let reason = gpui::SharedString::from(failure.reason);
+    let path = failure
+        .path
+        .map(|path| gpui::SharedString::from(path.to_string_lossy().into_owned()));
     let scope_focus = cx.focus_handle();
     let initial_focus = Cell::new(true);
     let dismiss = idempotent_handler(
@@ -449,33 +606,54 @@ pub fn open_error_dialog(window: &mut Window, cx: &mut App, failure: OperationFa
         if initial_focus.replace(false) {
             scope_focus.focus(window, cx);
         }
+        let tokens = cx.theme().semantic_tokens();
         let close_click = close_click.clone();
-        dialog
-            .keyboard(false)
-            .title("Operation failed")
-            .child(
-                div()
-                    .id("error-dialog-content")
-                    .track_focus(&scope_focus)
-                    .key_context(DIALOG_CONTEXT)
-                    .on_action(action_listener(on_confirm.clone()))
-                    .on_action(action_listener(on_dismiss.clone()))
-                    .child(failure.to_string()),
-            )
-            .footer(
-                div()
-                    .id("error-dialog-footer")
-                    .key_context(DIALOG_CONTEXT)
-                    .on_action(action_listener(on_confirm.clone()))
-                    .on_action(action_listener(on_dismiss.clone()))
-                    .child(
-                        DialogFooter::new().child(
-                            Button::new("error-close")
-                                .label("Close")
-                                .on_click(click_listener(close_click)),
+        let headline = headline.clone();
+        let reason = reason.clone();
+        let path = path.clone();
+        dialog_surface(
+            dialog
+                .keyboard(false)
+                .title(dialog_title("Operation failed", cx))
+                .child(
+                    div()
+                        .id("error-dialog-content")
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(tokens.spacing.md)
+                        .track_focus(&scope_focus)
+                        .key_context(DIALOG_CONTEXT)
+                        .on_action(action_listener(on_confirm.clone()))
+                        .on_action(action_listener(on_dismiss.clone()))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_size(tokens.typography.md.size)
+                                .child(headline),
+                        )
+                        .child(error_alert("error-dialog-reason", reason))
+                        .when_some(path, |body, path| {
+                            body.child(dialog_path_box(path, cx))
+                        }),
+                )
+                .footer(
+                    div()
+                        .id("error-dialog-footer")
+                        .key_context(DIALOG_CONTEXT)
+                        .on_action(action_listener(on_confirm.clone()))
+                        .on_action(action_listener(on_dismiss.clone()))
+                        .child(
+                            DialogFooter::new().child(
+                                filled_button("error-close", "Close", cx)
+                                    .on_click(click_listener(close_click)),
+                            ),
                         ),
-                    ),
-            )
+                ),
+            cx,
+        )
     });
 }
 
@@ -483,6 +661,14 @@ pub fn open_error_dialog(window: &mut Window, cx: &mut App, failure: OperationFa
 pub struct ProgressPanel {
     state: Arc<Mutex<ProgressState>>,
     cancel: CancelHandle,
+    cached: ProgressState,
+    path_text: gpui::SharedString,
+    counter_text: gpui::SharedString,
+    label_text: gpui::SharedString,
+    state_label: &'static str,
+    percent: f32,
+    is_terminal: bool,
+    failure_text: Option<gpui::SharedString>,
 }
 
 impl ProgressPanel {
@@ -491,62 +677,124 @@ impl ProgressPanel {
         canceller: Arc<dyn CancelOperation>,
         id: OperationId,
     ) -> Self {
-        Self {
+        let mut panel = Self {
             state,
             cancel: canceller.cancel_handle(id),
-        }
+            cached: ProgressState::default(),
+            path_text: gpui::SharedString::default(),
+            counter_text: gpui::SharedString::default(),
+            label_text: gpui::SharedString::default(),
+            state_label: ProgressState::default().state_label(),
+            percent: 0.,
+            is_terminal: false,
+            failure_text: None,
+        };
+        panel.sync();
+        panel
     }
 
     pub fn snapshot(&self) -> ProgressState {
         progress_lock(&self.state).clone()
     }
-}
 
-impl Render for ProgressPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub fn sync(&mut self) {
         let snapshot = self.snapshot();
-        let path = snapshot
-            .path
-            .as_ref()
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let label = format!(
+        if snapshot == self.cached {
+            return;
+        }
+        self.path_text = gpui::SharedString::from(
+            snapshot
+                .path
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        );
+        self.counter_text = gpui::SharedString::from(format!(
+            "{} / {}",
+            snapshot.done, snapshot.total
+        ));
+        self.label_text = gpui::SharedString::from(format!(
             "{} of {} · {}",
             snapshot.done,
             snapshot.total,
             snapshot.state_label()
-        );
+        ));
+        self.state_label = snapshot.state_label();
+        self.percent = snapshot.percent();
+        self.is_terminal = snapshot.is_terminal();
+        self.failure_text = snapshot
+            .failure
+            .as_ref()
+            .map(|failure| gpui::SharedString::from(failure.to_string()));
+        self.cached = snapshot;
+    }
+}
+
+impl Render for ProgressPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = cx.theme().semantic_tokens();
         let cancel = self.cancel.clone();
         let state = self.state.clone();
+        let panel = cx.entity().downgrade();
         div()
             .id("operation-progress-panel")
-            .child(path)
-            .child(format!("{} / {}", snapshot.done, snapshot.total))
+            .flex()
+            .flex_col()
+            .gap(tokens.spacing.sm)
+            .p(tokens.spacing.md)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(tokens.spacing.md)
+                    .child(div().min_w_0().truncate().child(self.path_text.clone()))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(tokens.typography.xs.size)
+                            .text_color(tokens.colors.muted_foreground)
+                            .child(self.counter_text.clone()),
+                    ),
+            )
             .child(
                 Progress::new("operation-progress")
-                    .value(snapshot.percent())
-                    .accessibility_label(label),
+                    .value(self.percent)
+                    .accessibility_label(self.label_text.clone()),
             )
-            .when(!snapshot.is_terminal(), |this| {
-                this.child(Button::new("cancel-operation").label("Cancel").on_click(
-                    move |_, window, _cx| {
-                        request_cancel(&cancel);
-                        progress_lock(&state).cancel();
-                        window.refresh();
-                    },
-                ))
-            })
-            .when_some(snapshot.failure.clone(), |this, failure| {
-                this.child(
-                    div()
-                        .text_color(cx.theme().danger)
-                        .child(failure.to_string()),
-                )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(tokens.spacing.md)
+                    .child(
+                        div()
+                            .text_size(tokens.typography.xs.size)
+                            .text_color(tokens.colors.muted_foreground)
+                            .child(self.state_label),
+                    )
+                    .when(!self.is_terminal, |row| {
+                        row.child(Button::new("cancel-operation").label("Cancel").on_click(
+                            move |_, _, cx| {
+                                request_cancel(&cancel);
+                                progress_lock(&state).cancel();
+                                let _ = panel.update(cx, |panel, cx| {
+                                    panel.sync();
+                                    cx.notify();
+                                });
+                            },
+                        ))
+                    }),
+            )
+            .when_some(self.failure_text.clone(), |this, failure| {
+                this.child(error_alert("operation-error", failure))
             })
     }
 }
 
 type Validator = Rc<dyn Fn(&Path) -> Result<(), OperationFailure>>;
+type BatchValidator = Rc<dyn Fn(&[(PathBuf, PathBuf)]) -> Result<(), OperationFailure>>;
 type NameCancel = Rc<dyn Fn(&mut Window, &mut App)>;
 
 static NEXT_NAME_DIALOG_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -564,37 +812,118 @@ impl NameDialogToken {
         self.0
     }
 
-    fn next() -> Self {
+    pub(crate) fn next() -> Self {
         Self(NEXT_NAME_DIALOG_TOKEN.fetch_add(1, Ordering::Relaxed))
     }
 }
 
 type NameCommitHandler = Rc<dyn Fn(PathBuf, &mut Window, &mut App)>;
 type TokenNameCommitHandler = Rc<dyn Fn(NameDialogToken, PathBuf, &mut Window, &mut App)>;
+type BatchTokenCommitHandler =
+    Rc<dyn Fn(NameDialogToken, Vec<(PathBuf, PathBuf)>, &mut Window, &mut App)>;
 
 #[derive(Clone)]
 enum NameDialogCommit {
     Plain(NameCommitHandler),
     WithToken(TokenNameCommitHandler),
+    BatchWithToken(BatchTokenCommitHandler),
 }
 
 impl NameDialogCommit {
-    fn invoke(&self, token: NameDialogToken, path: PathBuf, window: &mut Window, cx: &mut App) {
+    fn invoke_path(&self, token: NameDialogToken, path: PathBuf, window: &mut Window, cx: &mut App) {
         match self {
             Self::Plain(callback) => callback(path, window, cx),
             Self::WithToken(callback) => callback(token, path, window, cx),
+            Self::BatchWithToken(_) => {}
+        }
+    }
+
+    fn invoke_batch(
+        &self,
+        token: NameDialogToken,
+        replacements: Vec<(PathBuf, PathBuf)>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Self::BatchWithToken(callback) = self {
+            callback(token, replacements, window, cx);
         }
     }
 }
 
-struct NameDialogState {
-    rename: InlineRenameState,
-    resolved: bool,
+enum NameDialogState {
+    Single {
+        rename: InlineRenameState,
+        resolved: bool,
+    },
+    Batch {
+        rename: BatchRenameState,
+        resolved: bool,
+    },
+}
+
+impl NameDialogState {
+    fn resolved(&self) -> bool {
+        match self {
+            Self::Single { resolved, .. } | Self::Batch { resolved, .. } => *resolved,
+        }
+    }
+
+    fn set_resolved(&mut self) {
+        match self {
+            Self::Single { resolved, .. } | Self::Batch { resolved, .. } => *resolved = true,
+        }
+    }
+
+    fn fail(&mut self, reason: impl Into<String>) {
+        let reason = reason.into();
+        match self {
+            Self::Single { rename, .. } => rename.fail(reason),
+            Self::Batch { rename, .. } => rename.fail(reason),
+        }
+    }
+
+    fn cancel(&mut self) {
+        match self {
+            Self::Single { rename, .. } => rename.cancel(),
+            Self::Batch { rename, .. } => rename.cancel(),
+        }
+    }
+
+    fn error(&self) -> Option<String> {
+        match self {
+            Self::Single { rename, .. } => rename.error.clone(),
+            Self::Batch { rename, .. } => rename.error.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum NameValidator {
+    Single(Validator),
+    Batch(BatchValidator),
+}
+
+impl NameValidator {
+    fn validate_path(&self, path: &Path) -> Result<(), OperationFailure> {
+        match self {
+            Self::Single(validate) => validate(path),
+            Self::Batch(_) => Ok(()),
+        }
+    }
+
+    fn validate_batch(&self, replacements: &[(PathBuf, PathBuf)]) -> Result<(), OperationFailure> {
+        match self {
+            Self::Batch(validate) => validate(replacements),
+            Self::Single(_) => Ok(()),
+        }
+    }
 }
 
 enum NameConfirmOutcome {
     Cancel,
-    Validate(PathBuf),
+    ValidatePath(PathBuf),
+    ValidateBatch(Vec<(PathBuf, PathBuf)>),
     Invalid,
 }
 
@@ -602,6 +931,7 @@ enum NameConfirmOutcome {
 pub struct NameDialog {
     state: Entity<NameDialogState>,
     token: NameDialogToken,
+    _subscription: Option<Subscription>,
 }
 
 impl NameDialog {
@@ -614,10 +944,17 @@ impl NameDialog {
         on_cancel: impl Fn(&mut Window, &mut App) + 'static,
     ) -> Self {
         Self::build(
-            InlineRenameState::new(original),
+            NameDialogState::Single {
+                rename: InlineRenameState::new(original),
+                resolved: false,
+            },
+            SharedString::new_static("Rename"),
+            "Name",
+            "New name",
+            None,
             window,
             cx,
-            validate,
+            NameValidator::Single(Rc::new(validate)),
             NameDialogCommit::Plain(Rc::new(on_commit)),
             Rc::new(on_cancel),
         )
@@ -632,10 +969,17 @@ impl NameDialog {
         on_cancel: impl Fn(&mut Window, &mut App) + 'static,
     ) -> Self {
         Self::build(
-            InlineRenameState::new_create(parent),
+            NameDialogState::Single {
+                rename: InlineRenameState::new_create(parent),
+                resolved: false,
+            },
+            SharedString::new_static("New folder"),
+            "Name",
+            "Folder name",
+            None,
             window,
             cx,
-            validate,
+            NameValidator::Single(Rc::new(validate)),
             NameDialogCommit::Plain(Rc::new(on_commit)),
             Rc::new(on_cancel),
         )
@@ -651,12 +995,92 @@ impl NameDialog {
         on_commit: impl Fn(NameDialogToken, PathBuf, &mut Window, &mut App) + 'static,
         on_cancel: impl Fn(&mut Window, &mut App) + 'static,
     ) -> Self {
-        Self::build(
-            InlineRenameState::new(original),
+        Self::new_rename_with_token(
+            original,
+            false,
             window,
             cx,
             validate,
+            on_commit,
+            on_cancel,
+        )
+    }
+
+    /// Rename dialog that knows whether the entry is a folder. Files open with
+    /// only the base name selected so the extension is kept by default; folders
+    /// keep their whole name editable.
+    pub fn new_rename_with_token(
+        original: PathBuf,
+        is_dir: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        validate: impl Fn(&Path) -> Result<(), OperationFailure> + 'static,
+        on_commit: impl Fn(NameDialogToken, PathBuf, &mut Window, &mut App) + 'static,
+        on_cancel: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        Self::build(
+            NameDialogState::Single {
+                rename: InlineRenameState::new_for_entry(original, is_dir),
+                resolved: false,
+            },
+            SharedString::new_static("Rename"),
+            "Name",
+            "New name",
+            None,
+            window,
+            cx,
+            NameValidator::Single(Rc::new(validate)),
             NameDialogCommit::WithToken(Rc::new(on_commit)),
+            Rc::new(on_cancel),
+        )
+    }
+
+    /// Batch rename dialog for multiple selected entries. Extensions are kept
+    /// per item; the pattern may use `{name}` and `{n}`.
+    pub fn new_batch_with_token(
+        items: Vec<(PathBuf, bool)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        validate: impl Fn(&[(PathBuf, PathBuf)]) -> Result<(), OperationFailure> + 'static,
+        on_commit: impl Fn(NameDialogToken, Vec<(PathBuf, PathBuf)>, &mut Window, &mut App) + 'static,
+        on_cancel: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        let count = items.len();
+        let title = SharedString::from(format!("Rename {count} items"));
+        Self::batch_build(
+            BatchRenameState::new(items),
+            title,
+            window,
+            cx,
+            validate,
+            on_commit,
+            on_cancel,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn batch_build(
+        rename: BatchRenameState,
+        title: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        validate: impl Fn(&[(PathBuf, PathBuf)]) -> Result<(), OperationFailure> + 'static,
+        on_commit: impl Fn(NameDialogToken, Vec<(PathBuf, PathBuf)>, &mut Window, &mut App) + 'static,
+        on_cancel: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        Self::build(
+            NameDialogState::Batch {
+                rename,
+                resolved: false,
+            },
+            title,
+            "Pattern",
+            "New name ({name}, {n})",
+            Some("Use {name} for the original name and {n} for a number. Extensions are kept."),
+            window,
+            cx,
+            NameValidator::Batch(Rc::new(validate)),
+            NameDialogCommit::BatchWithToken(Rc::new(on_commit)),
             Rc::new(on_cancel),
         )
     }
@@ -671,10 +1095,45 @@ impl NameDialog {
         on_cancel: impl Fn(&mut Window, &mut App) + 'static,
     ) -> Self {
         Self::build(
-            InlineRenameState::new_create(parent),
+            NameDialogState::Single {
+                rename: InlineRenameState::new_create(parent),
+                resolved: false,
+            },
+            SharedString::new_static("New folder"),
+            "Name",
+            "Folder name",
+            None,
             window,
             cx,
-            validate,
+            NameValidator::Single(Rc::new(validate)),
+            NameDialogCommit::WithToken(Rc::new(on_commit)),
+            Rc::new(on_cancel),
+        )
+    }
+
+    /// Create dialog for a file copied from a template, prefilled with the
+    /// template's name and titled for a file rather than a folder.
+    pub fn new_create_from_template(
+        parent: PathBuf,
+        template_name: OsString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        validate: impl Fn(&Path) -> Result<(), OperationFailure> + 'static,
+        on_commit: impl Fn(NameDialogToken, PathBuf, &mut Window, &mut App) + 'static,
+        on_cancel: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        Self::build(
+            NameDialogState::Single {
+                rename: InlineRenameState::new_create_named(parent, template_name),
+                resolved: false,
+            },
+            SharedString::new_static("New file"),
+            "Name",
+            "File name",
+            None,
+            window,
+            cx,
+            NameValidator::Single(Rc::new(validate)),
             NameDialogCommit::WithToken(Rc::new(on_commit)),
             Rc::new(on_cancel),
         )
@@ -685,34 +1144,65 @@ impl NameDialog {
     }
 
     pub fn snapshot(&self, cx: &App) -> InlineRenameState {
-        self.state.read(cx).rename.clone()
+        match &*self.state.read(cx) {
+            NameDialogState::Single { rename, .. } => rename.clone(),
+            NameDialogState::Batch { .. } => InlineRenameState::default(),
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build(
-        rename: InlineRenameState,
+        mode: NameDialogState,
+        title: SharedString,
+        label: &'static str,
+        placeholder: &'static str,
+        helper: Option<&'static str>,
         window: &mut Window,
         cx: &mut Context<Self>,
-        validate: impl Fn(&Path) -> Result<(), OperationFailure> + 'static,
+        validate: NameValidator,
         commit: NameDialogCommit,
         on_cancel: NameCancel,
     ) -> Self {
         let token = NameDialogToken::next();
-        let initial_text = rename.value.clone();
-        let state = cx.new(|_| NameDialogState {
-            rename,
-            resolved: false,
+        let (initial_text, initial_selection) = match &mode {
+            NameDialogState::Single { rename, .. } => {
+                (rename.value.clone(), rename.initial_selection())
+            }
+            NameDialogState::Batch { rename, .. } => (
+                rename.pattern.clone(),
+                Some(0..rename.pattern.len()),
+            ),
+        };
+        let state = cx.new(|_| mode);
+        let input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx)
+                .default_value(initial_text)
+                .placeholder(placeholder);
+            if let Some(range) = initial_selection {
+                input.set_selected_range(range, cx);
+            }
+            input
         });
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(initial_text));
+        let subscription = cx.subscribe(&input, {
+            let state = state.clone();
+            move |_: &mut Self, input, event: &InputEvent, cx| {
+                if !matches!(event, InputEvent::Change) {
+                    return;
+                }
+                let typed = input.read(cx).value().to_string();
+                state.update(cx, |current, cx| {
+                    if let NameDialogState::Batch { rename, resolved } = current {
+                        *resolved = false;
+                        rename.set_pattern(typed);
+                        cx.notify();
+                    }
+                });
+                cx.notify();
+            }
+        });
         let focus_handle = cx.focus_handle();
         let initial_focus = Rc::new(Cell::new(true));
         let pending: Rc<Cell<Option<NameDialogToken>>> = Rc::new(Cell::new(None));
-        let validate: Validator = Rc::new(validate);
-
-        let title: &'static str = if state.read(&*cx).rename.create {
-            "New folder"
-        } else {
-            "Rename"
-        };
 
         let confirm = idempotent_handler(Rc::new(Cell::new(false)), {
             let state = state.clone();
@@ -724,19 +1214,36 @@ impl NameDialog {
             Rc::new(move |window: &mut Window, cx: &mut App| -> bool {
                 let typed = input.read(cx).value().to_string();
                 let outcome = state.update(cx, |current, cx| {
-                    if current.resolved {
+                    if current.resolved() {
                         return NameConfirmOutcome::Invalid;
                     }
-                    current.rename.set_value(typed);
-                    match current.rename.confirm() {
-                        Ok(RenameCommit::Unchanged(_)) => NameConfirmOutcome::Cancel,
-                        Ok(
-                            RenameCommit::Create(path) | RenameCommit::Replacement { to: path, .. },
-                        ) => NameConfirmOutcome::Validate(path),
-                        Err(reason) => {
-                            current.rename.fail(reason);
-                            cx.notify();
-                            NameConfirmOutcome::Invalid
+                    match current {
+                        NameDialogState::Single { rename, .. } => {
+                            rename.set_value(typed);
+                            match rename.confirm() {
+                                Some(RenameCommit::Unchanged(_)) => NameConfirmOutcome::Cancel,
+                                Some(
+                                    RenameCommit::Create(path)
+                                    | RenameCommit::Replacement { to: path, .. },
+                                ) => NameConfirmOutcome::ValidatePath(path),
+                                None => {
+                                    cx.notify();
+                                    NameConfirmOutcome::Invalid
+                                }
+                            }
+                        }
+                        NameDialogState::Batch { rename, .. } => {
+                            rename.set_pattern(typed);
+                            match rename.commit() {
+                                Some(BatchRenameCommit::Unchanged) => NameConfirmOutcome::Cancel,
+                                Some(BatchRenameCommit::Replacements(replacements)) => {
+                                    NameConfirmOutcome::ValidateBatch(replacements)
+                                }
+                                None => {
+                                    cx.notify();
+                                    NameConfirmOutcome::Invalid
+                                }
+                            }
                         }
                     }
                 });
@@ -751,9 +1258,9 @@ impl NameDialog {
                         });
                         true
                     }
-                    NameConfirmOutcome::Validate(path) => match validate(&path) {
+                    NameConfirmOutcome::ValidatePath(path) => match validate.validate_path(&path) {
                         Ok(()) => {
-                            state.update(cx, |current, _| current.resolved = true);
+                            state.update(cx, |current, _| current.set_resolved());
                             pending.set(Some(token));
                             let handle = window.window_handle();
                             let commit = commit.clone();
@@ -764,19 +1271,47 @@ impl NameDialog {
                                 }
                                 pending.set(None);
                                 let _ = handle.update(app, |_, window, app| {
-                                    commit.invoke(token, path, window, app);
+                                    commit.invoke_path(token, path, window, app);
                                 });
                             });
                             true
                         }
                         Err(failure) => {
                             state.update(cx, |current, cx| {
-                                current.rename.fail(failure.reason);
+                                current.fail(failure.reason);
                                 cx.notify();
                             });
                             false
                         }
                     },
+                    NameConfirmOutcome::ValidateBatch(replacements) => {
+                        match validate.validate_batch(&replacements) {
+                            Ok(()) => {
+                                state.update(cx, |current, _| current.set_resolved());
+                                pending.set(Some(token));
+                                let handle = window.window_handle();
+                                let commit = commit.clone();
+                                let pending = pending.clone();
+                                cx.defer(move |app| {
+                                    if pending.get() != Some(token) {
+                                        return;
+                                    }
+                                    pending.set(None);
+                                    let _ = handle.update(app, |_, window, app| {
+                                        commit.invoke_batch(token, replacements, window, app);
+                                    });
+                                });
+                                true
+                            }
+                            Err(failure) => {
+                                state.update(cx, |current, cx| {
+                                    current.fail(failure.reason);
+                                    cx.notify();
+                                });
+                                false
+                            }
+                        }
+                    }
                     NameConfirmOutcome::Invalid => false,
                 }
             })
@@ -788,13 +1323,13 @@ impl NameDialog {
             let pending = pending.clone();
             Rc::new(move |window: &mut Window, cx: &mut App| -> bool {
                 pending.set(None);
-                if state.read(cx).resolved {
+                if state.read(cx).resolved() {
                     // A commit is already queued; clearing `pending` above makes
                     // its deferred callback a no-op without a second cancel.
                     return false;
                 }
                 state.update(cx, |current, cx| {
-                    current.rename.cancel();
+                    current.cancel();
                     cx.notify();
                 });
                 let handle = window.window_handle();
@@ -834,50 +1369,145 @@ impl NameDialog {
             if initial_focus.replace(false) {
                 input.focus_handle(cx).focus(window, cx);
             }
-            let error = state_for_render.read(cx).rename.error.clone();
+            let tokens = cx.theme().semantic_tokens();
+            let (error, batch_view) = {
+                let current = state_for_render.read(cx);
+                let error = current.error();
+                let batch_view = match &*current {
+                    NameDialogState::Batch { rename, .. } => Some((
+                        rename.preview.clone(),
+                        rename.more_label.clone(),
+                    )),
+                    NameDialogState::Single { .. } => None,
+                };
+                (error, batch_view)
+            };
             let confirm_click = confirm_click.clone();
             let cancel_click = cancel_click.clone();
-            dialog
-                .keyboard(false)
-                .overlay_closable(false)
-                .title(title)
-                .child(
-                    div()
-                        .id(("name-dialog-content", token.as_u64()))
-                        .track_focus(&focus_handle)
-                        .key_context(DIALOG_CONTEXT)
-                        .on_action(action_listener(on_confirm.clone()))
-                        .on_action(action_listener(on_cancel_action.clone()))
-                        .child(Input::new(&input))
-                        .when_some(error, |this, error| {
-                            this.child(div().text_color(cx.theme().danger).child(error))
-                        })
-                        .focus_trap(("name-dialog-focus", token.as_u64()), &focus_handle),
-                )
-                .footer(
-                    div()
-                        .id(("name-dialog-footer", token.as_u64()))
-                        .key_context(DIALOG_CONTEXT)
-                        .on_action(action_listener(on_confirm.clone()))
-                        .on_action(action_listener(on_cancel_action.clone()))
-                        .child(
-                            DialogFooter::new()
-                                .child(
-                                    Button::new("name-dialog-ok")
-                                        .label("OK")
-                                        .with_variant(ButtonVariant::Primary)
-                                        .on_click(click_listener(confirm_click)),
+            dialog_surface(
+                dialog
+                    .keyboard(false)
+                    .overlay_closable(false)
+                    .title(dialog_title(title.clone(), cx))
+                    .child(
+                        div()
+                            .id(("name-dialog-content", token.as_u64()))
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(tokens.spacing.sm)
+                            .track_focus(&focus_handle)
+                            .key_context(DIALOG_CONTEXT)
+                            .on_action(action_listener(on_confirm.clone()))
+                            .on_action(action_listener(on_cancel_action.clone()))
+                            .child(
+                                div()
+                                    .text_size(tokens.typography.xs.size)
+                                    .text_color(tokens.colors.muted_foreground)
+                                    .child(label),
+                            )
+                            .child(Input::new(&input).w_full())
+                            .when_some(helper, |this, helper| {
+                                this.child(
+                                    div()
+                                        .text_size(tokens.typography.xs.size)
+                                        .text_color(tokens.colors.muted_foreground)
+                                        .child(helper),
                                 )
-                                .child(
-                                    Button::new("name-dialog-cancel")
-                                        .label("Cancel")
-                                        .on_click(click_listener(cancel_click)),
-                                ),
-                        ),
-                )
+                            })
+                            .when_some(batch_view, |this, (rows, more_label)| {
+                                this.child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(tokens.spacing.xs)
+                                        .rounded(tokens.radius.md)
+                                        .bg(tokens.colors.muted)
+                                        .px(tokens.spacing.md)
+                                        .py(tokens.spacing.sm)
+                                        .text_size(tokens.typography.sm.size)
+                                        .children(rows.iter().map(|row| {
+                                            div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .flex()
+                                                .items_center()
+                                                .gap(tokens.spacing.sm)
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .flex_1()
+                                                        .overflow_hidden()
+                                                        .text_ellipsis()
+                                                        .text_color(if row.changed {
+                                                            tokens.colors.foreground
+                                                        } else {
+                                                            tokens.colors.muted_foreground
+                                                        })
+                                                        .child(row.from.clone()),
+                                                )
+                                                .child("→")
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .flex_1()
+                                                        .overflow_hidden()
+                                                        .text_ellipsis()
+                                                        .text_color(if row.changed {
+                                                            tokens.colors.foreground
+                                                        } else {
+                                                            tokens.colors.muted_foreground
+                                                        })
+                                                        .child(row.to.clone()),
+                                                )
+                                        }))
+                                        .when_some(more_label, |this, label| {
+                                            this.child(
+                                                div()
+                                                    .text_color(tokens.colors.muted_foreground)
+                                                    .child(label),
+                                            )
+                                        }),
+                                )
+                            })
+                            .when_some(error, |this, error| {
+                                this.child(error_alert(
+                                    ("name-dialog-error", token.as_u64()),
+                                    error,
+                                ))
+                            })
+                            .focus_trap(("name-dialog-focus", token.as_u64()), &focus_handle),
+                    )
+                    .footer(
+                        div()
+                            .id(("name-dialog-footer", token.as_u64()))
+                            .key_context(DIALOG_CONTEXT)
+                            .on_action(action_listener(on_confirm.clone()))
+                            .on_action(action_listener(on_cancel_action.clone()))
+                            .child(
+                                DialogFooter::new()
+                                    .child(
+                                        dialog_text("name-dialog-cancel", "Cancel", cx)
+                                            .on_click(click_listener(cancel_click)),
+                                    )
+                                    .child(
+                                        filled_button("name-dialog-ok", "OK", cx)
+                                            .on_click(click_listener(confirm_click)),
+                                    ),
+                            ),
+                    ),
+                cx,
+            )
         });
 
-        Self { state, token }
+        Self {
+            state,
+            token,
+            _subscription: Some(subscription),
+        }
     }
 }
 

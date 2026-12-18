@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use gpui::App;
 use gpui::Context;
+use gpui::EventEmitter;
 use gpui::SharedString;
 use gpui::Task;
 use gpui::WeakEntity;
@@ -23,6 +24,13 @@ use super::write_default_user_keymap;
 /// No polling is involved: a GPUI task waits on the notify channel, sleeps once
 /// after the first event, then reloads from whatever the burst queued.
 pub const RELOAD_DEBOUNCE: Duration = Duration::from_millis(20);
+
+/// Emitted when a reload installed different bindings, so hosts that render
+/// shortcut labels can rebuild them without polling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeymapEvent {
+    Changed,
+}
 
 fn defaults_safely() -> Keymap {
     catch_unwind(AssertUnwindSafe(Keymap::defaults)).unwrap_or_default()
@@ -70,6 +78,8 @@ pub struct KeymapService {
     reload_generation: u64,
     this: WeakEntity<Self>,
 }
+
+impl EventEmitter<KeymapEvent> for KeymapService {}
 
 impl KeymapService {
     pub fn new(path: PathBuf, cx: &mut Context<Self>) -> Self {
@@ -248,7 +258,7 @@ impl KeymapService {
 
     /// Install a parsed keymap. Returns true only when bindings or status
     /// changed, so callers refresh windows for accepted hot reloads alone.
-    fn install_loaded(&mut self, next: Keymap, cx: &mut App) -> bool {
+    fn install_loaded(&mut self, next: Keymap, cx: &mut Context<Self>) -> bool {
         if next == self.keymap {
             return self.last_error.take().is_some();
         }
@@ -270,6 +280,7 @@ impl KeymapService {
         cx.bind_keys(next_bindings);
         self.keymap = next;
         self.last_error = None;
+        cx.emit(KeymapEvent::Changed);
         true
     }
 
@@ -375,7 +386,7 @@ mod tests {
         let keymap = load_safely(&directory.path().join("absent.toml")).unwrap();
         assert_eq!(keymap, Keymap::defaults());
         assert_eq!(
-            shortcut_label_safely(&keymap, "copy", KeymapContext::Global),
+            shortcut_label_safely(&keymap, "copy", KeymapContext::List),
             Some("Ctrl+C".into())
         );
     }
@@ -411,7 +422,7 @@ mod tests {
         let keymap = Keymap::defaults();
         for name in ["copy", "COPY", "stoa::Copy", "STOA::COPY"] {
             assert_eq!(
-                shortcut_label_safely(&keymap, name, KeymapContext::Global),
+                shortcut_label_safely(&keymap, name, KeymapContext::List),
                 Some("Ctrl+C".into()),
                 "unexpected label for {name}"
             );

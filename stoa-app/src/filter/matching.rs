@@ -138,8 +138,11 @@ mod tests {
             name: OsString::from(name),
             path: PathBuf::from(name),
             kind: EntryKind::File,
+            link_target: None,
             size: 0,
             modified: 0,
+            created: 0,
+            accessed: 0,
         }
     }
 
@@ -150,8 +153,11 @@ mod tests {
             path: PathBuf::from(name.clone()),
             name,
             kind: EntryKind::File,
+            link_target: None,
             size: 0,
             modified: 0,
+            created: 0,
+            accessed: 0,
         }
     }
 

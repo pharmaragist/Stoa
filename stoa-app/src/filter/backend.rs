@@ -89,8 +89,11 @@ mod tests {
             name: OsString::from(name),
             path: PathBuf::from("/home").join(name),
             kind,
+            link_target: None,
             size: 0,
             modified: 0,
+            created: 0,
+            accessed: 0,
         }
     }
 
@@ -100,8 +103,11 @@ mod tests {
             name: OsString::from(name),
             path: root.join(name),
             kind,
+            link_target: None,
             size: 0,
             modified: 0,
+            created: 0,
+            accessed: 0,
         }
     }
 

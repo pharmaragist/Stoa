@@ -1,4 +1,11 @@
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryState<T> {
+    pub back: Vec<T>,
+    pub current: T,
+    pub forward: Vec<T>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct History<T> {
     back: Vec<T>,
     current: T,
@@ -11,6 +18,22 @@ impl<T: Clone + PartialEq> History<T> {
             back: Vec::new(),
             current,
             forward: Vec::new(),
+        }
+    }
+
+    pub fn state(&self) -> HistoryState<T> {
+        HistoryState {
+            back: self.back.clone(),
+            current: self.current.clone(),
+            forward: self.forward.clone(),
+        }
+    }
+
+    pub fn restore(state: HistoryState<T>) -> Self {
+        Self {
+            back: state.back,
+            current: state.current,
+            forward: state.forward,
         }
     }
 
@@ -201,6 +224,22 @@ mod tests {
         assert_eq!(history.forward_len(), 0);
         assert!(!history.forward());
         assert_eq!(history.current(), "/c");
+    }
+
+    #[test]
+    fn snapshot_round_trips_both_stacks_and_current() {
+        let mut history = History::new("/a".to_string());
+        history.go("/b".into());
+        history.go("/c".into());
+        assert!(history.back());
+        let state = history.state();
+        assert_eq!(state.current, "/b");
+        assert_eq!(state.back, vec!["/a".to_string()]);
+        assert_eq!(state.forward, vec!["/c".to_string()]);
+        let restored = History::restore(state);
+        assert_eq!(restored.current(), "/b");
+        assert!(restored.can_go_back());
+        assert!(restored.can_go_forward());
     }
 
     #[test]

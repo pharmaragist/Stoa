@@ -24,7 +24,7 @@ use crate::actions;
 // Public keymap surface: `Keymap` and `KeymapContext` are defined below;
 // `KeymapService` (plus its reload interval) is re-exported from `service`.
 // These are the types consumed by `chrome::context_menu` and `main`.
-pub use service::{KeymapService, RELOAD_DEBOUNCE};
+pub use service::{KeymapEvent, KeymapService, RELOAD_DEBOUNCE};
 
 pub const DEFAULT_KEYMAP: &str = include_str!("defaults.toml");
 pub const UNBIND_ACTION: &str = "stoa::Unbind";

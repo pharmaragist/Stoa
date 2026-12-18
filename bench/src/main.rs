@@ -108,7 +108,7 @@ fn main() -> ExitCode {
         }
         Parsed::Error(error) => {
             let mut report = Report::new(0, 0);
-            report.error = Some(error);
+            report.error = Some(error.to_string());
             println!("{}", report.to_json());
             eprint!("{}", report.to_human());
             return ExitCode::FAILURE;
@@ -175,7 +175,7 @@ fn run(config: &Config) -> Report {
     let fixtures = match Fixtures::generate() {
         Ok(fixtures) => fixtures,
         Err(error) => {
-            report.error = Some(error);
+            report.error = Some(error.to_string());
             return report;
         }
     };
@@ -190,7 +190,7 @@ fn run(config: &Config) -> Report {
     ) {
         Ok(timing) => timing,
         Err(error) => {
-            report.error = Some(error);
+            report.error = Some(error.to_string());
             return report;
         }
     };
@@ -208,7 +208,7 @@ fn run(config: &Config) -> Report {
     ) {
         Ok(timing) => timing,
         Err(error) => {
-            report.error = Some(error);
+            report.error = Some(error.to_string());
             return report;
         }
     };
@@ -222,7 +222,7 @@ fn run(config: &Config) -> Report {
     {
         Ok(entries) => entries,
         Err(error) => {
-            report.error = Some(error);
+            report.error = Some(error.to_string());
             return report;
         }
     };
@@ -230,7 +230,7 @@ fn run(config: &Config) -> Report {
     let filter = match measure::measure_filter(&entries, query, config.runs, config.warmup) {
         Ok(timing) => timing,
         Err(error) => {
-            report.error = Some(error);
+            report.error = Some(error.to_string());
             return report;
         }
     };
@@ -244,7 +244,7 @@ fn run(config: &Config) -> Report {
         match measure::measure_keypress(&backend, &fixtures.dir_100k, config.runs, config.warmup) {
             Ok(timing) => timing,
             Err(error) => {
-                report.error = Some(error);
+                report.error = Some(error.to_string());
                 return report;
             }
         };

@@ -1,0 +1,6 @@
+# Vendored third-party framework sources (GPUI) — not Stoa code
+vendor/
+target/
+**/target/
+graphify-out/
+Cargo.lock

@@ -550,6 +550,7 @@ fn create_directory_step(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn copy_entry(
     from: &Path,
     to: &Path,

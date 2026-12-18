@@ -4,6 +4,8 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::time::Instant;
 
+use anyhow::{Result, anyhow, bail};
+
 use stoa_core::api::{Backend, CoreResult, Entry, EntryKind, ListOptions, SortDirection, SortKey};
 use stoa_core::listing;
 use stoa_core::local::LocalBackend;
@@ -50,12 +52,12 @@ fn percentile(sorted: &[f64], percent: usize) -> f64 {
     sorted[index]
 }
 
-fn time_runs<F>(runs: usize, warmup: usize, mut action: F) -> Result<Timing, String>
+fn time_runs<F>(runs: usize, warmup: usize, mut action: F) -> Result<Timing>
 where
-    F: FnMut() -> Result<(usize, usize), String>,
+    F: FnMut() -> Result<(usize, usize)>,
 {
     if runs == 0 {
-        return Err("runs must be greater than zero".into());
+        bail!("runs must be greater than zero");
     }
     for _ in 0..warmup {
         action()?;
@@ -71,15 +73,15 @@ where
     Ok(Timing::new(&mut samples, runs, observed, total))
 }
 
-fn catch_core<T>(label: &str, action: impl FnOnce() -> CoreResult<T>) -> Result<T, String> {
+fn catch_core<T>(label: &str, action: impl FnOnce() -> CoreResult<T>) -> Result<T> {
     let previous_hook = panic::take_hook();
     panic::set_hook(Box::new(|_| {}));
     let outcome = panic::catch_unwind(AssertUnwindSafe(action));
     panic::set_hook(previous_hook);
     match outcome {
         Ok(Ok(value)) => Ok(value),
-        Ok(Err(error)) => Err(format!("core {label} failed: {error}")),
-        Err(payload) => Err(format!(
+        Ok(Err(error)) => Err(anyhow!("core {label} failed: {error}")),
+        Err(payload) => Err(anyhow!(
             "core {label} panicked: {}",
             panic_message(payload.as_ref())
         )),
@@ -90,7 +92,7 @@ pub fn list_entries(
     backend: &LocalBackend,
     path: &Path,
     options: &ListOptions,
-) -> Result<Vec<Entry>, String> {
+) -> Result<Vec<Entry>> {
     let label = format!("listing for {}", path.display());
     catch_core(&label, || backend.list(path, options))
 }
@@ -105,12 +107,7 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
     "unknown panic".to_owned()
 }
 
-pub fn measure_open(
-    path: &Path,
-    first_rows: usize,
-    runs: usize,
-    warmup: usize,
-) -> Result<Timing, String> {
+pub fn measure_open(path: &Path, first_rows: usize, runs: usize, warmup: usize) -> Result<Timing> {
     let options = ListOptions::default();
     let label = format!("windowed listing for {}", path.display());
     time_runs(runs, warmup, || {
@@ -118,10 +115,10 @@ pub fn measure_open(
             listing::list_window(path, &options, 0, first_rows)
         })?;
         if window.len() < first_rows {
-            return Err(format!(
+            bail!(
                 "expected at least {first_rows} windowed rows, got {}",
                 window.len()
-            ));
+            );
         }
         Ok((window.len(), first_rows))
     })
@@ -146,7 +143,7 @@ pub fn measure_filter(
     query: &str,
     runs: usize,
     warmup: usize,
-) -> Result<Timing, String> {
+) -> Result<Timing> {
     let total = entries.len();
     time_runs(runs, warmup, || {
         Ok((filter_entries(entries, query).len(), total))
@@ -169,6 +166,8 @@ fn compare_entries(
         SortKey::Name => left.name.cmp(&right.name),
         SortKey::Size => left.size.cmp(&right.size),
         SortKey::Modified => left.modified.cmp(&right.modified),
+        SortKey::Created => left.created.cmp(&right.created),
+        SortKey::Accessed => left.accessed.cmp(&right.accessed),
         SortKey::Kind => left.kind.cmp(&right.kind),
     };
     let key_order = match direction {
@@ -231,12 +230,12 @@ pub fn measure_keypress(
     path: &Path,
     runs: usize,
     warmup: usize,
-) -> Result<Timing, String> {
+) -> Result<Timing> {
     let options = ListOptions::default();
     let entries = list_entries(backend, path, &options)?;
     let total = entries.len();
     if total == 0 {
-        return Err(format!("no entries in {}", path.display()));
+        bail!("no entries in {}", path.display());
     }
     let mut simulator = KeySimulator::new(entries, &options, VIEW_ROWS);
     for _ in 0..warmup {

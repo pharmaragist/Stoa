@@ -2,7 +2,7 @@ mod component;
 mod tokens;
 mod watch;
 
-pub use component::resolve_fonts;
+pub use component::{apply_kde_font, resolve_fonts};
 pub use tokens::{
     Color, ColorRoles, EasingKind, Elevation, ElevationTokens, MotionTokens, Rem, ShapeTokens,
     SpacingTokens, TextStyle, ThemeMetrics, TokenSet, TokenSets, TypeScale, parse_token_overrides,

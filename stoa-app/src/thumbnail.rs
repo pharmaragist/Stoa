@@ -23,7 +23,8 @@ const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const PNG_IEND: &[u8; 12] = b"\x00\x00\x00\x00IEND\xae\x42\x60\x82";
 
 pub fn supports_mime(mime: &str) -> bool {
-    mime.starts_with("image/")
+    mime == "inode/directory"
+        || mime.starts_with("image/")
         || mime.starts_with("video/")
         || mime.starts_with("audio/")
         || mime == "application/pdf"
@@ -112,6 +113,11 @@ impl ThumbnailCache {
             Some(ThumbnailStatus::Ready(path)) => Some(Resource::Path(path.clone())),
             _ => None,
         }
+    }
+
+    /// Whether a thumbnail is already queued, running or resolved.
+    pub fn contains(&self, key: &ThumbnailKey) -> bool {
+        self.pending.contains(key) || self.statuses.contains_key(key)
     }
 
     pub fn len(&self) -> usize {
@@ -330,6 +336,15 @@ fn mark_failed(fail_dir: &Path, key: &ThumbnailKey, uri: &str, mtime: i64) {
 }
 
 fn generate(source: &Path, mime: &str, output: &Path, size: u32) -> io::Result<()> {
+    if mime == "inode/directory" {
+        let preview = folder_preview(source).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "folder contains no previewable image",
+            )
+        })?;
+        return ffmpeg_frame(&preview, output, size, false, false);
+    }
     if mime.starts_with("image/") {
         return ffmpeg_frame(source, output, size, false, false);
     }
@@ -346,6 +361,30 @@ fn generate(source: &Path, mime: &str, output: &Path, size: u32) -> io::Result<(
         io::ErrorKind::Unsupported,
         "no local thumbnail generator for this mime type",
     ))
+}
+
+/// Representative image for a folder's preview emblem: the name-sorted first
+/// image directly inside the folder, the same simple rule Dolphin-style
+/// previews use. The scan is bounded and runs on the thumbnail worker, never
+/// the UI.
+fn folder_preview(directory: &Path) -> Option<PathBuf> {
+    const MAX_SCAN: usize = 128;
+    let mut candidates: Vec<PathBuf> = fs::read_dir(directory)
+        .ok()?
+        .take(MAX_SCAN)
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            !path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with('.'))
+                && path.is_file()
+        })
+        .collect();
+    candidates.sort();
+    candidates
+        .into_iter()
+        .find(|path| crate::display::mime_from_name(path).is_some_and(|m| m.starts_with("image/")))
 }
 
 fn ffmpeg_frame(

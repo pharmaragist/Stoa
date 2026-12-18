@@ -1,0 +1,644 @@
+{
+  ".opencode/plugins/stoa-monitor/index.ts": {
+    "mtime": 1795781168.2391713,
+    "seen": 1796394049.3765197,
+    "ast_hash": "2d6c8e6ffac14a3db2f874743e3fb338",
+    "semantic_hash": "2d6c8e6ffac14a3db2f874743e3fb338"
+  },
+  "Cargo.toml": {
+    "mtime": 1797173898.471216,
+    "seen": 1797263085.850722,
+    "ast_hash": "74889c137ba1817f8783896f98b5f97c",
+    "semantic_hash": "74889c137ba1817f8783896f98b5f97c"
+  },
+  "bench/Cargo.toml": {
+    "mtime": 1796986474.9093966,
+    "seen": 1797263085.8507257,
+    "ast_hash": "2fd82666a98fc5fb5be8133dd1593d44",
+    "semantic_hash": "2fd82666a98fc5fb5be8133dd1593d44"
+  },
+  "bench/src/fixtures.rs": {
+    "mtime": 1796394062.5861592,
+    "seen": 1797263085.8507278,
+    "ast_hash": "5f92087004331bee42a04d12669fcd31",
+    "semantic_hash": "5f92087004331bee42a04d12669fcd31"
+  },
+  "bench/src/main.rs": {
+    "mtime": 1796394050.415419,
+    "seen": 1797263085.8507292,
+    "ast_hash": "100d1078425d9e1ccfcf9e0646e4dc7f",
+    "semantic_hash": "100d1078425d9e1ccfcf9e0646e4dc7f"
+  },
+  "bench/src/measure.rs": {
+    "mtime": 1796813520.2067719,
+    "seen": 1797263085.8507307,
+    "ast_hash": "f08ddd94eab7aa02cd14410356cfc5a9",
+    "semantic_hash": "f08ddd94eab7aa02cd14410356cfc5a9"
+  },
+  "bench/src/report.rs": {
+    "mtime": 1796226707.4332519,
+    "seen": 1796394049.3765426,
+    "ast_hash": "f5c433f6e2c0ea677bba321a4970cd5a",
+    "semantic_hash": "f5c433f6e2c0ea677bba321a4970cd5a"
+  },
+  "fixtures/generate.sh": {
+    "mtime": 1795767036.9510438,
+    "seen": 1796394049.3765442,
+    "ast_hash": "8ae0a5bf5e1e3663d277d6e6db390636",
+    "semantic_hash": "8ae0a5bf5e1e3663d277d6e6db390636"
+  },
+  "scripts/stoa-visual-monitor.sh": {
+    "mtime": 1795780050.4856207,
+    "seen": 1796394049.3765461,
+    "ast_hash": "be7862943e1ca51bea7a5e84901d176c",
+    "semantic_hash": "be7862943e1ca51bea7a5e84901d176c"
+  },
+  "stoa-app/Cargo.toml": {
+    "mtime": 1796895876.531112,
+    "seen": 1797263085.8507376,
+    "ast_hash": "b5d8ee46343167bd1f36f4819f76222b",
+    "semantic_hash": "b5d8ee46343167bd1f36f4819f76222b"
+  },
+  "stoa-app/src/actions/mod.rs": {
+    "mtime": 1797040493.6990583,
+    "seen": 1797263085.850739,
+    "ast_hash": "a032f892399778f5e7d38b1b2d1ccd37",
+    "semantic_hash": "a032f892399778f5e7d38b1b2d1ccd37"
+  },
+  "stoa-app/src/chrome/context_menu.rs": {
+    "mtime": 1797041053.3586495,
+    "seen": 1797263085.850742,
+    "ast_hash": "c63301c54af158e9368b8e76f74cf037",
+    "semantic_hash": "c63301c54af158e9368b8e76f74cf037"
+  },
+  "stoa-app/src/chrome/mod.rs": {
+    "mtime": 1796988650.7733536,
+    "seen": 1797263085.8507447,
+    "ast_hash": "ba8aed79573ca69714edc94c6f1e2604",
+    "semantic_hash": "ba8aed79573ca69714edc94c6f1e2604"
+  },
+  "stoa-app/src/chrome/status.rs": {
+    "mtime": 1796393521.9707134,
+    "seen": 1796394049.3765557,
+    "ast_hash": "8b1266bb801f4b1c6fb969f6b6ecce4c",
+    "semantic_hash": "8b1266bb801f4b1c6fb969f6b6ecce4c"
+  },
+  "stoa-app/src/clipboard/mod.rs": {
+    "mtime": 1796300490.2014663,
+    "seen": 1796394049.3765578,
+    "ast_hash": "c93f39d26d8bde9ba9d46cc0fe937007",
+    "semantic_hash": "c93f39d26d8bde9ba9d46cc0fe937007"
+  },
+  "stoa-app/src/dialogs/actions.rs": {
+    "mtime": 1796300490.2014663,
+    "seen": 1796394049.3765597,
+    "ast_hash": "c2ffcf9a70d1ecb4e5a0aa21e91b9692",
+    "semantic_hash": "c2ffcf9a70d1ecb4e5a0aa21e91b9692"
+  },
+  "stoa-app/src/dialogs/cancel.rs": {
+    "mtime": 1796226707.438252,
+    "seen": 1796394049.3765614,
+    "ast_hash": "642f23d3ece1a740cbb806ca96cf3825",
+    "semantic_hash": "642f23d3ece1a740cbb806ca96cf3825"
+  },
+  "stoa-app/src/dialogs/mod.rs": {
+    "mtime": 1796226707.439252,
+    "seen": 1796394049.3765633,
+    "ast_hash": "c3c018af61eeae918fb289e61ece9fa2",
+    "semantic_hash": "c3c018af61eeae918fb289e61ece9fa2"
+  },
+  "stoa-app/src/dialogs/operations.rs": {
+    "mtime": 1796226707.439252,
+    "seen": 1796394049.376565,
+    "ast_hash": "1018435323b01b1bd2d206ab9816ec02",
+    "semantic_hash": "1018435323b01b1bd2d206ab9816ec02"
+  },
+  "stoa-app/src/dialogs/state.rs": {
+    "mtime": 1796814124.2190557,
+    "seen": 1797263085.8507547,
+    "ast_hash": "78408f4ea3f3db69eb45bfb2185b3f60",
+    "semantic_hash": "78408f4ea3f3db69eb45bfb2185b3f60"
+  },
+  "stoa-app/src/dialogs/tests.rs": {
+    "mtime": 1796640487.3074052,
+    "seen": 1797263085.8507562,
+    "ast_hash": "0b568ae264ddd45fc4283e98c343514f",
+    "semantic_hash": "0b568ae264ddd45fc4283e98c343514f"
+  },
+  "stoa-app/src/dialogs/views.rs": {
+    "mtime": 1796988650.850354,
+    "seen": 1797263085.8507574,
+    "ast_hash": "d21d0724b437d71210fa14d0b96bfe78",
+    "semantic_hash": "d21d0724b437d71210fa14d0b96bfe78"
+  },
+  "stoa-app/src/display.rs": {
+    "mtime": 1796814782.5802531,
+    "seen": 1797263085.8507586,
+    "ast_hash": "648f7e3cbbaa9a681d383ace96cbb866",
+    "semantic_hash": "648f7e3cbbaa9a681d383ace96cbb866"
+  },
+  "stoa-app/src/dnd/mod.rs": {
+    "mtime": 1796226707.442252,
+    "seen": 1796394049.3765745,
+    "ast_hash": "f08f79b1514b73413c1a8d8e7a5e88fc",
+    "semantic_hash": "f08f79b1514b73413c1a8d8e7a5e88fc"
+  },
+  "stoa-app/src/dnd/model.rs": {
+    "mtime": 1796640487.3105452,
+    "seen": 1797263085.8507614,
+    "ast_hash": "28d648ebb6f9ac573269dcfbe3abcff3",
+    "semantic_hash": "28d648ebb6f9ac573269dcfbe3abcff3"
+  },
+  "stoa-app/src/dnd/view.rs": {
+    "mtime": 1797173979.4324853,
+    "seen": 1797263085.8507626,
+    "ast_hash": "7c054686bd2214392762a3c35e004e3d",
+    "semantic_hash": "7c054686bd2214392762a3c35e004e3d"
+  },
+  "stoa-app/src/filter/backend.rs": {
+    "mtime": 1796640487.3042092,
+    "seen": 1797263085.8507638,
+    "ast_hash": "1cf48482ee9cee3ed0d90092ba17fe8a",
+    "semantic_hash": "1cf48482ee9cee3ed0d90092ba17fe8a"
+  },
+  "stoa-app/src/filter/controller.rs": {
+    "mtime": 1796640487.2945478,
+    "seen": 1797263085.8507648,
+    "ast_hash": "6247325ace7ccbf754622f6f79ffe0d6",
+    "semantic_hash": "6247325ace7ccbf754622f6f79ffe0d6"
+  },
+  "stoa-app/src/filter/debounce.rs": {
+    "mtime": 1796226707.445252,
+    "seen": 1796394049.3765833,
+    "ast_hash": "9c3e46338dc06e56599c6c6b53b5fe54",
+    "semantic_hash": "9c3e46338dc06e56599c6c6b53b5fe54"
+  },
+  "stoa-app/src/filter/matching.rs": {
+    "mtime": 1796640487.2913344,
+    "seen": 1797263085.8507679,
+    "ast_hash": "61c77b2999a3dbad03784e8c27823173",
+    "semantic_hash": "61c77b2999a3dbad03784e8c27823173"
+  },
+  "stoa-app/src/filter/mod.rs": {
+    "mtime": 1796226707.4462519,
+    "seen": 1796394049.3765872,
+    "ast_hash": "dfe925e9e19e4aee0a109501c4d3150e",
+    "semantic_hash": "dfe925e9e19e4aee0a109501c4d3150e"
+  },
+  "stoa-app/src/filter/ordering.rs": {
+    "mtime": 1796640493.5315614,
+    "seen": 1797263085.8507707,
+    "ast_hash": "b594ee3fcc7f630cbf437fd34387bb72",
+    "semantic_hash": "b594ee3fcc7f630cbf437fd34387bb72"
+  },
+  "stoa-app/src/filter/view.rs": {
+    "mtime": 1797175036.7005408,
+    "seen": 1797263085.850772,
+    "ast_hash": "f9e4b6144afd2896d938ccfbc538f3bb",
+    "semantic_hash": "f9e4b6144afd2896d938ccfbc538f3bb"
+  },
+  "stoa-app/src/keymap/mod.rs": {
+    "mtime": 1796226707.449252,
+    "seen": 1796394049.3765926,
+    "ast_hash": "ca116b764863b2d21228a24d0343afb9",
+    "semantic_hash": "ca116b764863b2d21228a24d0343afb9"
+  },
+  "stoa-app/src/keymap/service.rs": {
+    "mtime": 1796226707.449252,
+    "seen": 1796394049.3765948,
+    "ast_hash": "05026e04d07710a5406d70eea3585d49",
+    "semantic_hash": "05026e04d07710a5406d70eea3585d49"
+  },
+  "stoa-app/src/keymap/tests.rs": {
+    "mtime": 1797175182.629085,
+    "seen": 1797263085.8507774,
+    "ast_hash": "5349e27a54ab08937cf26cb1c8023692",
+    "semantic_hash": "5349e27a54ab08937cf26cb1c8023692"
+  },
+  "stoa-app/src/lib.rs": {
+    "mtime": 1797040911.1382935,
+    "seen": 1797263085.8507786,
+    "ast_hash": "a1bdcf39e01bd57e60498a27b762adbf",
+    "semantic_hash": "a1bdcf39e01bd57e60498a27b762adbf"
+  },
+  "stoa-app/src/list/display.rs": {
+    "mtime": 1797041378.0938845,
+    "seen": 1797263085.85078,
+    "ast_hash": "2beb5514015ba80d48becde3f0edf70f",
+    "semantic_hash": "2beb5514015ba80d48becde3f0edf70f"
+  },
+  "stoa-app/src/list/mod.rs": {
+    "mtime": 1797039667.014814,
+    "seen": 1797263085.850781,
+    "ast_hash": "ce6a5b35eb3bc078e9e26bd369f8647a",
+    "semantic_hash": "ce6a5b35eb3bc078e9e26bd369f8647a"
+  },
+  "stoa-app/src/list/selection.rs": {
+    "mtime": 1796813643.6700225,
+    "seen": 1797263085.8507822,
+    "ast_hash": "a655259356e3450e70591b09194033b1",
+    "semantic_hash": "a655259356e3450e70591b09194033b1"
+  },
+  "stoa-app/src/list/view.rs": {
+    "mtime": 1797174986.0753503,
+    "seen": 1797263085.8507845,
+    "ast_hash": "28d4527b7fda949376422f47bcf8ef5d",
+    "semantic_hash": "28d4527b7fda949376422f47bcf8ef5d"
+  },
+  "stoa-app/src/main.rs": {
+    "mtime": 1797174483.402276,
+    "seen": 1797263085.8507855,
+    "ast_hash": "34875d54724a5c29cf185542a8118a9b",
+    "semantic_hash": "34875d54724a5c29cf185542a8118a9b"
+  },
+  "stoa-app/src/nav/breadcrumb.rs": {
+    "mtime": 1796226707.454252,
+    "seen": 1796394049.3766093,
+    "ast_hash": "acd45630fdb99beda7a3227a364eb67b",
+    "semantic_hash": "acd45630fdb99beda7a3227a364eb67b"
+  },
+  "stoa-app/src/nav/history.rs": {
+    "mtime": 1796226707.454252,
+    "seen": 1796394049.3766122,
+    "ast_hash": "94cf52e4c2a7ddba44d13fe909d54e6c",
+    "semantic_hash": "94cf52e4c2a7ddba44d13fe909d54e6c"
+  },
+  "stoa-app/src/nav/location.rs": {
+    "mtime": 1796226707.455252,
+    "seen": 1796394049.3766139,
+    "ast_hash": "7059c08a410b389df88d0685562138b1",
+    "semantic_hash": "7059c08a410b389df88d0685562138b1"
+  },
+  "stoa-app/src/nav/mod.rs": {
+    "mtime": 1796226707.455252,
+    "seen": 1796394049.3766158,
+    "ast_hash": "8eb00ecbb6f1ba8a49f9d670dc2c2a22",
+    "semantic_hash": "8eb00ecbb6f1ba8a49f9d670dc2c2a22"
+  },
+  "stoa-app/src/nav/state.rs": {
+    "mtime": 1796226707.455252,
+    "seen": 1796394049.3766174,
+    "ast_hash": "93f5d4c61cf4a15e6040ad64096e568f",
+    "semantic_hash": "93f5d4c61cf4a15e6040ad64096e568f"
+  },
+  "stoa-app/src/nav/suggestion.rs": {
+    "mtime": 1796226707.4562519,
+    "seen": 1796394049.3766196,
+    "ast_hash": "0dc9895f252482bb50330923cccfb43a",
+    "semantic_hash": "0dc9895f252482bb50330923cccfb43a"
+  },
+  "stoa-app/src/nav/view.rs": {
+    "mtime": 1796393584.0826876,
+    "seen": 1796394049.3766212,
+    "ast_hash": "57bb09ef19c024650ff60da5f9c3094d",
+    "semantic_hash": "57bb09ef19c024650ff60da5f9c3094d"
+  },
+  "stoa-app/src/platform.rs": {
+    "mtime": 1797040857.3166294,
+    "seen": 1797263085.850799,
+    "ast_hash": "94f610e9afd8d3bc43c6085160ed61de",
+    "semantic_hash": "94f610e9afd8d3bc43c6085160ed61de"
+  },
+  "stoa-app/src/profile.rs": {
+    "mtime": 1796393188.8192008,
+    "seen": 1796394049.376625,
+    "ast_hash": "d86f1e29c361492751894d18855ac4c9",
+    "semantic_hash": "d86f1e29c361492751894d18855ac4c9"
+  },
+  "stoa-app/src/properties.rs": {
+    "mtime": 1796988651.0043545,
+    "seen": 1797263085.850802,
+    "ast_hash": "602b0eb11ff0c4391a40058cd7b345f9",
+    "semantic_hash": "602b0eb11ff0c4391a40058cd7b345f9"
+  },
+  "stoa-app/src/settings.rs": {
+    "mtime": 1796988640.7313218,
+    "seen": 1797263085.8508031,
+    "ast_hash": "fef0075184d21806d95164b53dde8a81",
+    "semantic_hash": "fef0075184d21806d95164b53dde8a81"
+  },
+  "stoa-app/src/sidebar/mod.rs": {
+    "mtime": 1796300490.2084663,
+    "seen": 1796394049.3766305,
+    "ast_hash": "53d19e9cd2f8aec4578ccdbacbc8ae4b",
+    "semantic_hash": "53d19e9cd2f8aec4578ccdbacbc8ae4b"
+  },
+  "stoa-app/src/sidebar/model.rs": {
+    "mtime": 1797174943.0401623,
+    "seen": 1797263085.8508058,
+    "ast_hash": "cb0dbb022443be2fa8e82d7b6705a866",
+    "semantic_hash": "cb0dbb022443be2fa8e82d7b6705a866"
+  },
+  "stoa-app/src/sidebar/view.rs": {
+    "mtime": 1797174766.0143883,
+    "seen": 1797263085.850807,
+    "ast_hash": "5bf3b74ee6a90cc9a28111c2225d1d33",
+    "semantic_hash": "5bf3b74ee6a90cc9a28111c2225d1d33"
+  },
+  "stoa-app/src/system_icons.rs": {
+    "mtime": 1797174785.5454738,
+    "seen": 1797263085.8508081,
+    "ast_hash": "af36ad3ae835028ccf4d8f8824b59008",
+    "semantic_hash": "af36ad3ae835028ccf4d8f8824b59008"
+  },
+  "stoa-app/src/theme/component.rs": {
+    "mtime": 1797172979.3221083,
+    "seen": 1797263085.8508105,
+    "ast_hash": "fde1b6277a9f9b21bcd8ece09e6d3eb2",
+    "semantic_hash": "fde1b6277a9f9b21bcd8ece09e6d3eb2"
+  },
+  "stoa-app/src/theme/mod.rs": {
+    "mtime": 1797040676.1170642,
+    "seen": 1797263085.850812,
+    "ast_hash": "53263ab92014522833b8994e30d9ba59",
+    "semantic_hash": "53263ab92014522833b8994e30d9ba59"
+  },
+  "stoa-app/src/theme/tests.rs": {
+    "mtime": 1796988476.1308012,
+    "seen": 1797263085.850813,
+    "ast_hash": "67c9c824f5b26a3fa5b61d72c7013a3d",
+    "semantic_hash": "67c9c824f5b26a3fa5b61d72c7013a3d"
+  },
+  "stoa-app/src/theme/tokens.rs": {
+    "mtime": 1796988472.6617904,
+    "seen": 1797263085.850814,
+    "ast_hash": "35666c944a7c524149fd2f33d706e264",
+    "semantic_hash": "35666c944a7c524149fd2f33d706e264"
+  },
+  "stoa-app/src/theme/watch.rs": {
+    "mtime": 1796226707.463252,
+    "seen": 1796394049.376645,
+    "ast_hash": "3bbc861eefe768c9a2cc0ccdd4a304ea",
+    "semantic_hash": "3bbc861eefe768c9a2cc0ccdd4a304ea"
+  },
+  "stoa-app/src/thumbnail.rs": {
+    "mtime": 1797174896.1849575,
+    "seen": 1797263085.850817,
+    "ast_hash": "c14efd67f7735b80937598b418cde2b1",
+    "semantic_hash": "c14efd67f7735b80937598b418cde2b1"
+  },
+  "stoa-app/src/workspace/dialogs.rs": {
+    "mtime": 1797040911.3652942,
+    "seen": 1797263085.8508184,
+    "ast_hash": "89cd5f8a96d07788fee43296fc8d8dc9",
+    "semantic_hash": "89cd5f8a96d07788fee43296fc8d8dc9"
+  },
+  "stoa-app/src/workspace/events.rs": {
+    "mtime": 1797175043.5715666,
+    "seen": 1797263085.8508196,
+    "ast_hash": "57df7b27deef5916b5f69f3657757b83",
+    "semantic_hash": "57df7b27deef5916b5f69f3657757b83"
+  },
+  "stoa-app/src/workspace/mod.rs": {
+    "mtime": 1797175064.0566428,
+    "seen": 1797263085.8508205,
+    "ast_hash": "07c93a2b6888647a2f1e175fbff0f5a3",
+    "semantic_hash": "07c93a2b6888647a2f1e175fbff0f5a3"
+  },
+  "stoa-app/src/workspace/operations.rs": {
+    "mtime": 1796985862.9839203,
+    "seen": 1797263085.850822,
+    "ast_hash": "c0baea4754e3f804fd124edcd4db9395",
+    "semantic_hash": "c0baea4754e3f804fd124edcd4db9395"
+  },
+  "stoa-app/src/workspace/render.rs": {
+    "mtime": 1797172954.2175858,
+    "seen": 1797263085.8508232,
+    "ast_hash": "fb66ddd22860cd22e5edb3cb0da8aec3",
+    "semantic_hash": "fb66ddd22860cd22e5edb3cb0da8aec3"
+  },
+  "stoa-app/src/workspace/watch.rs": {
+    "mtime": 1796262055.3469303,
+    "seen": 1796394049.376658,
+    "ast_hash": "1011359db4bed6456a9548c8d3097300",
+    "semantic_hash": "1011359db4bed6456a9548c8d3097300"
+  },
+  "stoa-core/Cargo.toml": {
+    "mtime": 1796393275.3306043,
+    "seen": 1796394049.3766596,
+    "ast_hash": "6530d6034ee2a0dd6778cf39603f9e21",
+    "semantic_hash": "6530d6034ee2a0dd6778cf39603f9e21"
+  },
+  "stoa-core/src/api.rs": {
+    "mtime": 1796640454.2964756,
+    "seen": 1797263085.8508272,
+    "ast_hash": "262a1e733af55eda202d2cac5a8afde9",
+    "semantic_hash": "262a1e733af55eda202d2cac5a8afde9"
+  },
+  "stoa-core/src/error.rs": {
+    "mtime": 1795763499.90256,
+    "seen": 1796394049.3766634,
+    "ast_hash": "06bf62fa279e8c12fb6a0c9d8e0098ff",
+    "semantic_hash": "06bf62fa279e8c12fb6a0c9d8e0098ff"
+  },
+  "stoa-core/src/fake.rs": {
+    "mtime": 1796813643.6700225,
+    "seen": 1797263085.85083,
+    "ast_hash": "cc05778e5b3e93dc2c4354bb6fbb50db",
+    "semantic_hash": "cc05778e5b3e93dc2c4354bb6fbb50db"
+  },
+  "stoa-core/src/lib.rs": {
+    "mtime": 1796300490.2114663,
+    "seen": 1796394049.376667,
+    "ast_hash": "02ecbe961c939c6af467f790dddbc729",
+    "semantic_hash": "02ecbe961c939c6af467f790dddbc729"
+  },
+  "stoa-core/src/listing/mod.rs": {
+    "mtime": 1796640473.245517,
+    "seen": 1797263085.850833,
+    "ast_hash": "4711dd117fe9e4d800923b343eb58293",
+    "semantic_hash": "4711dd117fe9e4d800923b343eb58293"
+  },
+  "stoa-core/src/local.rs": {
+    "mtime": 1796226707.467252,
+    "seen": 1796394049.3766708,
+    "ast_hash": "e77820843227a0f006304b89cd9ceecd",
+    "semantic_hash": "e77820843227a0f006304b89cd9ceecd"
+  },
+  "stoa-core/src/ops/copy_move.rs": {
+    "mtime": 1796393631.2570982,
+    "seen": 1796394049.3766725,
+    "ast_hash": "93ec36a8e2d40d422f587cd12ea79c0f",
+    "semantic_hash": "93ec36a8e2d40d422f587cd12ea79c0f"
+  },
+  "stoa-core/src/ops/fs_basic.rs": {
+    "mtime": 1796300490.2124662,
+    "seen": 1796394049.3766747,
+    "ast_hash": "6d9548201b904fc1eb01805b05b9dcd5",
+    "semantic_hash": "6d9548201b904fc1eb01805b05b9dcd5"
+  },
+  "stoa-core/src/ops/mod.rs": {
+    "mtime": 1796300490.2124662,
+    "seen": 1796394049.3766763,
+    "ast_hash": "c65ab413feca852936a98ac1269784f6",
+    "semantic_hash": "c65ab413feca852936a98ac1269784f6"
+  },
+  "stoa-core/src/plan/mod.rs": {
+    "mtime": 1796226707.470252,
+    "seen": 1796394049.3766782,
+    "ast_hash": "546898bf1040dbcf6611adb9d5aa0038",
+    "semantic_hash": "546898bf1040dbcf6611adb9d5aa0038"
+  },
+  "stoa-core/src/undo.rs": {
+    "mtime": 1796226707.470252,
+    "seen": 1796394049.3766801,
+    "ast_hash": "047496112d7e74be3646fe0b19929760",
+    "semantic_hash": "047496112d7e74be3646fe0b19929760"
+  },
+  "stoa-core/src/watch/mod.rs": {
+    "mtime": 1796226707.471252,
+    "seen": 1796394049.376682,
+    "ast_hash": "25909bd64c8c492cd02d1f024c96585d",
+    "semantic_hash": "25909bd64c8c492cd02d1f024c96585d"
+  },
+  "stoa-core/tests/cancellation.rs": {
+    "mtime": 1795767036.9510438,
+    "seen": 1796394049.376684,
+    "ast_hash": "34d31fb7af9a070caccebcd47220d8a5",
+    "semantic_hash": "34d31fb7af9a070caccebcd47220d8a5"
+  },
+  "stoa-core/tests/common/mod.rs": {
+    "mtime": 1795769909.1119173,
+    "seen": 1796394049.3766859,
+    "ast_hash": "1b11c585d414f8b62708042d6f252aa7",
+    "semantic_hash": "1b11c585d414f8b62708042d6f252aa7"
+  },
+  "stoa-core/tests/conflicts.rs": {
+    "mtime": 1795767036.952236,
+    "seen": 1796394049.3766875,
+    "ast_hash": "c0d77d600a122ba36dfa18a33373722e",
+    "semantic_hash": "c0d77d600a122ba36dfa18a33373722e"
+  },
+  "stoa-core/tests/cross_device.rs": {
+    "mtime": 1795767036.952236,
+    "seen": 1796394049.3766894,
+    "ast_hash": "1d43b287aea62b952c334ab768d51593",
+    "semantic_hash": "1d43b287aea62b952c334ab768d51593"
+  },
+  "stoa-core/tests/listing.rs": {
+    "mtime": 1796813520.2067719,
+    "seen": 1797263085.8508503,
+    "ast_hash": "dd6fe72bd253f2455c4dc77fab0145e9",
+    "semantic_hash": "dd6fe72bd253f2455c4dc77fab0145e9"
+  },
+  "stoa-core/tests/non_utf8.rs": {
+    "mtime": 1795767292.7724543,
+    "seen": 1796394049.3766944,
+    "ast_hash": "b391b3670e296c75125429c9d09aba4c",
+    "semantic_hash": "b391b3670e296c75125429c9d09aba4c"
+  },
+  "stoa-core/tests/permissions.rs": {
+    "mtime": 1795767036.952236,
+    "seen": 1796394049.3766963,
+    "ast_hash": "5cc4adb2d0065ccf2c57db04bd5bc592",
+    "semantic_hash": "5cc4adb2d0065ccf2c57db04bd5bc592"
+  },
+  "stoa-core/tests/symlinks.rs": {
+    "mtime": 1795769940.6129663,
+    "seen": 1796394049.376698,
+    "ast_hash": "d1e61375d9b97975dce956883023ecdc",
+    "semantic_hash": "d1e61375d9b97975dce956883023ecdc"
+  },
+  "stoa-core/tests/undo.rs": {
+    "mtime": 1795767036.9530437,
+    "seen": 1796394049.3767,
+    "ast_hash": "b76d6c009f715919b95c9681b766e1c3",
+    "semantic_hash": "b76d6c009f715919b95c9681b766e1c3"
+  },
+  "stoa-core/tests/watch.rs": {
+    "mtime": 1796393742.4206295,
+    "seen": 1796394049.376702,
+    "ast_hash": "c2a4964b620bf8117c419d4579490617",
+    "semantic_hash": "c2a4964b620bf8117c419d4579490617"
+  },
+  "AGENTS.md": {
+    "mtime": 1797040338.6618702,
+    "seen": 1797263085.8508582,
+    "ast_hash": "d606f9cbf8e8c68b101efb0f9f2f24ff",
+    "semantic_hash": "d606f9cbf8e8c68b101efb0f9f2f24ff"
+  },
+  "DECISIONS.md": {
+    "mtime": 1796986508.6254303,
+    "seen": 1797263085.8508594,
+    "ast_hash": "0e9be8c51b373514e38e1dc14428cc82",
+    "semantic_hash": "0e9be8c51b373514e38e1dc14428cc82"
+  },
+  "SCOPE.md": {
+    "mtime": 1796300490.1984663,
+    "seen": 1796394049.3767128,
+    "ast_hash": "d47623239c24e19f723db2ee943b7509",
+    "semantic_hash": "d47623239c24e19f723db2ee943b7509"
+  },
+  "docs/GPUI_PRACTICE.md": {
+    "mtime": 1797040338.6621058,
+    "seen": 1797263085.8508608,
+    "ast_hash": "a9babf033afc5423ad3b11650d273407",
+    "semantic_hash": "a9babf033afc5423ad3b11650d273407"
+  },
+  "docs/STYLE.md": {
+    "mtime": 1796262090.4949565,
+    "seen": 1796394049.3767166,
+    "ast_hash": "f885ec2bee3f6984df1901cfe6a928e5",
+    "semantic_hash": "f885ec2bee3f6984df1901cfe6a928e5"
+  },
+  "assets/icons/logo.svg": {
+    "mtime": 1796226707.432851,
+    "seen": 1796394049.3767183,
+    "ast_hash": "b2fcddec28f9196ebad1e3a0b1ee53f1",
+    "semantic_hash": "b2fcddec28f9196ebad1e3a0b1ee53f1"
+  },
+  "assets/icons/logo_bg.svg": {
+    "mtime": 1796226707.4332242,
+    "seen": 1796394049.3767202,
+    "ast_hash": "490eaa58177dd847dcf25e72a985ad1d",
+    "semantic_hash": "490eaa58177dd847dcf25e72a985ad1d"
+  },
+  "stoa-app/src/app_picker.rs": {
+    "mtime": 1797041168.4513779,
+    "seen": 1797263085.8507404,
+    "ast_hash": "7a125a2dbf56113760db82c06d4df198",
+    "semantic_hash": "7a125a2dbf56113760db82c06d4df198"
+  },
+  "stoa-app/src/chrome/dialog.rs": {
+    "mtime": 1796988719.6405716,
+    "seen": 1797263085.8507433,
+    "ast_hash": "caba96e8d5784f5e758da93e3c5c55a9",
+    "semantic_hash": "caba96e8d5784f5e758da93e3c5c55a9"
+  },
+  "stoa-app/src/kde.rs": {
+    "mtime": 1797040911.1202936,
+    "seen": 1797263085.8507733,
+    "ast_hash": "08dee5a88ffd28be6dd0e3fa8ab51865",
+    "semantic_hash": "08dee5a88ffd28be6dd0e3fa8ab51865"
+  },
+  "stoa-app/src/list/sort_memory.rs": {
+    "mtime": 1797039669.4528067,
+    "seen": 1797263085.8507833,
+    "ast_hash": "3f350afecdfd9c390604bfa1accbf977",
+    "semantic_hash": "3f350afecdfd9c390604bfa1accbf977"
+  },
+  "stoa-app/src/open_with.rs": {
+    "mtime": 1797041085.65521,
+    "seen": 1797263085.8507965,
+    "ast_hash": "4d85d74938a8584a5f1fa1cb9b4ea8b6",
+    "semantic_hash": "4d85d74938a8584a5f1fa1cb9b4ea8b6"
+  },
+  "stoa-app/src/pathcode.rs": {
+    "mtime": 1797040911.231294,
+    "seen": 1797263085.850798,
+    "ast_hash": "f560a5c22068497b3a380c14f3926bfa",
+    "semantic_hash": "f560a5c22068497b3a380c14f3926bfa"
+  },
+  "stoa-app/src/templates.rs": {
+    "mtime": 1796813950.891634,
+    "seen": 1797263085.8508093,
+    "ast_hash": "f2fbdf679036e9726eca3f6e4438f1fb",
+    "semantic_hash": "f2fbdf679036e9726eca3f6e4438f1fb"
+  },
+  "docs/PICKER.md": {
+    "mtime": 1797040908.4152865,
+    "seen": 1797263085.850862,
+    "ast_hash": "4b07b29c8e2a007a0e2f9c02c0853c7e",
+    "semantic_hash": "4b07b29c8e2a007a0e2f9c02c0853c7e"
+  }
+}

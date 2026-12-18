@@ -1,8 +1,9 @@
 use std::{
     borrow::Cow,
     collections::HashMap,
+    ffi::{OsStr, OsString},
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         OnceLock, RwLock,
         atomic::{AtomicU64, Ordering},
@@ -10,8 +11,10 @@ use std::{
 };
 
 use freedesktop_icons::lookup;
-use gpui::{App, AssetSource, Hsla, ImageSource, Resource, Result, SharedString};
+use gpui::{App, AssetSource, Global, Hsla, ImageSource, Resource, Result, SharedString};
 use gpui_kit_assets::AllAssets;
+use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
+use tokio::sync::mpsc;
 
 use crate::theme::ColorRoles;
 
@@ -49,6 +52,8 @@ pub(crate) const SIDEBAR_USER_HOME_ICON: &str = "system-icons/symbolic/user-home
 pub(crate) const SIDEBAR_FRAME_ICON: &str = "system-icons/symbolic/user-desktop-symbolic";
 pub(crate) const SIDEBAR_FOLDER_DOCUMENTS_ICON: &str =
     "system-icons/symbolic/folder-documents-symbolic";
+pub(crate) const SIDEBAR_FOLDER_TEMPLATES_ICON: &str =
+    "system-icons/symbolic/folder-templates-symbolic";
 pub(crate) const SIDEBAR_FOLDER_DOWNLOAD_ICON: &str =
     "system-icons/symbolic/folder-download-symbolic";
 pub(crate) const SIDEBAR_FOLDER_MUSIC_ICON: &str = "system-icons/symbolic/folder-music-symbolic";
@@ -56,16 +61,18 @@ pub(crate) const SIDEBAR_GALLERY_ICON: &str = "system-icons/symbolic/folder-pict
 pub(crate) const SIDEBAR_FOLDER_VIDEOS_ICON: &str = "system-icons/symbolic/folder-videos-symbolic";
 pub(crate) const SIDEBAR_FOLDER_ICON: &str = "system-icons/symbolic/folder-symbolic";
 pub(crate) const SIDEBAR_HARD_DRIVE_ICON: &str = "system-icons/symbolic/drive-harddisk-symbolic";
-pub(crate) const SIDEBAR_STAR_ICON: &str = "system-icons/symbolic/starred-symbolic";
 pub(crate) const SIDEBAR_TRASH_ICON: &str = "system-icons/symbolic/user-trash-symbolic";
 pub(crate) const SIDEBAR_USB_DRIVE_ICON: &str =
     "system-icons/symbolic/drive-removable-media-symbolic";
 pub(crate) const SIDEBAR_NETWORK_DRIVE_ICON: &str = "system-icons/symbolic/folder-remote-symbolic";
 pub(crate) const SIDEBAR_EJECT_ICON: &str = "system-icons/symbolic/media-eject-symbolic";
+pub(crate) const SIDEBAR_KDE_DEVICE_ICON: &str = "system-icons/symbolic/smartphone-symbolic";
 
 static CACHE: OnceLock<RwLock<HashMap<String, Option<Vec<u8>>>>> = OnceLock::new();
+static HAS_ICON: OnceLock<RwLock<HashMap<String, bool>>> = OnceLock::new();
 static PALETTE: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
 static VERSIONED_PATHS: OnceLock<RwLock<HashMap<SharedString, SharedString>>> = OnceLock::new();
+static KDE_THEME: OnceLock<RwLock<Option<String>>> = OnceLock::new();
 static ICON_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 pub struct SystemIcons;
@@ -116,10 +123,31 @@ pub fn sync_theme(cx: &mut App, colors: &ColorRoles) {
         }
         *current = next;
     }
+    invalidate_icons(cx);
+}
 
+/// Published whenever icons must reload. Views that draw system icons observe
+/// it and repaint themselves, so a theme change never touches the whole window.
+pub struct IconTheme;
+
+impl Global for IconTheme {}
+
+/// Drop every processed SVG, resolved icon path, and decoded image so the next
+/// paint reads icons again with the current palette and theme, then publish the
+/// new generation to the icon-drawing views.
+fn invalidate_icons(cx: &mut App) {
     ICON_GENERATION.fetch_add(1, Ordering::Relaxed);
-    if let Some(versioned) = VERSIONED_PATHS.get() {
-        versioned.write().unwrap().clear();
+
+    if let Some(names) = HAS_ICON.get() {
+        names.write().unwrap().clear();
+    }
+
+    let versioned = {
+        let paths = VERSIONED_PATHS.get_or_init(|| RwLock::new(HashMap::new()));
+        std::mem::take(&mut *paths.write().unwrap())
+    };
+    for path in versioned.into_values() {
+        ImageSource::Resource(Resource::Embedded(path)).remove_asset(cx);
     }
 
     let cached = {
@@ -130,53 +158,101 @@ pub fn sync_theme(cx: &mut App, colors: &ColorRoles) {
         let path: SharedString = format!("{PREFIX}{spec}").into();
         ImageSource::Resource(Resource::Embedded(path)).remove_asset(cx);
     }
-}
 
-fn kdeglobals_content() -> Option<String> {
-    let config_dir = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|h| h.join(".config")))?;
-    fs::read_to_string(config_dir.join("kdeglobals")).ok()
+    cx.set_global(IconTheme);
 }
 
 fn kde_icon_theme() -> Option<String> {
-    let content = kdeglobals_content()?;
-    let mut in_icons = false;
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            in_icons = trimmed == "[Icons]";
-        } else if in_icons {
-            if let Some(theme) = trimmed.strip_prefix("Theme=") {
-                let theme = theme.trim();
-                if !theme.is_empty() {
-                    return Some(theme.to_owned());
-                }
-            }
-        }
-    }
-    None
+    crate::kde::value("Icons", "Theme")
 }
 
-fn active_themes() -> &'static [String] {
-    static THEMES: OnceLock<Vec<String>> = OnceLock::new();
-    THEMES.get_or_init(|| {
-        let mut themes = Vec::new();
-        if let Some(kde) = kde_icon_theme() {
-            themes.push(kde);
+fn stored_theme() -> Option<String> {
+    KDE_THEME
+        .get_or_init(|| RwLock::new(kde_icon_theme()))
+        .read()
+        .unwrap()
+        .clone()
+}
+
+/// Store a freshly read KDE theme and reload the icons when it changed.
+fn apply_icon_theme(cx: &mut App, theme: Option<String>) {
+    let state = KDE_THEME.get_or_init(|| RwLock::new(None));
+    {
+        let mut current = state.write().unwrap();
+        if *current == theme {
+            return;
         }
-        if let Some(gtk) = freedesktop_icons::default_theme_gtk() {
-            if !themes.contains(&gtk) {
-                themes.push(gtk);
+        *current = theme;
+    }
+    invalidate_icons(cx);
+}
+
+/// Watch the directory that holds `kdeglobals`. KDE rewrites the file in place
+/// or through a rename, so the parent directory is watched and events are
+/// filtered by file name. A changed `[Icons] Theme=` drops the icon caches and
+/// repaints only the views that draw icons.
+fn watch_icon_theme(cx: &mut App) {
+    let Some(path) = crate::kde::path() else {
+        return;
+    };
+    let Some(parent) = path.parent().map(Path::to_path_buf) else {
+        return;
+    };
+    let Some(target) = path.file_name().map(OsString::from) else {
+        return;
+    };
+
+    cx.spawn(async move |cx| {
+        let (tx, mut rx) = mpsc::unbounded_channel::<()>();
+        let _watcher = cx.background_executor().spawn(async move {
+            let watcher = RecommendedWatcher::new(
+                move |result: notify::Result<Event>| {
+                    if let Ok(event) = result
+                        && relevant(&event, &target)
+                    {
+                        let _ = tx.send(());
+                    }
+                },
+                Config::default().with_follow_symlinks(false),
+            );
+            let Ok(mut watcher) = watcher else {
+                return;
+            };
+            if watcher.watch(&parent, RecursiveMode::NonRecursive).is_err() {
+                return;
             }
+            std::future::pending::<()>().await;
+        });
+
+        while rx.recv().await.is_some() {
+            // KDE rewrites `kdeglobals` several times for one settings change
+            // (and again on unrelated saves). Coalesce the burst so the user
+            // sees one settled relayout instead of a series of font hiccups.
+            while rx.try_recv().is_ok() {}
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(120))
+                .await;
+            while rx.try_recv().is_ok() {}
+            let (theme, font) = cx
+                .background_executor()
+                .spawn(async { (kde_icon_theme(), crate::kde::font()) })
+                .await;
+            cx.update(|cx| {
+                apply_icon_theme(cx, theme);
+                crate::theme::apply_kde_font(cx, font);
+            });
         }
-        for fallback in ["breeze-dark", "breeze", "hicolor"] {
-            if !themes.iter().any(|t| t == fallback) {
-                themes.push(fallback.to_owned());
-            }
-        }
-        themes
     })
+    .detach();
+}
+
+fn relevant(event: &Event, target: &OsStr) -> bool {
+    !event.kind.is_access()
+        && (event.paths.is_empty()
+            || event
+                .paths
+                .iter()
+                .any(|path| path.file_name() == Some(target)))
 }
 
 fn process_svg(
@@ -193,30 +269,30 @@ fn process_svg(
 
     let mut svg_no_style = svg.clone();
 
-    if let (Some(style_start), Some(style_end)) = (svg.find("<style"), svg.find("</style>")) {
-        if let Some(tag_close) = svg[style_start..style_end].find('>') {
-            let css = &svg[style_start + tag_close + 1..style_end];
-            for rule in css.split('}') {
-                let Some((selector, body)) = rule.split_once('{') else {
+    if let (Some(style_start), Some(style_end)) = (svg.find("<style"), svg.find("</style>"))
+        && let Some(tag_close) = svg[style_start..style_end].find('>')
+    {
+        let css = &svg[style_start + tag_close + 1..style_end];
+        for rule in css.split('}') {
+            let Some((selector, body)) = rule.split_once('{') else {
+                continue;
+            };
+            for sel in selector.split(',') {
+                let Some(class_name) = sel.trim().strip_prefix('.') else {
                     continue;
                 };
-                for sel in selector.split(',') {
-                    let Some(class_name) = sel.trim().strip_prefix('.') else {
-                        continue;
-                    };
-                    for decl in body.split(';') {
-                        if let Some((prop, val)) = decl.split_once(':') {
-                            if prop.trim() == "color" {
-                                scheme_colors
-                                    .entry(class_name.trim().to_owned())
-                                    .or_insert_with(|| val.trim().to_owned());
-                            }
-                        }
+                for decl in body.split(';') {
+                    if let Some((prop, val)) = decl.split_once(':')
+                        && prop.trim() == "color"
+                    {
+                        scheme_colors
+                            .entry(class_name.trim().to_owned())
+                            .or_insert_with(|| val.trim().to_owned());
                     }
                 }
             }
-            svg_no_style = format!("{}{}", &svg[..style_start], &svg[style_end + 8..]);
         }
+        svg_no_style = format!("{}{}", &svg[..style_start], &svg[style_end + 8..]);
     }
 
     if symbolic {
@@ -234,20 +310,20 @@ fn process_svg(
         out.push_str(&svg_no_style[last..idx]);
 
         let rest = &svg_no_style[idx..];
-        if rest.starts_with("<!--") {
-            if let Some(end) = rest.find("-->") {
-                let end_idx = idx + end + 3;
-                out.push_str(&svg_no_style[idx..end_idx]);
-                last = end_idx;
-                while let Some(&(i, _)) = chars.peek() {
-                    if i < end_idx {
-                        chars.next();
-                    } else {
-                        break;
-                    }
+        if rest.starts_with("<!--")
+            && let Some(end) = rest.find("-->")
+        {
+            let end_idx = idx + end + 3;
+            out.push_str(&svg_no_style[idx..end_idx]);
+            last = end_idx;
+            while let Some(&(i, _)) = chars.peek() {
+                if i < end_idx {
+                    chars.next();
+                } else {
+                    break;
                 }
-                continue;
             }
+            continue;
         }
 
         let Some(gt_rel) = rest.find('>') else {
@@ -349,10 +425,9 @@ impl AssetSource for SystemIcons {
             Cow::Borrowed(name)
         };
         let base_name = name.strip_suffix("-symbolic").unwrap_or(name);
-        let mut resolved_path = None;
-        for theme in active_themes() {
+        let resolved_path = stored_theme().and_then(|theme| {
             let theme = theme.as_str();
-            let candidate = if symbolic_only {
+            if symbolic_only {
                 lookup(&symbolic_name)
                     .with_theme(theme)
                     .with_size(24)
@@ -371,12 +446,8 @@ impl AssetSource for SystemIcons {
                     .with_size(64)
                     .with_cache()
                     .find()
-            };
-            if candidate.is_some() {
-                resolved_path = candidate;
-                break;
             }
-        }
+        });
 
         let bytes = resolved_path.and_then(|p| {
             let is_svg = p.extension().and_then(|e| e.to_str()) == Some("svg");
@@ -404,10 +475,6 @@ impl AssetSource for SystemIcons {
     }
 }
 
-pub fn spawn_discovery() -> std::thread::JoinHandle<()> {
-    std::thread::spawn(|| {})
-}
-
 fn versioned_icon(path: &str) -> SharedString {
     let cache = VERSIONED_PATHS.get_or_init(|| RwLock::new(HashMap::new()));
     if let Some(versioned) = cache.read().unwrap().get(path) {
@@ -424,10 +491,37 @@ fn versioned_icon(path: &str) -> SharedString {
     versioned
 }
 
+/// Whether the active KDE theme actually ships `name`. File rows use this to
+/// pick a specific MIME icon only when it exists, instead of falling back to
+/// the generic outline asset. Called from row preparation, not render.
+pub fn has_icon(name: &str) -> bool {
+    // Unit tests assert the kind-based fallback and must not depend on which
+    // icon theme the developer's desktop happens to use.
+    if cfg!(test) {
+        return false;
+    }
+    let cache = HAS_ICON.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Some(found) = cache.read().unwrap().get(name) {
+        return *found;
+    }
+    let found = stored_theme().is_some_and(|theme| {
+        lookup(name)
+            .with_theme(theme.as_str())
+            .with_size(64)
+            .with_cache()
+            .find()
+            .is_some()
+    });
+    cache.write().unwrap().insert(name.to_owned(), found);
+    found
+}
+
 pub fn install(cx: &mut gpui::App) {
+    *KDE_THEME.get_or_init(|| RwLock::new(None)).write().unwrap() = kde_icon_theme();
     gpui_component::set_icon_resolver(cx, |path, _| {
         path.starts_with(PREFIX).then(|| versioned_icon(path))
     });
+    watch_icon_theme(cx);
 }
 
 pub fn icon_bytes(path: &str) -> Vec<u8> {
@@ -442,6 +536,17 @@ pub fn icon_bytes(path: &str) -> Vec<u8> {
 pub fn desktop_icon(path: &std::path::Path) -> Option<String> {
     let entry = freedesktop_desktop_entry::DesktopEntry::from_path(path, None::<&[&str]>).ok()?;
     entry.icon().map(str::to_owned)
+}
+
+/// Resolves a desktop-entry icon name to an image resource. Absolute icon
+/// paths are used as-is; theme names are looked up through the same KDE icon
+/// source as the file list.
+pub fn icon_resource(icon: &str) -> Resource {
+    if Path::new(icon).is_absolute() {
+        Resource::Path(std::sync::Arc::from(PathBuf::from(icon)))
+    } else {
+        Resource::Embedded(SharedString::from(format!("{PREFIX}full/{icon}")))
+    }
 }
 
 pub fn desktop_exec(path: &std::path::Path) -> Option<Vec<String>> {

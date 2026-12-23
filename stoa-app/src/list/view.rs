@@ -12,11 +12,13 @@ use gpui::{
     AnyElement, App, Bounds, ClickEvent, Div, ElementId, Entity, EventEmitter, FocusHandle,
     Focusable, ImageSource, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
     Overflow, Pixels, Point, Resource, ScrollDelta, ScrollEvent, ScrollStrategy, SharedString,
-    WeakEntity, Window, canvas, div, fill, img, point, px, size,
+    Subscription, TextAlign, WeakEntity, Window, canvas, div, fill, img, point, px, size,
 };
+use gpui_component::input::{Escape, Input, InputEvent, InputState};
 use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::{
-    ActiveTheme, SemanticThemeTokens, SpacingTokens, VirtualListScrollHandle, v_virtual_list,
+    SemanticThemeTokens, Sizable as _, Size, SpacingTokens, VirtualListScrollHandle,
+    v_virtual_list,
 };
 use stoa_core::api::{Backend, CoreResult, Entry, EntryKind, ListOptions, SortDirection, SortKey};
 
@@ -27,12 +29,13 @@ use crate::actions::{
 };
 use crate::display::{display_name, format_modified_compact, format_size, mime_essence};
 use crate::dnd::{DndController, DndItem, DndPayload, draggable_row, drop_target_viewport};
+use crate::dialogs::InlineRenameState;
 use crate::settings::{SettingsSnapshot, SettingsStore};
 use crate::thumbnail::{ThumbnailCache, ThumbnailInfo, ThumbnailKey, supports_mime};
 
 use super::display::{
-    DisplayOptions, EffectiveDisplayMode, ViewMode, grid_columns, grid_icon_path as tile_icon_path,
-    icon_path as row_icon_path,
+    DisplayOptions, EffectiveDisplayMode, ViewMode, grid_columns_for_width,
+    grid_icon_path as tile_icon_path, icon_path as row_icon_path,
 };
 use super::selection::{EntryKey, Selection, sort_entries};
 use super::sort_memory::SortMemory;
@@ -80,7 +83,7 @@ impl SelectionBand {
 #[derive(Clone)]
 struct PreparedRow {
     key: EntryKey,
-    path_key: SharedString,
+    row_id: SharedString,
     icon_resource: Resource,
     grid_icon_resource: Resource,
     name: SharedString,
@@ -124,7 +127,7 @@ impl RowFingerprint {
 #[derive(Clone)]
 struct CachedRow {
     fingerprint: RowFingerprint,
-    path_key: SharedString,
+    row_id: SharedString,
     icon_resource: Resource,
     grid_icon_resource: Resource,
     name: SharedString,
@@ -147,7 +150,7 @@ struct RowCache {
 const ROW_CACHE_LIMIT: usize = 200_000;
 
 impl RowCache {
-    fn prepare(&mut self, entries: &[Entry]) -> Vec<PreparedRow> {
+    fn prepare(&mut self, entries: &[Entry], row_key_prefix: &SharedString) -> Vec<PreparedRow> {
         let limit = ROW_CACHE_LIMIT.max(entries.len());
         if self.rows.len().saturating_add(entries.len()) > limit {
             let current: HashSet<EntryKey> = entries.iter().map(EntryKey::from_entry).collect();
@@ -167,7 +170,7 @@ impl RowCache {
                     .filter(|row| row.fingerprint == fingerprint)
                     .map(|row| PreparedRow {
                         key: key.clone(),
-                        path_key: row.path_key.clone(),
+                        row_id: row.row_id.clone(),
                         icon_resource: row.icon_resource.clone(),
                         grid_icon_resource: row.grid_icon_resource.clone(),
                         name: row.name.clone(),
@@ -216,9 +219,19 @@ impl RowCache {
                             Resource::Embedded(grid_icon_path),
                         )
                     };
+                let path_key = path_key(&entry.path);
+                let row_id = if row_key_prefix.as_ref().is_empty() {
+                    path_key.clone()
+                } else {
+                    SharedString::from(format!(
+                        "{}{}",
+                        row_key_prefix.as_ref(),
+                        path_key.as_ref()
+                    ))
+                };
                 let cached = CachedRow {
                     fingerprint,
-                    path_key: path_key(&entry.path),
+                    row_id,
                     icon_resource,
                     grid_icon_resource,
                     name: SharedString::from(display_name(&entry.name).into_owned()),
@@ -246,7 +259,7 @@ impl RowCache {
                 };
                 let prepared = PreparedRow {
                     key: key.clone(),
-                    path_key: cached.path_key.clone(),
+                    row_id: cached.row_id.clone(),
                     icon_resource: cached.icon_resource.clone(),
                     grid_icon_resource: cached.grid_icon_resource.clone(),
                     name: cached.name.clone(),
@@ -334,13 +347,29 @@ impl ListColumn {
 
 #[derive(Clone, Debug)]
 pub enum FileListEvent {
+    /// The list was clicked or focused; the owning pane becomes active.
+    Activated,
     SelectionChanged,
     OpenPath(PathBuf),
     ListingFailed(String),
+    ListingUpdated,
+    RenameCommitted {
+        from: PathBuf,
+        to: PathBuf,
+    },
+    InlineEditFinished,
     SettingsChanged(SettingsSnapshot),
 }
 
+struct InlineEdit {
+    state: InlineRenameState,
+    input: Entity<InputState>,
+    error: Option<SharedString>,
+    _subscription: Subscription,
+}
+
 pub struct FileList {
+    instance: usize,
     backend: Arc<dyn Backend>,
     dnd: Entity<DndController>,
     dnd_payload: DndPayload,
@@ -363,11 +392,18 @@ pub struct FileList {
     grid_columns: usize,
     sort_memory: Option<SortMemory>,
     selection: Selection,
+    inline_edit: Option<InlineEdit>,
     cut_paths: HashSet<PathBuf>,
     band: Option<SelectionBand>,
     error: Option<String>,
     generation: u64,
     menu: Option<ContextMenuBindings>,
+    row_key_prefix: SharedString,
+    entries_id: ElementId,
+    scrollbar_id: ElementId,
+    body_id: ElementId,
+    grid_band_id: SharedString,
+    sort_id: SharedString,
 }
 
 impl FileList {
@@ -377,12 +413,54 @@ impl FileList {
         dnd: Entity<DndController>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let thumbnails = cx.new(|_| ThumbnailCache::new());
+        Self::new_with_key(0, path, backend, dnd, cx)
+    }
+
+    /// Builds a list with instance-scoped element IDs. Key 0 keeps the original
+    /// IDs so single-pane callers and tests see no change.
+    pub fn new_with_key(
+        instance: usize,
+        path: PathBuf,
+        backend: Arc<dyn Backend>,
+        dnd: Entity<DndController>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with_shared_cache(instance, path, backend, dnd, cx.new(|_| ThumbnailCache::new()), cx)
+    }
+
+    pub fn new_with_shared_cache(
+        instance: usize,
+        path: PathBuf,
+        backend: Arc<dyn Backend>,
+        dnd: Entity<DndController>,
+        thumbnails: Entity<ThumbnailCache>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         cx.subscribe(&thumbnails, |_, _, _, cx| cx.notify())
             .detach();
         cx.observe_global::<crate::system_icons::IconTheme>(|_, cx| cx.notify())
             .detach();
+        let prefix = if instance == 0 {
+            SharedString::new_static("")
+        } else {
+            SharedString::from(format!("pane-{instance}-"))
+        };
+        let named = |name: &'static str| -> ElementId {
+            if instance == 0 {
+                ElementId::Name(SharedString::new_static(name))
+            } else {
+                ElementId::Name(SharedString::from(format!("{prefix}{name}")))
+            }
+        };
+        let named_key = |name: &'static str| -> SharedString {
+            if instance == 0 {
+                SharedString::new_static(name)
+            } else {
+                SharedString::from(format!("{prefix}{name}"))
+            }
+        };
         Self {
+            instance,
             backend,
             dnd,
             dnd_payload: DndPayload::default(),
@@ -400,17 +478,28 @@ impl FileList {
             thumbnail_info: HashMap::new(),
             prepared: Rc::new(Vec::new()),
             item_sizes: Rc::new(Vec::new()),
-            row_height: Self::row_height(&DisplayOptions::default(), cx),
+            row_height: Self::row_height(&DisplayOptions::default(), &crate::theme::semantic_tokens(cx)),
             content_width: Pixels::ZERO,
             grid_columns: 1,
             sort_memory: None,
             selection: Selection::default(),
+            inline_edit: None,
             cut_paths: HashSet::new(),
             band: None,
             error: None,
             generation: 0,
             menu: None,
+            row_key_prefix: prefix.clone(),
+            entries_id: named("list-entries"),
+            scrollbar_id: named("view-scrollbar"),
+            body_id: named("list-body"),
+            grid_band_id: named_key("grid-band"),
+            sort_id: named_key("sort"),
         }
+    }
+
+    pub fn instance(&self) -> usize {
+        self.instance
     }
 
     /// The workspace owns the keymap and open-with providers, so it hands the
@@ -439,14 +528,15 @@ impl FileList {
 
     /// The workspace owns the sidebar split, so it reports the exact width the
     /// list was given instead of letting the list infer it from a stale layout.
-    pub fn set_content_width(&mut self, width: Pixels, cx: &mut Context<Self>) {
+    /// Called while the slot is prepainted before the list child renders, so a
+    /// column change is picked up in the same frame. Returns whether grid
+    /// columns changed.
+    pub fn set_content_width(&mut self, width: Pixels, tokens: &SemanticThemeTokens) -> bool {
         if self.content_width == width {
-            return;
+            return false;
         }
         self.content_width = width;
-        if self.sync_grid_columns(cx) {
-            cx.notify();
-        }
+        self.sync_grid_columns(tokens)
     }
 
     pub fn path(&self) -> &Path {
@@ -496,10 +586,13 @@ impl FileList {
     }
 
     pub fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.inline_edit = None;
         self.path = path;
         if let Some(memory) = &self.sort_memory {
             memory.apply(&self.path, &mut self.options);
         }
+        self.thumbnail_info.clear();
+        self.thumbnails.update(cx, |cache, _| cache.clear_queue());
         self.load_all(cx);
     }
 
@@ -513,8 +606,9 @@ impl FileList {
         }
         let layout_changed = self.display.view_mode() != display.view_mode();
         self.display = display;
-        self.sync_row_height(cx);
-        self.sync_grid_columns(cx);
+        let tokens = crate::theme::semantic_tokens(cx);
+        self.sync_row_height(&tokens);
+        self.sync_grid_columns(&tokens);
         if layout_changed {
             self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
         }
@@ -745,7 +839,8 @@ impl FileList {
 
     fn begin_band(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
-        let tokens = cx.theme().semantic_tokens();
+        cx.emit(FileListEvent::Activated);
+        let tokens = crate::theme::semantic_tokens(cx);
         if self.item_at(event.position, &tokens).is_some() {
             return;
         }
@@ -773,7 +868,7 @@ impl FileList {
         band.dragging |= band.moved_past_threshold();
         self.band = Some(band);
         if band.dragging {
-            let tokens = cx.theme().semantic_tokens();
+            let tokens = crate::theme::semantic_tokens(cx);
             let indices = self.band_indices(band.rect(), &tokens);
             self.apply_band(&indices, band.additive, cx);
         }
@@ -904,6 +999,202 @@ impl FileList {
         }
     }
 
+    pub fn is_editing(&self) -> bool {
+        self.inline_edit.is_some()
+    }
+
+    /// Enters lightweight inline rename mode for the entry at `path`. The
+    /// name is selected so typing replaces it immediately, like a file
+    /// manager's F2 or Windows' new-folder flow.
+    pub fn begin_inline_rename_path(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.inline_edit.is_some() {
+            return;
+        }
+        let Some(index) = self.entries.iter().position(|entry| entry.path == path) else {
+            return;
+        };
+        let entry = self.entries[index].clone();
+        let is_dir = entry.is_dir();
+        let name = entry.name.to_string_lossy().into_owned();
+        let before = self.selection.mark();
+        self.selection
+            .move_to(self.entries.as_slice(), index, false);
+        if self.selection.mark() != before {
+            self.sync_dnd_payload();
+            cx.emit(FileListEvent::SelectionChanged);
+        }
+        self.scroll_to_focus();
+        let state = InlineRenameState::new_for_entry(entry.path.clone(), is_dir);
+        let initial_range = if is_dir {
+            0..name.len()
+        } else {
+            state.initial_selection().unwrap_or(0..name.len())
+        };
+        let centered = self.display.view_mode() == ViewMode::Grid;
+        let input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).default_value(name.clone());
+            if centered {
+                input.set_text_align(TextAlign::Center, cx);
+            }
+            input.set_selected_range(initial_range, cx);
+            input
+        });
+        let subscription = cx.subscribe(
+            &input,
+            |this: &mut Self, input, event: &InputEvent, cx| {
+                if this
+                    .inline_edit
+                    .as_ref()
+                    .is_none_or(|edit| edit.input.entity_id() != input.entity_id())
+                {
+                    return;
+                }
+                match event {
+                    InputEvent::PressEnter { .. } => this.commit_inline_edit(false, cx),
+                    InputEvent::Blur => this.commit_inline_edit(true, cx),
+                    InputEvent::Change => {
+                        if let Some(edit) = this.inline_edit.as_mut() {
+                            edit.error = None;
+                        }
+                        cx.notify();
+                    }
+                    InputEvent::Focus => {}
+                }
+            },
+        );
+        self.inline_edit = Some(InlineEdit {
+            state,
+            input: input.clone(),
+            error: None,
+            _subscription: subscription,
+        });
+        input.update(cx, |state, cx| state.focus(window, cx));
+        cx.notify();
+    }
+
+    fn commit_inline_edit(&mut self, from_blur: bool, cx: &mut Context<Self>) {
+        let Some(edit) = self.inline_edit.take() else {
+            return;
+        };
+        let value = edit.input.read(cx).value().to_string();
+        let mut state = edit.state;
+        state.set_value(value);
+        match state.confirm() {
+            Some(commit) => {
+                if commit.is_replacement() {
+                    cx.emit(FileListEvent::RenameCommitted {
+                        from: commit.source().to_path_buf(),
+                        to: commit.target().to_path_buf(),
+                    });
+                } else {
+                    cx.emit(FileListEvent::InlineEditFinished);
+                }
+                cx.notify();
+            }
+            None if from_blur => {
+                // Leaving the field with an invalid name cancels the edit
+                // instead of leaving a focused-less error editor behind.
+                cx.emit(FileListEvent::InlineEditFinished);
+                cx.notify();
+            }
+            None => {
+                let error = state.error.clone().map(SharedString::from);
+                let InlineEdit {
+                    input,
+                    _subscription,
+                    ..
+                } = edit;
+                self.inline_edit = Some(InlineEdit {
+                    state,
+                    input,
+                    error,
+                    _subscription,
+                });
+                cx.notify();
+            }
+        }
+    }
+
+    fn cancel_inline_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.inline_edit.take().is_some() {
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn render_inline_editor(
+        &self,
+        input: &Entity<InputState>,
+        error: Option<&SharedString>,
+        centered: bool,
+        tokens: &SemanticThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (height, text_size, align) = if centered {
+            (
+                tokens.typography.sm.line_height,
+                tokens.typography.sm.size,
+                TextAlign::Center,
+            )
+        } else {
+            (
+                tokens.typography.md.line_height,
+                tokens.typography.md.size,
+                TextAlign::Left,
+            )
+        };
+        div()
+            .id(("inline-rename-editor", self.instance))
+            .when(!centered, |el| el.flex_1())
+            .when(centered, |el| el.w_full())
+            .min_w_0()
+            .h(height)
+            .flex()
+            .items_center()
+            .rounded(tokens.radius.sm)
+            .bg(tokens.colors.background)
+            .px(tokens.spacing.xxs)
+            .when(error.is_some(), |el| {
+                el.border_b(tokens.spacing.hairline)
+                    .border_color(tokens.colors.destructive)
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .on_action(cx.listener(|this: &mut Self, _: &Escape, window, cx| {
+                this.cancel_inline_edit(window, cx);
+            }))
+            .child(
+                Input::new(input)
+                    .appearance(false)
+                    .bordered(false)
+                    .focus_bordered(false)
+                    .with_size(Size::Small)
+                    .px_0()
+                    .py_0()
+                    .h_full()
+                    .w_full()
+                    .text_size(text_size)
+                    .line_height(height)
+                    .text_align(align),
+            )
+            .into_any_element()
+    }
+
+    fn inline_edit_for(
+        &self,
+        path: &Path,
+    ) -> Option<(Entity<InputState>, Option<SharedString>)> {
+        self.inline_edit
+            .as_ref()
+            .filter(|edit| edit.state.original.as_path() == path)
+            .map(|edit| (edit.input.clone(), edit.error.clone()))
+    }
+
     fn begin_load(&mut self) -> u64 {
         self.generation = self.generation.wrapping_add(1);
         self.generation
@@ -943,11 +1234,12 @@ impl FileList {
         entries: Arc<Vec<Entry>>,
         row_height: Pixels,
         row_cache: &Arc<Mutex<RowCache>>,
+        row_key_prefix: &SharedString,
     ) -> PreparedListing {
         let prepared = row_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .prepare(&entries);
+            .prepare(&entries, row_key_prefix);
         let item_sizes = vec![size(Pixels::ZERO, row_height); entries.len()];
         let fingerprint = Self::listing_fingerprint(&entries);
         let index = entries
@@ -969,13 +1261,14 @@ impl FileList {
         options: &ListOptions,
         row_height: Pixels,
         row_cache: &Arc<Mutex<RowCache>>,
+        row_key_prefix: &SharedString,
     ) -> PreparedListing {
         sort_entries(&mut entries, options);
-        Self::listing_from_sorted(Arc::new(entries), row_height, row_cache)
+        Self::listing_from_sorted(Arc::new(entries), row_height, row_cache, row_key_prefix)
     }
 
     fn prepare_listing(&self, entries: Arc<Vec<Entry>>) -> PreparedListing {
-        Self::listing_from_sorted(entries, self.row_height, &self.row_cache)
+        Self::listing_from_sorted(entries, self.row_height, &self.row_cache, &self.row_key_prefix)
     }
 
     fn spawn_listing<F>(&mut self, cx: &mut Context<Self>, work: F)
@@ -988,13 +1281,18 @@ impl FileList {
         let guard_options = options.clone();
         let row_height = self.row_height;
         let row_cache = self.row_cache.clone();
+        let row_key_prefix = self.row_key_prefix.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let result: CoreResult<PreparedListing> = cx
                 .background_executor()
                 .spawn(async move {
                     let entries = work()?;
                     Ok(Self::build_listing(
-                        entries, &options, row_height, &row_cache,
+                        entries,
+                        &options,
+                        row_height,
+                        &row_cache,
+                        &row_key_prefix,
                     ))
                 })
                 .await;
@@ -1038,6 +1336,7 @@ impl FileList {
         self.sync_dnd_payload();
         self.error = None;
         cx.notify();
+        cx.emit(FileListEvent::ListingUpdated);
         true
     }
 
@@ -1084,11 +1383,10 @@ impl FileList {
         }
     }
 
-    fn row_height(display: &DisplayOptions, cx: &App) -> Pixels {
-        let tokens = cx.theme().semantic_tokens();
+    fn row_height(display: &DisplayOptions, tokens: &SemanticThemeTokens) -> Pixels {
         match display.view_mode() {
-            ViewMode::List => display.row_height(&tokens),
-            ViewMode::Grid => display.grid_row_height(&tokens),
+            ViewMode::List => display.row_height(tokens),
+            ViewMode::Grid => display.grid_row_height(tokens),
         }
     }
 
@@ -1104,8 +1402,8 @@ impl FileList {
         }
     }
 
-    fn sync_row_height(&mut self, cx: &App) {
-        let row_height = Self::row_height(&self.display, cx);
+    fn sync_row_height(&mut self, tokens: &SemanticThemeTokens) {
+        let row_height = Self::row_height(&self.display, tokens);
         if row_height != self.row_height {
             self.row_height = row_height;
             self.sync_item_sizes();
@@ -1114,17 +1412,11 @@ impl FileList {
 
     /// Recomputes the column count from the width the workspace gave the list.
     /// Returns whether the grid changed, so callers can request a frame.
-    fn sync_grid_columns(&mut self, cx: &App) -> bool {
+    fn sync_grid_columns(&mut self, tokens: &SemanticThemeTokens) -> bool {
         if self.display.view_mode() != ViewMode::Grid {
             return false;
         }
-        let tokens = cx.theme().semantic_tokens();
-        let gap = self.display.grid_gap(&tokens);
-        let columns = grid_columns(
-            self.content_width - gap,
-            self.display.grid_tile_width(&tokens),
-            gap,
-        );
+        let columns = grid_columns_for_width(self.content_width, self.display, tokens);
         if columns == self.grid_columns {
             return false;
         }
@@ -1308,16 +1600,23 @@ impl FileList {
                 info
             }
         };
+        if !self.display.show_folder_thumbnails() && info.mime.as_ref() == "inode/directory" {
+            return;
+        }
         self.thumbnails.update(cx, |cache, cx| {
             cache.request(&info.key, &info.source, row.mtime, info.mime.as_ref(), cx);
         });
     }
 
-    fn render_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn render_rows(
+        &mut self,
+        range: Range<usize>,
+        tokens: &SemanticThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         if self.display.view_mode() == ViewMode::Grid {
-            return self.render_grid_rows(range, cx);
+            return self.render_grid_rows(range, tokens, cx);
         }
-        let tokens = cx.theme().semantic_tokens();
         let spacing = &tokens.spacing;
         let icon_size = self.display.icon_size(&tokens);
         let slot = if icon_size > tokens.spacing.lg {
@@ -1332,19 +1631,29 @@ impl FileList {
             };
             self.request_thumbnail(index, cx);
             let thumbnail = self.thumbnail_info.get(&row.key).cloned().flatten();
-            let mut name_cell = div().flex().items_center().gap(spacing.sm);
+            let mut name_cell = div().w_full().min_w_0().flex().items_center().gap(spacing.sm);
             if let Some(visual) = self.leading_visual(
                 thumbnail,
                 row.icon_resource.clone(),
                 icon_size,
                 slot,
                 row.symlink,
-                &tokens,
+                tokens,
                 cx,
             ) {
                 name_cell = name_cell.child(visual);
             }
-            name_cell = name_cell.child(div().truncate().child(row.name.clone()));
+            if let Some((input, error)) = self.inline_edit_for(&row.key.path) {
+                name_cell = name_cell.child(self.render_inline_editor(
+                    &input,
+                    error.as_ref(),
+                    false,
+                    tokens,
+                    cx,
+                ));
+            } else {
+                name_cell = name_cell.child(div().truncate().child(row.name.clone()));
+            }
             let content = div()
                 .w_full()
                 .flex()
@@ -1372,7 +1681,7 @@ impl FileList {
                 index,
                 &row,
                 content,
-                &tokens,
+                tokens,
                 self.row_height,
                 None,
             ));
@@ -1383,19 +1692,19 @@ impl FileList {
     fn render_grid_rows(
         &mut self,
         range: Range<usize>,
+        tokens: &SemanticThemeTokens,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let tokens = cx.theme().semantic_tokens();
         let spacing = &tokens.spacing;
-        let icon_size = self.display.grid_icon_size(&tokens);
-        let tile_width = self.display.grid_tile_width(&tokens);
-        let tile_height = self.display.grid_tile_height(&tokens);
-        let grid_gap = self.display.grid_gap(&tokens);
+        let icon_size = self.display.grid_icon_size(tokens);
+        let tile_width = self.display.grid_tile_width(tokens);
+        let tile_height = self.display.grid_tile_height(tokens);
+        let grid_gap = self.display.grid_gap(tokens);
         let columns = self.grid_columns.max(1);
         let mut bands = Vec::with_capacity(range.end.saturating_sub(range.start));
         for band_index in range {
             let mut band = div()
-                .id(("grid-band", band_index))
+                .id((self.grid_band_id.clone(), band_index))
                 .w_full()
                 .h(self.row_height)
                 .flex()
@@ -1413,28 +1722,34 @@ impl FileList {
                     .flex_col()
                     .items_center()
                     .justify_start()
-                    .gap(spacing.sm)
-                    .px(spacing.md)
-                    .py(spacing.md);
+                    .gap(spacing.xs)
+                    .px(spacing.sm)
+                    .py(spacing.sm);
                 if let Some(visual) = self.leading_visual(
                     thumbnail,
                     row.grid_icon_resource.clone(),
                     icon_size,
                     icon_size,
                     row.symlink,
-                    &tokens,
+                    tokens,
                     cx,
                 ) {
                     tile = tile.child(visual);
                 }
-                tile = tile.child(
-                    div().w_full().flex().justify_center().child(
-                        div()
-                            .truncate()
-                            .text_size(tokens.typography.sm.size)
-                            .child(row.name.clone()),
-                    ),
-                );
+                if let Some((input, error)) = self.inline_edit_for(&row.key.path) {
+                    tile = tile.child(div().w_full().flex().justify_center().child(
+                        self.render_inline_editor(&input, error.as_ref(), true, tokens, cx),
+                    ));
+                } else {
+                    tile = tile.child(
+                        div().w_full().flex().justify_center().child(
+                            div()
+                                .truncate()
+                                .text_size(tokens.typography.sm.size)
+                                .child(row.name.clone()),
+                        ),
+                    );
+                }
                 let mut opacity = 1.0;
                 if row.name.starts_with('.') {
                     opacity *= HIDDEN_ENTRY_OPACITY;
@@ -1453,7 +1768,7 @@ impl FileList {
                         index,
                         &row,
                         tile,
-                        &tokens,
+                        tokens,
                         tile_height,
                         Some(tile_width),
                     ),
@@ -1494,7 +1809,7 @@ impl FileList {
             (stripe, tokens.colors.foreground, true)
         };
         let element = div()
-            .id(ElementId::NamedInteger(row.path_key.clone(), row.key.id))
+            .id(ElementId::NamedInteger(row.row_id.clone(), row.key.id))
             .when_some(width, |cell, width| cell.w(width))
             .when(width.is_none(), |cell| cell.w_full())
             .h(height)
@@ -1519,12 +1834,24 @@ impl FileList {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|_, _: &MouseDownEvent, _, cx| {
+                    cx.emit(FileListEvent::Activated);
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                    cx.emit(FileListEvent::Activated);
+                    this.focus_handle.focus(window, cx);
+                    this.click_index(index, false, false, cx);
+                    window.dispatch_action(Box::new(crate::actions::OpenWithSecondary), cx);
                     cx.stop_propagation();
                 }),
             )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.emit(FileListEvent::Activated);
                     this.focus_handle.focus(window, cx);
                     let modifiers = event.modifiers;
                     // Keep an existing multi-selection intact when it is
@@ -1557,7 +1884,20 @@ impl FileList {
         let list = cx.weak_entity();
         with_dynamic_context_menu(row_element, bindings, move |cx| {
             list.upgrade()
-                .map(|list| MenuTarget::for_selection(list.read(cx).selection().len()))
+                .map(|list| {
+                    let list = list.read(cx);
+                    let count = list.selection().len();
+                    let is_dir = count == 1
+                        && (list
+                            .focused_entry()
+                            .is_some_and(Entry::is_dir)
+                            || list
+                                .selected_entries()
+                                .first()
+                                .map(|e| Entry::is_dir(e))
+                                .unwrap_or(false));
+                    MenuTarget::for_selection(count, is_dir)
+                })
                 .unwrap_or(MenuTarget::Background)
         })
         .into_any_element()
@@ -1590,11 +1930,11 @@ impl Render for FileList {
                 controller.cancel(cx);
             });
         }
-        self.sync_row_height(cx);
+        let tokens = Rc::new(crate::theme::semantic_tokens(cx));
+        self.sync_row_height(&tokens);
         // A KDE font change alters the type scale, so tile width and column
         // count move with it even when the window itself did not resize.
-        self.sync_grid_columns(cx);
-        let tokens = cx.theme().semantic_tokens();
+        self.sync_grid_columns(&tokens);
         let spacing = &tokens.spacing;
         let header_height = tokens.typography.md.line_height + spacing.sm;
         let columns = [
@@ -1644,7 +1984,7 @@ impl Render for FileList {
                 .child(column.label());
             let cell = self
                 .cell(column, content, spacing)
-                .id(("sort", column as usize))
+                .id((self.sort_id.clone(), column as usize))
                 .text_size(tokens.typography.xs.size)
                 .text_color(if active {
                     tokens.colors.foreground
@@ -1657,11 +1997,14 @@ impl Render for FileList {
             header = header.child(cell);
         }
 
+        let row_tokens = tokens.clone();
         let mut rows = v_virtual_list(
             cx.entity(),
-            "list-entries",
+            self.entries_id.clone(),
             self.item_sizes.clone(),
-            move |this, range: Range<usize>, _window, cx| this.render_rows(range, cx),
+            move |this, range: Range<usize>, _window, cx| {
+                this.render_rows(range, &row_tokens, cx)
+            },
         )
         .with_scroll_handle(&self.scroll_handle)
         .track_scroll(&self.scroll_handle);
@@ -1725,7 +2068,7 @@ impl Render for FileList {
         }
         let rows = viewport.child(
             Scrollbar::vertical(&self.scroll_handle)
-                .id("view-scrollbar")
+                .id(self.scrollbar_id.clone())
                 .viewport_from_layout()
                 .mode(ScrollbarMode::Always),
         );
@@ -1743,7 +2086,7 @@ impl Render for FileList {
             .flex_col()
             .bg(tokens.colors.background)
             .text_color(tokens.colors.foreground)
-            .id("list-body")
+            .id(self.body_id.clone())
             .key_context("list")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this: &mut Self, _: &MoveDown, _, cx| {
@@ -1784,6 +2127,7 @@ impl Render for FileList {
                 this.activate_focused(cx);
             }))
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                cx.emit(FileListEvent::Activated);
                 this.focus_handle.focus(window, cx);
             }))
             .on_scroll(
@@ -1816,9 +2160,13 @@ impl Render for FileList {
             body = body.child(
                 div()
                     .px(tokens.spacing.sm)
-                    .py(tokens.spacing.xs)
-                    .text_color(tokens.colors.destructive)
-                    .child(error.clone()),
+                    .pb(tokens.spacing.sm)
+                    .child(crate::chrome::banner(
+                        ("stoa-list-error", self.instance as u64),
+                        crate::chrome::MessageKind::Error,
+                        error.clone(),
+                        cx,
+                    )),
             );
         }
         drop_target_viewport(body, &self.dnd)

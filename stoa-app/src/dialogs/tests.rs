@@ -15,8 +15,8 @@ use crate::dialogs::cancel::{
 };
 use crate::dialogs::operations::{ApplyOutcome, OperationRunner, progress_sink, resolve_plan};
 use crate::dialogs::state::{
-    ConflictAction, ConflictChoiceState, ConflictDecision, DeleteConfirmation, InlineRenameState,
-    ProgressState, delete_request, operation_path,
+    BatchRenameCommit, BatchRenameState, ConflictAction, ConflictChoiceState, ConflictDecision,
+    DeleteConfirmation, InlineRenameState, ProgressState, delete_request, operation_path,
 };
 
 fn conflict(path: &str) -> Conflict {
@@ -516,6 +516,29 @@ fn name_dialog_rename_validation_checks_the_exact_target() {
         .expect("plan");
     assert!(plan.conflicts.iter().any(|conflict| conflict.path == taken));
     assert!(runner.check_rename(&source, lossy_free).is_ok());
+}
+
+#[test]
+fn name_dialog_batch_rename_applies_to_each_selected_entry() {
+    let mut state = BatchRenameState::new(vec![
+        (PathBuf::from("/tmp/IMG_1.jpg"), false),
+        (PathBuf::from("/tmp/IMG_2.jpg"), false),
+    ]);
+    state.set_pattern("holiday-{n}");
+    let commit = state.commit().expect("commit");
+    assert_eq!(
+        commit,
+        BatchRenameCommit::Replacements(vec![
+            (
+                PathBuf::from("/tmp/IMG_1.jpg"),
+                PathBuf::from("/tmp/holiday-1.jpg")
+            ),
+            (
+                PathBuf::from("/tmp/IMG_2.jpg"),
+                PathBuf::from("/tmp/holiday-2.jpg")
+            ),
+        ])
+    );
 }
 
 #[test]

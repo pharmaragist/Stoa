@@ -2,7 +2,9 @@ mod component;
 mod tokens;
 mod watch;
 
-pub use component::{apply_kde_font, resolve_fonts};
+pub use component::{
+    apply_kde_font, resolve_fonts, set_reduced_motion, sync_window_rem_size, type_root_px,
+};
 pub use tokens::{
     Color, ColorRoles, EasingKind, Elevation, ElevationTokens, MotionTokens, Rem, ShapeTokens,
     SpacingTokens, TextStyle, ThemeMetrics, TokenSet, TokenSets, TypeScale, parse_token_overrides,
@@ -11,7 +13,7 @@ pub use watch::watch;
 
 use anyhow::{Result, bail};
 use gpui::{App, ElementId, Global, Pixels, SharedString};
-use gpui_component::{Theme, ThemeMode};
+use gpui_component::{ActiveTheme as _, SemanticThemeTokens, Theme, ThemeMode};
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,7 +38,20 @@ pub struct ThemeState {
     pub mode: ThemeMode,
     pub source: TokenSource,
     pub token_path: PathBuf,
+    pub semantic: SemanticThemeTokens,
     last_error: Option<SharedString>,
+}
+
+/// Authoritative semantic tokens for Stoa views.
+///
+/// `gpui_component::Theme::semantic_tokens()` reconstructs `TypographyTokens`
+/// and `SpacingTokens` from hardcoded defaults, discarding Stoa's M3 scale,
+/// line heights, and token overrides. Reading through this helper keeps every
+/// view aligned with `Theme::font_size` and the window rem root.
+pub fn semantic_tokens(cx: &App) -> SemanticThemeTokens {
+    cx.try_global::<ThemeState>()
+        .map(|state| state.semantic.clone())
+        .unwrap_or_else(|| cx.theme().semantic_tokens())
 }
 
 impl Global for ThemeState {}
@@ -306,14 +321,15 @@ fn install(
     last_error: Option<SharedString>,
 ) {
     let sets = loaded.sets;
+    let semantic = component::apply(cx, &sets, theme_mode);
     cx.set_global(ThemeState {
         sets: sets.clone(),
         mode: theme_mode,
         source: loaded.source,
         token_path: path,
+        semantic,
         last_error,
     });
-    component::apply(cx, &sets, theme_mode);
     let colors = match theme_mode {
         ThemeMode::Light => sets.light.colors,
         ThemeMode::Dark => sets.dark.colors,

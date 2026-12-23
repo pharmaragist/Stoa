@@ -9,8 +9,8 @@ mod profile;
 mod workspace;
 
 use stoa_app::{
-    actions, app_picker, chrome, clipboard, dbus, dialogs, display, dnd, extensions, filter, keymap,
-    list, nav, open_with, path_memory, preview, properties, settings, sidebar, tabs,
+    actions, chrome, clipboard, dbus, dialogs, display, dnd, extensions, filter, keymap,
+    list, nav, open_with, path_memory, preview, settings, sidebar, tabs,
 };
 
 const APP_ID: &str = "stoa";
@@ -29,6 +29,10 @@ fn init_logging() {
 }
 
 fn main() {
+    if stoa_app::elevated::is_helper() {
+        let args = std::env::args_os().skip(2).collect::<Vec<_>>();
+        std::process::exit(stoa_app::elevated::run(&args));
+    }
     init_logging();
     if std::env::var_os("WAYLAND_DISPLAY").is_none() {
         eprintln!("stoa requires a Wayland session");

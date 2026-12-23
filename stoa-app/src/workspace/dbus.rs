@@ -5,7 +5,6 @@ use crate::dbus::{DbusRequest, Query, QueryReply};
 pub(super) struct PendingSelection {
     dir: PathBuf,
     paths: Vec<PathBuf>,
-    properties: bool,
 }
 
 /// Routes a D-Bus request from the background service thread onto the GPUI
@@ -40,15 +39,25 @@ pub fn handle_dbus_request(cx: &mut App, request: DbusRequest) {
 }
 
 fn active_workspace(cx: &mut App) -> Option<(AnyWindowHandle, Entity<Workspace>)> {
-    let handle = cx.active_window().or_else(|| cx.windows().first().copied())?;
-    let workspace = handle
-        .update(cx, |root, _, cx| {
-            root.downcast::<gpui_component::Root>()
-                .ok()
-                .and_then(|root| root.read(cx).view().clone().downcast::<Workspace>().ok())
-        })
-        .ok()??;
-    Some((handle, workspace))
+    let handles = cx
+        .active_window()
+        .into_iter()
+        .chain(cx.windows())
+        .collect::<Vec<_>>();
+    for handle in handles {
+        let workspace = handle
+            .update(cx, |root, _, cx| {
+                root.downcast::<gpui_component::Root>()
+                    .ok()
+                    .and_then(|root| root.read(cx).view().clone().downcast::<Workspace>().ok())
+            })
+            .ok()
+            .flatten();
+        if let Some(workspace) = workspace {
+            return Some((handle, workspace));
+        }
+    }
+    None
 }
 
 impl Workspace {
@@ -63,10 +72,11 @@ impl Workspace {
                 self.open_directories_from_dbus(paths, window, cx);
             }
             DbusRequest::ShowItems(paths) => {
-                self.show_items_from_dbus(paths, false, window, cx);
+                self.show_items_from_dbus(paths, window, cx);
             }
             DbusRequest::ShowItemProperties(paths) => {
-                self.show_items_from_dbus(paths, true, window, cx);
+                // Properties UI was replaced by the preview panel; show/select items.
+                self.show_items_from_dbus(paths, window, cx);
             }
             DbusRequest::Trash(paths) => {
                 if !paths.is_empty() {
@@ -168,7 +178,6 @@ impl Workspace {
     fn show_items_from_dbus(
         &mut self,
         paths: Vec<PathBuf>,
-        properties: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -204,10 +213,7 @@ impl Workspace {
             self.pending_selection = Some(PendingSelection {
                 dir,
                 paths: items,
-                properties,
             });
-        } else if properties {
-            self.open_properties(window, cx);
         }
         self.focus_list(window, cx);
         window.activate_window();
@@ -246,13 +252,6 @@ impl Workspace {
             self.pending_selection = Some(pending);
             return;
         }
-        let selected = self.select_paths(&pending.paths, cx);
-        if pending.properties && selected > 0 {
-            let this = cx.entity().downgrade();
-            let window = self.window;
-            defer_with_window(cx, window, this, |this, window, cx| {
-                this.open_properties(window, cx);
-            });
-        }
+        self.select_paths(&pending.paths, cx);
     }
 }

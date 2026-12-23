@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -10,22 +10,23 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AppContext as _, BackgroundExecutor, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    Styled as _, WeakEntity, Window, div,
+    AnyElement, AnyWindowHandle, App, AppContext as _, BackgroundExecutor, Bounds, Context, Entity,
+    EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement, ParentElement as _,
+    Render, SharedString, Styled as _, TitlebarOptions, WeakEntity, Window, WindowBounds,
+    WindowDecorations, div, px, size,
 };
-use gpui_component::ActiveTheme as _;
 use gpui_component::Disableable as _;
 use gpui_component::FocusTrapElement as _;
 use gpui_component::SemanticThemeTokens;
-use gpui_component::WindowExt as _;
+use gpui_component::TitleBar;
 use gpui_component::button::{Button, Toggle, ToggleGroup};
 use gpui_component::dialog::DialogFooter;
+use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::switch::Switch;
 use serde::{Deserialize, Serialize};
 
 use crate::actions::{Cancel as CancelDialogAction, Confirm as ConfirmDialogAction};
-use crate::chrome::{dialog_surface, dialog_title, filled as filled_button};
+use crate::chrome::filled as filled_button;
 use crate::dialogs::DIALOG_CONTEXT;
 use crate::list::ViewMode;
 
@@ -41,8 +42,6 @@ const MAX_GRID_ICON_SCALE: f32 = 6.0;
 const SCALE_STEP: f32 = 0.05;
 
 pub const LIST_ICON_VISIBILITY_MIN_SCALE: f32 = 0.6;
-#[allow(dead_code)]
-pub const ICON_VISIBILITY_MIN_SCALE: f32 = LIST_ICON_VISIBILITY_MIN_SCALE;
 
 const DEFAULT_SIDEBAR_WIDTH_STEPS: f32 = 10.0;
 const MIN_SIDEBAR_WIDTH_STEPS: f32 = 6.0;
@@ -121,11 +120,17 @@ fn temp_path(path: &Path) -> PathBuf {
     path.with_file_name(temp)
 }
 
+fn default_show_folder_thumbnails() -> bool {
+    false
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SettingsSnapshot {
     pub show_icons: bool,
     pub show_thumbnails: bool,
+    #[serde(default = "default_show_folder_thumbnails")]
+    pub show_folder_thumbnails: bool,
     #[serde(alias = "icon_size_scale")]
     pub list_icon_size_scale: f32,
     pub grid_icon_size_scale: f32,
@@ -136,6 +141,7 @@ pub struct SettingsSnapshot {
     pub preview_mode: PreviewMode,
     pub preview_width: f32,
     pub remember_paths: bool,
+    pub reduced_motion: bool,
 }
 
 impl Default for SettingsSnapshot {
@@ -143,6 +149,7 @@ impl Default for SettingsSnapshot {
         Self {
             show_icons: true,
             show_thumbnails: false,
+            show_folder_thumbnails: false,
             list_icon_size_scale: DEFAULT_LIST_ICON_SCALE,
             grid_icon_size_scale: DEFAULT_GRID_ICON_SCALE,
             view_mode: ViewMode::List,
@@ -152,6 +159,7 @@ impl Default for SettingsSnapshot {
             preview_mode: PreviewMode::OnDemand,
             preview_width: DEFAULT_PREVIEW_WIDTH_STEPS,
             remember_paths: true,
+            reduced_motion: false,
         }
     }
 }
@@ -463,16 +471,55 @@ pub enum SettingsEvent {
     Closed,
 }
 
-type CloseCallback = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum SettingsCategory {
+    #[default]
+    General,
+    Appearance,
+    Preview,
+    Shortcuts,
+}
 
-pub struct SettingsPopup {
+impl SettingsCategory {
+    const ALL: [Self; 4] = [
+        Self::General,
+        Self::Appearance,
+        Self::Preview,
+        Self::Shortcuts,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Appearance => "Appearance",
+            Self::Preview => "Preview",
+            Self::Shortcuts => "Shortcuts",
+        }
+    }
+
+    fn icon(self) -> gpui_kit_assets::IconName {
+        match self {
+            Self::General => gpui_kit_assets::IconName::Settings,
+            Self::Appearance => gpui_kit_assets::IconName::Palette,
+            Self::Preview => gpui_kit_assets::IconName::Eye,
+            Self::Shortcuts => gpui_kit_assets::IconName::Menu,
+        }
+    }
+}
+
+pub struct SettingsWindow {
     settings: SettingsStore,
     session: SettingsSession,
+    category: SettingsCategory,
     scale_label: SharedString,
     sidebar_label: SharedString,
     preview_label: SharedString,
     focus_handle: FocusHandle,
-    on_close: Option<CloseCallback>,
+}
+
+pub struct OpenSettingsWindow {
+    pub view: Entity<SettingsWindow>,
+    pub window: AnyWindowHandle,
 }
 
 fn scale_label(snapshot: &SettingsSnapshot) -> SharedString {
@@ -483,26 +530,49 @@ fn width_label(steps: f32) -> SharedString {
     SharedString::from(format!("{:.0} px", steps * 32.0))
 }
 
-impl SettingsPopup {
-    pub fn new(settings: SettingsStore, window: &mut Window, cx: &mut App) -> Entity<Self> {
-        Self::build(settings, window, cx, None)
-    }
+/// Opens the detached Settings window with its own custom frame. The window
+/// has one entity and one session; the main workspace observes its events and
+/// keeps applying visual changes live.
+pub fn open_settings_window(
+    settings: SettingsStore,
+    cx: &mut App,
+) -> anyhow::Result<OpenSettingsWindow> {
+    let view = SettingsWindow::new(settings, cx);
+    let mut options = TitleBar::window_options();
+    options.window_bounds = Some(WindowBounds::Windowed(Bounds::centered(
+        None,
+        size(px(780.), px(620.)),
+        cx,
+    )));
+    options.window_min_size = Some(size(px(640.), px(460.)));
+    options.window_decorations = Some(WindowDecorations::Client);
+    options.titlebar = Some(TitlebarOptions {
+        title: Some(SharedString::from("Stoa Settings")),
+        ..TitleBar::title_bar_options()
+    });
+    options.app_id = Some(APP_ID.to_owned());
+    options.focus = true;
+    options.is_resizable = true;
 
-    pub fn with_close_callback(
-        settings: SettingsStore,
-        window: &mut Window,
-        cx: &mut App,
-        on_close: impl Fn(&mut Window, &mut App) + 'static,
-    ) -> Entity<Self> {
-        Self::build(settings, window, cx, Some(Rc::new(on_close)))
-    }
+    let root_view = view.clone();
+    let focus_view = view.clone();
+    let handle = cx.open_window(options, move |window, cx| {
+        crate::theme::sync_window_rem_size(window, cx);
+        let root = cx.new(|cx| gpui_component::Root::new(root_view, window, cx));
+        let focus = focus_view.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        window.activate_window();
+        root
+    })?;
 
-    fn build(
-        settings: SettingsStore,
-        window: &mut Window,
-        cx: &mut App,
-        on_close: Option<CloseCallback>,
-    ) -> Entity<Self> {
+    Ok(OpenSettingsWindow {
+        view,
+        window: handle.into(),
+    })
+}
+
+impl SettingsWindow {
+    pub fn new(settings: SettingsStore, cx: &mut App) -> Entity<Self> {
         let original = settings.snapshot();
         let focus_handle = cx.focus_handle();
         let (scale, sidebar, preview) = (
@@ -510,81 +580,15 @@ impl SettingsPopup {
             width_label(original.sidebar_width),
             width_label(original.preview_width),
         );
-        let this = cx.new(|_| Self {
+        cx.new(|_| Self {
             settings,
             session: SettingsSession::new(original),
+            category: SettingsCategory::General,
             scale_label: scale,
             sidebar_label: sidebar,
             preview_label: preview,
-            focus_handle: focus_handle.clone(),
-            on_close,
-        });
-        let popup = this.clone();
-        let first_focus = Cell::new(true);
-        let content = this.clone();
-        let cancel_content = this.clone();
-        let confirm_content = this.clone();
-        let cancel_footer = this.clone();
-        let confirm_footer = this.clone();
-        let done_footer = this.clone();
-
-        window.open_dialog(cx, move |dialog, window, cx| {
-            if first_focus.replace(false) {
-                popup.focus_handle(cx).focus(window, cx);
-            }
-            let cancel_content = cancel_content.clone();
-            let confirm_content = confirm_content.clone();
-            let cancel_footer = cancel_footer.clone();
-            let confirm_footer = confirm_footer.clone();
-            let done = done_footer.clone();
-            dialog_surface(
-                dialog
-                    .keyboard(false)
-                    .overlay_closable(false)
-                    .title(dialog_title("Settings", cx))
-                    .child(
-                        div()
-                            .id("settings-dialog-content")
-                            .w_full()
-                            .min_w_0()
-                            .track_focus(&focus_handle)
-                            .key_context(DIALOG_CONTEXT)
-                            .on_action(move |_: &CancelDialogAction, window, cx| {
-                                cancel_content.update(cx, |this, cx| this.cancel(window, cx));
-                                window.close_dialog(cx);
-                            })
-                            .on_action(move |_: &ConfirmDialogAction, window, cx| {
-                                confirm_content.update(cx, |this, cx| this.confirm(window, cx));
-                                window.close_dialog(cx);
-                            })
-                            .child(content.clone()),
-                    )
-                    .footer(
-                        div()
-                            .id("settings-dialog-footer")
-                            .key_context(DIALOG_CONTEXT)
-                            .on_action(move |_: &CancelDialogAction, window, cx| {
-                                cancel_footer.update(cx, |this, cx| this.cancel(window, cx));
-                                window.close_dialog(cx);
-                            })
-                            .on_action(move |_: &ConfirmDialogAction, window, cx| {
-                                confirm_footer.update(cx, |this, cx| this.confirm(window, cx));
-                                window.close_dialog(cx);
-                            })
-                            .child(DialogFooter::new().child(
-                                filled_button("settings-done", "Done", cx).on_click(
-                                    move |_, window, cx| {
-                                        done.update(cx, |this, cx| this.confirm(window, cx));
-                                        window.close_dialog(cx);
-                                    },
-                                ),
-                            )),
-                    ),
-                cx,
-            )
-        });
-
-        this
+            focus_handle,
+        })
     }
 
     fn refresh_labels(&mut self) {
@@ -666,17 +670,23 @@ impl SettingsPopup {
         self.finish(window, cx, snapshot);
     }
 
-    pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.cancel(window, cx);
-        window.close_dialog(cx);
+    /// Handles a compositor-initiated close (for example the window manager's
+    /// close shortcut), restoring the original settings like Escape does.
+    pub fn handle_external_close(&mut self, cx: &mut Context<Self>) {
+        let external = self.settings.snapshot();
+        let Some(original) = self.session.cancel(external) else {
+            return;
+        };
+        let snapshot = restore(&self.settings, original);
+        cx.emit(SettingsEvent::Changed(snapshot));
+        cx.emit(SettingsEvent::Closed);
+        cx.notify();
     }
 
     fn finish(&mut self, window: &mut Window, cx: &mut Context<Self>, snapshot: SettingsSnapshot) {
         cx.emit(SettingsEvent::Changed(snapshot));
-        if let Some(on_close) = self.on_close.take() {
-            on_close(window, cx);
-        }
         cx.emit(SettingsEvent::Closed);
+        window.remove_window();
         cx.notify();
     }
 
@@ -685,18 +695,19 @@ impl SettingsPopup {
     }
 }
 
-impl EventEmitter<SettingsEvent> for SettingsPopup {}
+impl EventEmitter<SettingsEvent> for SettingsWindow {}
 
-impl Focusable for SettingsPopup {
+impl Focusable for SettingsWindow {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
     }
 }
+
 fn settings_switch(
     id: &'static str,
     label: &'static str,
     checked: bool,
-    popup: WeakEntity<SettingsPopup>,
+    popup: WeakEntity<SettingsWindow>,
     apply: impl Fn(&mut SettingsSnapshot, bool) + 'static,
 ) -> Switch {
     let apply = Rc::new(apply);
@@ -717,7 +728,7 @@ fn settings_toggle_group(
     id: &'static str,
     options: &'static [&'static str],
     selected: usize,
-    popup: WeakEntity<SettingsPopup>,
+    popup: WeakEntity<SettingsWindow>,
     apply: impl Fn(&mut SettingsSnapshot, usize) + 'static,
 ) -> ToggleGroup {
     let apply = Rc::new(apply);
@@ -754,12 +765,12 @@ fn settings_stepper(
     value: SharedString,
     enabled: bool,
     kind: Stepper,
-    popup: WeakEntity<SettingsPopup>,
+    popup: WeakEntity<SettingsWindow>,
     tokens: &SemanticThemeTokens,
 ) -> AnyElement {
     let decrease = popup.clone();
     let increase = popup;
-    let step = move |this: &mut SettingsPopup, direction: i8, cx: &mut Context<SettingsPopup>| {
+    let step = move |this: &mut SettingsWindow, direction: i8, cx: &mut Context<SettingsWindow>| {
         match kind {
             Stepper::Scale => this.step_scale(direction, cx),
             Stepper::Sidebar => this.step_sidebar_width(direction, cx),
@@ -804,9 +815,9 @@ fn settings_stepper(
         .into_any_element()
 }
 
-impl Render for SettingsPopup {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = cx.theme().semantic_tokens();
+impl SettingsWindow {
+    fn render_content(&self, cx: &mut Context<Self>) -> AnyElement {
+        let tokens = crate::theme::semantic_tokens(cx);
         let snapshot = self.session.snapshot();
         let popup = cx.weak_entity();
 
@@ -859,152 +870,382 @@ impl Render for SettingsPopup {
             .unwrap_or(1);
         let preview_enabled = snapshot.preview_mode.is_enabled();
 
-        div()
-            .id("settings-popup")
-            .track_focus(&self.focus_handle)
+        let mut body = div()
+            .id("settings-window-body-content")
             .w_full()
             .min_w_0()
             .flex()
             .flex_col()
             .gap(tokens.spacing.md)
             .text_color(tokens.colors.foreground)
-            .text_size(tokens.typography.md.size)
-            .child(
-                row(
-                    "View",
-                    "Layout used for folders.",
-                    settings_toggle_group(
-                        "settings-view-mode",
-                        &["List", "Grid"],
-                        view_selected,
-                        popup.clone(),
-                        |next, index| {
-                            next.view_mode = if index == 0 {
-                                ViewMode::List
-                            } else {
-                                ViewMode::Grid
-                            };
+            .text_size(tokens.typography.md.size);
+
+        match self.category {
+            SettingsCategory::General => {
+                body = body
+                    .child(section("General"))
+                    .child(row(
+                        "View",
+                        "Layout used for folders.",
+                        settings_toggle_group(
+                            "settings-view-mode",
+                            &["List", "Grid"],
+                            view_selected,
+                            popup.clone(),
+                            |next, index| {
+                                next.view_mode = if index == 0 {
+                                    ViewMode::List
+                                } else {
+                                    ViewMode::Grid
+                                };
+                            },
+                        )
+                        .into_any_element(),
+                    ))
+                    .child(row(
+                        "Show hidden files",
+                        "Include dotfiles and hidden entries in listings.",
+                        settings_switch(
+                            "settings-show-hidden",
+                            "Show hidden files",
+                            snapshot.show_hidden,
+                            popup.clone(),
+                            |next, checked| next.show_hidden = checked,
+                        )
+                        .into_any_element(),
+                    ))
+                    .child(row(
+                        "Always show breadcrumbs",
+                        "Keep the full path visible in the location bar.",
+                        settings_switch(
+                            "settings-always-show-breadcrumbs",
+                            "Always show breadcrumbs",
+                            snapshot.always_show_breadcrumbs,
+                            popup.clone(),
+                            |next, checked| next.always_show_breadcrumbs = checked,
+                        )
+                        .into_any_element(),
+                    ))
+                    .child(row(
+                        "Remember paths",
+                        "Reopen the last folder and restore back and forward history.",
+                        settings_switch(
+                            "settings-remember-paths",
+                            "Remember paths",
+                            snapshot.remember_paths,
+                            popup.clone(),
+                            |next, checked| next.remember_paths = checked,
+                        )
+                        .into_any_element(),
+                    ));
+            }
+            SettingsCategory::Appearance => {
+                body = body
+                    .child(section("Appearance"))
+                    .child(row(
+                        match snapshot.view_mode {
+                            ViewMode::List => "List icon size",
+                            ViewMode::Grid => "Grid icon size",
                         },
+                        "Scale the icons in the file view.",
+                        settings_stepper(
+                            "settings-scale-decrease",
+                            "settings-scale-increase",
+                            self.scale_label.clone(),
+                            true,
+                            Stepper::Scale,
+                            popup.clone(),
+                            &tokens,
+                        ),
+                    ))
+                    .child(row(
+                        "Show icons",
+                        "Show file and folder icons.",
+                        settings_switch(
+                            "settings-show-icons",
+                            "Show icons",
+                            snapshot.show_icons,
+                            popup.clone(),
+                            |next, checked| next.show_icons = checked,
+                        )
+                        .into_any_element(),
+                    ))
+                    .child(row(
+                        "Show thumbnails",
+                        "Use image and document previews instead of generic icons.",
+                        settings_switch(
+                            "settings-show-thumbnails",
+                            "Show thumbnails",
+                            snapshot.show_thumbnails,
+                            popup.clone(),
+                            |next, checked| next.show_thumbnails = checked,
+                        )
+                        .into_any_element(),
+                    ))
+                    .child(row(
+                        "Disable folder thumbnails",
+                        "Skip folder preview emblems (files/images still thumbnail).",
+                        settings_switch(
+                            "settings-disable-folder-thumbnails",
+                            "Disable folder thumbnails",
+                            !snapshot.show_folder_thumbnails,
+                            popup.clone(),
+                            |next, checked| next.show_folder_thumbnails = !checked,
+                        )
+                        .into_any_element(),
+                    ))
+                    .child(row(
+                        "Reduced motion",
+                        "Disable spring and transition animations across the app.",
+                        settings_switch(
+                            "settings-reduced-motion",
+                            "Reduced motion",
+                            snapshot.reduced_motion,
+                            popup.clone(),
+                            |next, checked| next.reduced_motion = checked,
+                        )
+                        .into_any_element(),
+                    ))
+                    .child(section("Sidebar"))
+                    .child(row(
+                        "Sidebar width",
+                        "Width of the navigation sidebar.",
+                        settings_stepper(
+                            "settings-sidebar-decrease",
+                            "settings-sidebar-increase",
+                            self.sidebar_label.clone(),
+                            true,
+                            Stepper::Sidebar,
+                            popup.clone(),
+                            &tokens,
+                        ),
+                    ));
+            }
+            SettingsCategory::Preview => {
+                body = body
+                    .child(section("Preview"))
+                    .child(row(
+                        "Preview sidebar",
+                        "When the file preview panel is shown.",
+                        settings_toggle_group(
+                            "settings-preview-mode",
+                            &["Disabled", "On demand", "Always"],
+                            preview_selected,
+                            popup.clone(),
+                            |next, index| next.preview_mode = PreviewMode::ALL[index],
+                        )
+                        .into_any_element(),
+                    ))
+                    .child(row(
+                        "Preview width",
+                        "Width of the preview sidebar.",
+                        settings_stepper(
+                            "settings-preview-decrease",
+                            "settings-preview-increase",
+                            self.preview_label.clone(),
+                            preview_enabled,
+                            Stepper::Preview,
+                            popup,
+                            &tokens,
+                        ),
+                    ));
+            }
+            SettingsCategory::Shortcuts => {
+                let keymap = crate::keymap::Keymap::defaults();
+                body = body.child(section("Keyboard Shortcuts")).child(
+                    div()
+                        .text_size(tokens.typography.xs.size)
+                        .text_color(tokens.colors.muted_foreground)
+                        .child("Customize bindings in ~/.config/stoa/keymap.toml"),
+                );
+                for (action, label) in [
+                    ("stoa::OpenLocation", "Open location bar"),
+                    ("stoa::StartFilter", "Filter / search"),
+                    ("stoa::ToggleHidden", "Toggle hidden files"),
+                    ("stoa::CreateFolder", "New folder"),
+                    ("stoa::Rename", "Rename"),
+                    ("stoa::Copy", "Copy"),
+                    ("stoa::Cut", "Cut"),
+                    ("stoa::Paste", "Paste"),
+                    ("stoa::Trash", "Move to Trash"),
+                    ("stoa::DeletePermanently", "Delete permanently"),
+                    ("stoa::Undo", "Undo"),
+                    ("stoa::TogglePreview", "Toggle preview panel"),
+                    ("stoa::ToggleSidebar", "Toggle sidebar"),
+                    ("stoa::ToggleSplit", "Toggle split view"),
+                    ("stoa::NewTab", "New tab"),
+                    ("stoa::CloseTab", "Close tab"),
+                    ("stoa::ShowSettings", "Open settings"),
+                ] {
+                    let shortcut = keymap
+                        .shortcut_label(action, crate::keymap::KeymapContext::List)
+                        .or_else(|| {
+                            keymap.shortcut_label(action, crate::keymap::KeymapContext::Global)
+                        })
+                        .unwrap_or_else(|| SharedString::new_static("—"));
+                    body = body.child(row(
+                        label,
+                        "",
+                        div()
+                            .px(tokens.spacing.sm)
+                            .py(tokens.spacing.xxs)
+                            .rounded(tokens.radius.sm)
+                            .bg(tokens.colors.muted.alpha(0.6))
+                            .text_size(tokens.typography.xs.size)
+                            .text_color(tokens.colors.foreground)
+                            .child(shortcut)
+                            .into_any_element(),
+                    ));
+                }
+            }
+        }
+
+        body.into_any_element()
+    }
+
+    fn render_sidebar(
+        &self,
+        tokens: &gpui_component::SemanticThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use gpui::StatefulInteractiveElement as _;
+        let spacing = &tokens.spacing;
+        let hover = tokens.colors.muted.alpha(0.55);
+        div()
+            .id("settings-sidebar")
+            .w(px(200.))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(spacing.xxs)
+            .p(spacing.sm)
+            .bg(tokens.colors.surface)
+            .border_r(spacing.hairline)
+            .border_color(tokens.colors.border)
+            .children(SettingsCategory::ALL.into_iter().map(|cat| {
+                let active = self.category == cat;
+                div()
+                    .id(cat.label())
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(spacing.sm)
+                    .px(spacing.sm)
+                    .py(spacing.xs)
+                    .rounded(tokens.radius.md)
+                    .cursor_pointer()
+                    .text_size(tokens.typography.md.size)
+                    .text_color(if active {
+                        tokens.colors.foreground
+                    } else {
+                        tokens.colors.muted_foreground
+                    })
+                    .when(active, |el| el.bg(tokens.colors.selection))
+                    .when(!active, |el| el.hover(move |s| s.bg(hover)))
+                    .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                        if this.category != cat {
+                            this.category = cat;
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        gpui_component::Icon::default()
+                            .path(cat.icon().path())
+                            .w(tokens.typography.lg.size)
+                            .h(tokens.typography.lg.size)
+                            .text_color(if active {
+                                tokens.colors.primary
+                            } else {
+                                tokens.colors.muted_foreground
+                            }),
                     )
-                    .into_any_element(),
-                ),
+                    .child(cat.label())
+            }))
+            .into_any_element()
+    }
+}
+
+impl Render for SettingsWindow {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = crate::theme::semantic_tokens(cx);
+        let weak = cx.weak_entity();
+        let sidebar = self.render_sidebar(&tokens, cx);
+        let content = self.render_content(cx);
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(tokens.colors.background)
+            .text_color(tokens.colors.foreground)
+            .child(
+                TitleBar::new()
+                    .on_close_window(move |_, window, cx| {
+                        if let Some(this) = weak.upgrade() {
+                            this.update(cx, |this, cx| this.cancel(window, cx));
+                        }
+                    })
+                    .child(
+                        div()
+                            .px(tokens.spacing.md)
+                            .text_size(tokens.typography.sm.size)
+                            .text_color(tokens.colors.foreground)
+                            .child("Stoa Settings"),
+                    ),
             )
-            .child(row(
-                match snapshot.view_mode {
-                    ViewMode::List => "List icon size",
-                    ViewMode::Grid => "Grid icon size",
-                },
-                "Scale the icons in the file view.",
-                settings_stepper(
-                    "settings-scale-decrease",
-                    "settings-scale-increase",
-                    self.scale_label.clone(),
-                    true,
-                    Stepper::Scale,
-                    popup.clone(),
-                    &tokens,
-                ),
-            ))
-            .child(row(
-                "Show icons",
-                "Show file and folder icons.",
-                settings_switch(
-                    "settings-show-icons",
-                    "Show icons",
-                    snapshot.show_icons,
-                    popup.clone(),
-                    |next, checked| next.show_icons = checked,
-                )
-                .into_any_element(),
-            ))
-            .child(row(
-                "Show thumbnails",
-                "Use image and document previews instead of generic icons.",
-                settings_switch(
-                    "settings-show-thumbnails",
-                    "Show thumbnails",
-                    snapshot.show_thumbnails,
-                    popup.clone(),
-                    |next, checked| next.show_thumbnails = checked,
-                )
-                .into_any_element(),
-            ))
-            .child(row(
-                "Show hidden files",
-                "Include dotfiles and hidden entries in listings.",
-                settings_switch(
-                    "settings-show-hidden",
-                    "Show hidden files",
-                    snapshot.show_hidden,
-                    popup.clone(),
-                    |next, checked| next.show_hidden = checked,
-                )
-                .into_any_element(),
-            ))
-            .child(row(
-                "Always show breadcrumbs",
-                "Keep the full path visible in the location bar.",
-                settings_switch(
-                    "settings-always-show-breadcrumbs",
-                    "Always show breadcrumbs",
-                    snapshot.always_show_breadcrumbs,
-                    popup.clone(),
-                    |next, checked| next.always_show_breadcrumbs = checked,
-                )
-                .into_any_element(),
-            ))
-            .child(row(
-                "Remember paths",
-                "Reopen the last folder and restore back and forward history.",
-                settings_switch(
-                    "settings-remember-paths",
-                    "Remember paths",
-                    snapshot.remember_paths,
-                    popup.clone(),
-                    |next, checked| next.remember_paths = checked,
-                )
-                .into_any_element(),
-            ))
-            .child(section("Sidebar"))
-            .child(row(
-                "Sidebar width",
-                "Width of the navigation sidebar.",
-                settings_stepper(
-                    "settings-sidebar-decrease",
-                    "settings-sidebar-increase",
-                    self.sidebar_label.clone(),
-                    true,
-                    Stepper::Sidebar,
-                    popup.clone(),
-                    &tokens,
-                ),
-            ))
-            .child(section("Preview"))
-            .child(row(
-                "Preview sidebar",
-                "When the file preview panel is shown.",
-                settings_toggle_group(
-                    "settings-preview-mode",
-                    &["Disabled", "On demand", "Always"],
-                    preview_selected,
-                    popup.clone(),
-                    |next, index| next.preview_mode = PreviewMode::ALL[index],
-                )
-                .into_any_element(),
-            ))
-            .child(row(
-                "Preview width",
-                "Width of the preview sidebar.",
-                settings_stepper(
-                    "settings-preview-decrease",
-                    "settings-preview-increase",
-                    self.preview_label.clone(),
-                    preview_enabled,
-                    Stepper::Preview,
-                    popup,
-                    &tokens,
-                ),
-            ))
-            .focus_trap("settings-popup", &self.focus_handle)
+            .child(
+                div()
+                    .id("settings-window-content")
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_row()
+                    .track_focus(&self.focus_handle)
+                    .key_context(DIALOG_CONTEXT)
+                    .on_action(cx.listener(
+                        |this, _: &CancelDialogAction, window, cx| this.cancel(window, cx),
+                    ))
+                    .on_action(cx.listener(
+                        |this, _: &ConfirmDialogAction, window, cx| this.confirm(window, cx),
+                    ))
+                    .child(sidebar)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .id("settings-window-scroll")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scrollbar()
+                                    .px(tokens.spacing.xl)
+                                    .pt(tokens.spacing.lg)
+                                    .pb(tokens.spacing.md)
+                                    .child(content),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-window-footer")
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .justify_end()
+                                    .px(tokens.spacing.xl)
+                                    .py(tokens.spacing.md)
+                                    .border_t(tokens.spacing.hairline)
+                                    .border_color(tokens.colors.border)
+                                    .child(DialogFooter::new().child(
+                                        filled_button("settings-done", "Done", cx).on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.confirm(window, cx)
+                                            }),
+                                        ),
+                                    )),
+                            ),
+                    )
+                    .focus_trap("settings-window", &self.focus_handle),
+            )
     }
 }

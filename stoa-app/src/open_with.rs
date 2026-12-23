@@ -90,6 +90,18 @@ pub fn all_apps() -> Vec<App> {
     })
 }
 
+/// Desktop display name of the default application for `mime`, if any.
+pub fn default_app_name(mime: &str) -> Option<String> {
+    let defaults = defaults_store()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let desktop = defaults.get(mime)?;
+    let file = Path::new(desktop).file_name()?;
+    CANDIDATES.get()?.iter().find_map(|candidate| {
+        (candidate.app.desktop_entry.file_name() == Some(file)).then(|| candidate.app.name.clone())
+    })
+}
+
 /// Puts the MIME-matching applications first and appends every other
 /// installed application, without duplicates by desktop file.
 pub fn apps_with_all(primary: Vec<App>) -> Vec<App> {
@@ -134,11 +146,13 @@ pub fn set_default(mime: &str, desktop_entry: &Path) -> io::Result<()> {
 fn primary_mimes(entries: &[Entry], focus: Option<&Entry>) -> Vec<String> {
     let mut mimes = Vec::new();
     for entry in focus.into_iter().chain(entries) {
-        if entry.kind == EntryKind::Directory {
-            continue;
-        }
-        let Some(mime) = display::mime_from_name(&entry.path) else {
-            continue;
+        let mime = if entry.kind == EntryKind::Directory {
+            "inode/directory".to_owned()
+        } else {
+            let Some(mime) = display::mime_from_name(&entry.path) else {
+                continue;
+            };
+            mime
         };
         if !mimes.contains(&mime) {
             mimes.push(mime);

@@ -4,7 +4,7 @@ impl Workspace {
     pub(super) fn copy_selection(&mut self, cut: bool, cx: &mut Context<Self>) {
         let paths = self.absolute_paths(self.selected_paths(cx), cx);
         if paths.is_empty() {
-            self.report(&"Select items to copy", cx);
+            self.report(MessageKind::Warning, "Select items to copy", cx);
             return;
         }
         let clipboard = self.clipboard.clone();
@@ -26,15 +26,20 @@ impl Workspace {
                     Some(paths) => list.set_cut_paths(paths.iter().cloned(), cx),
                     None => list.clear_cut(cx),
                 }),
-                Err(error) => this.report(&error, cx),
+                Err(error) => this.report_error(&error, cx),
             });
         })
         .detach();
     }
 
     pub(super) fn paste(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let clipboard = self.clipboard.clone();
         let destination = self.current_dir(cx);
+        self.paste_into(destination, cx);
+    }
+
+    pub(super) fn paste_into(&mut self, destination: PathBuf, cx: &mut Context<Self>) {
+        let clipboard = self.clipboard.clone();
+        let expected_dir = self.current_dir(cx);
         let this = cx.entity().downgrade();
         let dispatch = this.clone();
         let window = self.window;
@@ -44,7 +49,7 @@ impl Workspace {
                 .spawn(async move { clipboard.paste() })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.current_dir(cx) != destination {
+                if this.current_dir(cx) != expected_dir {
                     return;
                 }
                 match result {
@@ -65,28 +70,38 @@ impl Workspace {
                             operations.push(operation);
                         }
                         if operations.is_empty() {
-                            this.report(&"Nothing to paste", cx);
+                            this.report(MessageKind::Info, "Nothing to paste", cx);
                             return;
                         }
                         this.list.update(cx, |list, cx| list.clear_cut(cx));
-                        cx.defer(move |app| {
-                            let _ = window.update(app, |_, window, app| {
-                                let _ = dispatch.update(app, |this, cx| {
-                                    this.pending.extend(operations);
-                                    this.start_next_operation(window, cx);
-                                });
-                            });
+                        defer_with_window(cx, window, dispatch, move |this, window, cx| {
+                            for operation in operations {
+                                this.enqueue_operation(operation, window, cx);
+                            }
                         });
                     }
-                    Err(error) => this.report(&error, cx),
+                    Err(error) => this.report_error(&error, cx),
                 }
             });
         })
         .detach();
     }
 
+    pub(super) fn duplicate_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = self.absolute_paths(self.selected_paths(cx), cx);
+        if paths.is_empty() {
+            self.report(MessageKind::Warning, "Select items to duplicate", cx);
+            return;
+        }
+        for from in paths {
+            if let Some(to) = unique_copy_path(&from) {
+                self.enqueue_operation(Operation::Copy { from, to }, window, cx);
+            }
+        }
+    }
+
     pub(super) fn start_next_operation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.progress.is_some() || self.active_operation.is_some() || self.undo_running {
+        if self.active_operation.is_some() || self.undo_running {
             return;
         }
         let Some(operation) = self.pending.pop_front() else {
@@ -109,8 +124,28 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let was_busy = self.active_operation.is_some() || !self.pending.is_empty();
         self.pending.push_back(operation);
+        let total = self.pending.len();
+        if let Some(operation) = self.pending.back() {
+            self.operations_view
+                .update(cx, |view, cx| view.push_pending(operation, total, cx));
+        }
+        if !was_busy {
+            cx.notify();
+        }
         self.start_next_operation(window, cx);
+    }
+
+    pub(super) fn toggle_operations(&mut self, cx: &mut Context<Self>) {
+        self.operations_open = !self.operations_open;
+        cx.notify();
+    }
+
+    fn sync_operations_view(&self, active: Option<&Operation>, cx: &mut Context<Self>) {
+        let pending = &self.pending;
+        self.operations_view
+            .update(cx, |view, cx| view.set_queue(active, pending, cx));
     }
 
     #[cfg(debug_assertions)]
@@ -131,6 +166,7 @@ impl Workspace {
         let epoch = self.operation_epoch;
         self.active_operation = Some(id);
         self.operation_running = false;
+        self.sync_operations_view(Some(&operation), cx);
 
         let runner = self.runner.clone();
         let this = cx.entity().downgrade();
@@ -166,10 +202,16 @@ impl Workspace {
         )));
         let (progress_tx, progress_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
         let progress_tx = Arc::new(Mutex::new(Some(progress_tx)));
-        let panel = cx.new(|_| ProgressPanel::new(state.clone(), self.canceller.clone(), id));
         self.progress_state = Some(state.clone());
-        self.progress = Some(panel.clone());
-        self.spawn_progress_feed(panel.downgrade(), progress_rx, cx);
+        let feed_state = state.clone();
+        self.operations_view
+            .update(cx, |view, cx| view.bind_progress(feed_state.clone(), cx));
+        self.spawn_progress_feed(
+            self.operations_view.downgrade(),
+            feed_state,
+            progress_rx,
+            cx,
+        );
 
         if plan.conflicts.is_empty() {
             self.begin_apply(id, plan, Vec::new(), state, progress_tx, cx);
@@ -231,16 +273,20 @@ impl Workspace {
 
     pub(super) fn spawn_progress_feed(
         &self,
-        panel: WeakEntity<ProgressPanel>,
+        operations: WeakEntity<OperationsView>,
+        state: Arc<Mutex<ProgressState>>,
         mut rx: tokio::sync::mpsc::UnboundedReceiver<()>,
         cx: &mut Context<Self>,
     ) {
         cx.spawn(async move |_: WeakEntity<Self>, cx| {
             while rx.recv().await.is_some() {
                 while rx.try_recv().is_ok() {}
-                let _ = panel.update(cx, |panel, cx| {
-                    panel.sync();
-                    cx.notify();
+                let snapshot = state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                let _ = operations.update(cx, |view, cx| {
+                    view.set_progress(&state, snapshot, cx);
                 });
             }
         })
@@ -290,11 +336,14 @@ impl Workspace {
                 .cancel();
         }
         if self.operation_running {
-            if let Some(panel) = &self.progress {
-                panel.update(cx, |panel, cx| {
-                    panel.sync();
-                    cx.notify();
-                });
+            if let Some(state) = &self.progress_state {
+                let snapshot = state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                let state = state.clone();
+                self.operations_view
+                    .update(cx, |view, cx| view.set_progress(&state, snapshot, cx));
             }
         } else {
             self.canceller.finish(id);
@@ -321,8 +370,11 @@ impl Workspace {
                         .filter(|token| *token != INVALID_UNDO_TOKEN),
                 );
             }
-            Ok(ApplyOutcome::Cancelled) => {}
+            Ok(ApplyOutcome::Cancelled) => {
+                self.pending_inline_rename = None;
+            }
             Err(failure) => {
+                self.pending_inline_rename = None;
                 let window = self.window;
                 cx.defer(move |app| {
                     let _ = window.update(app, |_, window, app| {
@@ -334,8 +386,11 @@ impl Workspace {
         self.canceller.finish(id);
         self.canceller.clear(id);
         self.operation_running = false;
-        self.progress = None;
         self.progress_state = None;
+        self.sync_operations_view(None, cx);
+        if self.pending.is_empty() {
+            cx.notify();
+        }
         for waiter in self.operation_waiters.drain(..) {
             let _ = waiter.send(());
         }
@@ -352,7 +407,7 @@ impl Workspace {
 
     pub(super) fn undo(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if self.active_operation.is_some() || self.undo_running {
-            self.report(&"Wait for the current operation", cx);
+            self.report(MessageKind::Warning, "Wait for the current operation", cx);
             return;
         }
         if self.list.read(cx).has_cut() {
@@ -360,10 +415,11 @@ impl Workspace {
             return;
         }
         let Some(token) = self.undo_tokens.last().copied() else {
-            self.report(&"Nothing to undo", cx);
+            self.report(MessageKind::Info, "Nothing to undo", cx);
             return;
         };
         self.undo_running = true;
+        cx.notify();
         let runner = self.runner.clone();
         let this = cx.entity().downgrade();
         let resume = this.clone();
@@ -378,6 +434,9 @@ impl Workspace {
                     return;
                 }
                 this.undo_running = false;
+                if this.pending.is_empty() {
+                    cx.notify();
+                }
                 match result {
                     Ok(()) => {
                         if this.undo_tokens.last().copied() == Some(token) {
@@ -405,5 +464,37 @@ impl Workspace {
             });
         })
         .detach();
+    }
+}
+
+fn unique_copy_path(source: &Path) -> Option<PathBuf> {
+    let parent = source.parent()?;
+    let name = source.file_name()?;
+    let is_dir = source.is_dir();
+    let name_bytes = name.to_string_lossy();
+    let (stem, ext) = if is_dir {
+        (name_bytes.as_ref(), None)
+    } else {
+        match name_bytes.rfind('.') {
+            Some(pos) if pos > 0 => (&name_bytes[..pos], Some(&name_bytes[pos..])),
+            _ => (name_bytes.as_ref(), None),
+        }
+    };
+    let mut index = 1usize;
+    loop {
+        let suffix = if index == 1 {
+            " (copy)".to_owned()
+        } else {
+            format!(" (copy {index})")
+        };
+        let candidate_name = match ext {
+            Some(ext) => format!("{stem}{suffix}{ext}"),
+            None => format!("{stem}{suffix}"),
+        };
+        let candidate = parent.join(candidate_name);
+        if !candidate.exists() {
+            return Some(candidate);
+        }
+        index += 1;
     }
 }

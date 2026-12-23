@@ -14,7 +14,7 @@ use gpui_component::input::{
 };
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, SemanticThemeTokens,
+    Disableable as _, Icon, IconName, Selectable as _, SemanticThemeTokens,
     Sizable as _, Size,
 };
 
@@ -489,7 +489,7 @@ impl NavBar {
             .items_center()
             .overflow_hidden()
             .whitespace_nowrap()
-            .text_size(px(13.))
+            .text_size(t.typography.md.size)
             .when_some(ghost, |el, suffix| {
                 el.child(div().text_color(transparent_black()).child(typed))
                     .child(div().text_color(muted.alpha(0.5)).child(suffix))
@@ -610,7 +610,7 @@ impl NavBar {
                 .items_center()
                 .gap(px(7.))
                 .cursor_pointer()
-                .text_size(px(13.))
+                .text_size(t.typography.md.size)
                 .map(|el| {
                     if is_last {
                         el.flex_shrink_0()
@@ -664,7 +664,7 @@ impl EventEmitter<NavEvent> for NavBar {}
 
 impl Render for NavBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = cx.theme().semantic_tokens();
+        let t = crate::theme::semantic_tokens(cx);
         let nav = self.controller.snapshot();
         let middle = if self.controller.location().is_open() {
             self.location_bar(&t, cx)

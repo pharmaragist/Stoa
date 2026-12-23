@@ -75,8 +75,7 @@ struct DragPreview {
 
 impl Render for DragPreview {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
-        use gpui_component::ActiveTheme as _;
-        let tokens = cx.theme().semantic_tokens();
+        let tokens = crate::theme::semantic_tokens(cx);
         let mut chip = gpui::div()
             .flex()
             .items_center()

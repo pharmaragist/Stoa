@@ -1,9 +1,12 @@
 [Desktop Entry]
 Name=Stoa
-Comment=File Manager
+GenericName=File Manager
+Comment=Browse files and manage archives
 Exec=stoa %U
 Icon=stoa
 Terminal=false
 Type=Application
-Categories=System;FileManager;
+Categories=System;FileTools;FileManager;Utility;
+MimeType=inode/directory;application/zip;application/x-tar;application/gzip;application/x-gzip;application/x-bzip2;application/x-xz;application/zstd;application/x-7z-compressed;application/x-rar;
+Keywords=files;folders;explorer;manager;archive;zip;tar;extract;
 StartupWMClass=stoa

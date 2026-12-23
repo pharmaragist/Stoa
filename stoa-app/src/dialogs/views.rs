@@ -11,7 +11,6 @@ use gpui::{
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
     Subscription, Window, div,
 };
-use gpui_component::ActiveTheme as _;
 use gpui_component::FocusTrapElement as _;
 use gpui_component::WindowExt as _;
 use gpui_component::button::Button;
@@ -19,8 +18,8 @@ use gpui_component::checkbox::Checkbox;
 use gpui_component::dialog::DialogFooter;
 
 use crate::chrome::{
-    choice as choice_button, danger as danger_button, dialog_path_box, dialog_surface,
-    dialog_text, dialog_title, error_alert, filled as filled_button,
+    MessageKind, banner, choice as choice_button, danger as danger_button, dialog_path_box,
+    dialog_surface, dialog_text, dialog_title, filled as filled_button,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::progress::Progress;
@@ -223,7 +222,7 @@ pub fn open_conflict_dialog(
         if initial_focus.replace(false) {
             input.focus_handle(cx).focus(window, cx);
         }
-        let tokens = cx.theme().semantic_tokens();
+        let tokens = crate::theme::semantic_tokens(cx);
         let (current, has_current, error, apply_to_all, action, position_label) = {
             let state = state.read(cx);
             let current = state
@@ -323,7 +322,7 @@ pub fn open_conflict_dialog(
                                 .child(Input::new(&input)),
                         )
                         .when_some(error, |this, error| {
-                            this.child(error_alert("conflict-error", error))
+                            this.child(banner("conflict-error", MessageKind::Error, error, cx))
                         })
                         .child(
                             Checkbox::new("conflict-apply-to-all")
@@ -488,7 +487,7 @@ pub fn open_delete_confirmation(
         if initial_focus.replace(false) {
             scope_focus.focus(window, cx);
         }
-        let tokens = cx.theme().semantic_tokens();
+        let tokens = crate::theme::semantic_tokens(cx);
         let message = message.clone();
         let lines = lines.clone();
         let confirm_click = confirm_click.clone();
@@ -606,7 +605,7 @@ pub fn open_error_dialog(window: &mut Window, cx: &mut App, failure: OperationFa
         if initial_focus.replace(false) {
             scope_focus.focus(window, cx);
         }
-        let tokens = cx.theme().semantic_tokens();
+        let tokens = crate::theme::semantic_tokens(cx);
         let close_click = close_click.clone();
         let headline = headline.clone();
         let reason = reason.clone();
@@ -634,7 +633,7 @@ pub fn open_error_dialog(window: &mut Window, cx: &mut App, failure: OperationFa
                                 .text_size(tokens.typography.md.size)
                                 .child(headline),
                         )
-                        .child(error_alert("error-dialog-reason", reason))
+                        .child(banner("error-dialog-reason", MessageKind::Error, reason, cx))
                         .when_some(path, |body, path| {
                             body.child(dialog_path_box(path, cx))
                         }),
@@ -732,7 +731,7 @@ impl ProgressPanel {
 
 impl Render for ProgressPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = cx.theme().semantic_tokens();
+        let tokens = crate::theme::semantic_tokens(cx);
         let cancel = self.cancel.clone();
         let state = self.state.clone();
         let panel = cx.entity().downgrade();
@@ -788,7 +787,7 @@ impl Render for ProgressPanel {
                     }),
             )
             .when_some(self.failure_text.clone(), |this, failure| {
-                this.child(error_alert("operation-error", failure))
+                this.child(banner("operation-error", MessageKind::Error, failure, cx))
             })
     }
 }
@@ -817,22 +816,25 @@ impl NameDialogToken {
     }
 }
 
-type NameCommitHandler = Rc<dyn Fn(PathBuf, &mut Window, &mut App)>;
 type TokenNameCommitHandler = Rc<dyn Fn(NameDialogToken, PathBuf, &mut Window, &mut App)>;
 type BatchTokenCommitHandler =
     Rc<dyn Fn(NameDialogToken, Vec<(PathBuf, PathBuf)>, &mut Window, &mut App)>;
 
 #[derive(Clone)]
 enum NameDialogCommit {
-    Plain(NameCommitHandler),
     WithToken(TokenNameCommitHandler),
     BatchWithToken(BatchTokenCommitHandler),
 }
 
 impl NameDialogCommit {
-    fn invoke_path(&self, token: NameDialogToken, path: PathBuf, window: &mut Window, cx: &mut App) {
+    fn invoke_path(
+        &self,
+        token: NameDialogToken,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         match self {
-            Self::Plain(callback) => callback(path, window, cx),
             Self::WithToken(callback) => callback(token, path, window, cx),
             Self::BatchWithToken(_) => {}
         }
@@ -935,106 +937,6 @@ pub struct NameDialog {
 }
 
 impl NameDialog {
-    pub fn new(
-        original: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        validate: impl Fn(&Path) -> Result<(), OperationFailure> + 'static,
-        on_commit: impl Fn(PathBuf, &mut Window, &mut App) + 'static,
-        on_cancel: impl Fn(&mut Window, &mut App) + 'static,
-    ) -> Self {
-        Self::build(
-            NameDialogState::Single {
-                rename: InlineRenameState::new(original),
-                resolved: false,
-            },
-            SharedString::new_static("Rename"),
-            "Name",
-            "New name",
-            None,
-            window,
-            cx,
-            NameValidator::Single(Rc::new(validate)),
-            NameDialogCommit::Plain(Rc::new(on_commit)),
-            Rc::new(on_cancel),
-        )
-    }
-
-    pub fn new_create(
-        parent: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        validate: impl Fn(&Path) -> Result<(), OperationFailure> + 'static,
-        on_commit: impl Fn(PathBuf, &mut Window, &mut App) + 'static,
-        on_cancel: impl Fn(&mut Window, &mut App) + 'static,
-    ) -> Self {
-        Self::build(
-            NameDialogState::Single {
-                rename: InlineRenameState::new_create(parent),
-                resolved: false,
-            },
-            SharedString::new_static("New folder"),
-            "Name",
-            "Folder name",
-            None,
-            window,
-            cx,
-            NameValidator::Single(Rc::new(validate)),
-            NameDialogCommit::Plain(Rc::new(on_commit)),
-            Rc::new(on_cancel),
-        )
-    }
-
-    /// Like [`Self::new`], but hands the dialog token to `on_commit` so deferred
-    /// callbacks can reject stale commits after Escape or a replacement dialog.
-    pub fn new_with_token(
-        original: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        validate: impl Fn(&Path) -> Result<(), OperationFailure> + 'static,
-        on_commit: impl Fn(NameDialogToken, PathBuf, &mut Window, &mut App) + 'static,
-        on_cancel: impl Fn(&mut Window, &mut App) + 'static,
-    ) -> Self {
-        Self::new_rename_with_token(
-            original,
-            false,
-            window,
-            cx,
-            validate,
-            on_commit,
-            on_cancel,
-        )
-    }
-
-    /// Rename dialog that knows whether the entry is a folder. Files open with
-    /// only the base name selected so the extension is kept by default; folders
-    /// keep their whole name editable.
-    pub fn new_rename_with_token(
-        original: PathBuf,
-        is_dir: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        validate: impl Fn(&Path) -> Result<(), OperationFailure> + 'static,
-        on_commit: impl Fn(NameDialogToken, PathBuf, &mut Window, &mut App) + 'static,
-        on_cancel: impl Fn(&mut Window, &mut App) + 'static,
-    ) -> Self {
-        Self::build(
-            NameDialogState::Single {
-                rename: InlineRenameState::new_for_entry(original, is_dir),
-                resolved: false,
-            },
-            SharedString::new_static("Rename"),
-            "Name",
-            "New name",
-            None,
-            window,
-            cx,
-            NameValidator::Single(Rc::new(validate)),
-            NameDialogCommit::WithToken(Rc::new(on_commit)),
-            Rc::new(on_cancel),
-        )
-    }
-
     /// Batch rename dialog for multiple selected entries. Extensions are kept
     /// per item; the pattern may use `{name}` and `{n}`.
     pub fn new_batch_with_token(
@@ -1081,32 +983,6 @@ impl NameDialog {
             cx,
             NameValidator::Batch(Rc::new(validate)),
             NameDialogCommit::BatchWithToken(Rc::new(on_commit)),
-            Rc::new(on_cancel),
-        )
-    }
-
-    /// Like [`Self::new_create`], with the token passed to `on_commit`.
-    pub fn new_create_with_token(
-        parent: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        validate: impl Fn(&Path) -> Result<(), OperationFailure> + 'static,
-        on_commit: impl Fn(NameDialogToken, PathBuf, &mut Window, &mut App) + 'static,
-        on_cancel: impl Fn(&mut Window, &mut App) + 'static,
-    ) -> Self {
-        Self::build(
-            NameDialogState::Single {
-                rename: InlineRenameState::new_create(parent),
-                resolved: false,
-            },
-            SharedString::new_static("New folder"),
-            "Name",
-            "Folder name",
-            None,
-            window,
-            cx,
-            NameValidator::Single(Rc::new(validate)),
-            NameDialogCommit::WithToken(Rc::new(on_commit)),
             Rc::new(on_cancel),
         )
     }
@@ -1168,10 +1044,9 @@ impl NameDialog {
             NameDialogState::Single { rename, .. } => {
                 (rename.value.clone(), rename.initial_selection())
             }
-            NameDialogState::Batch { rename, .. } => (
-                rename.pattern.clone(),
-                Some(0..rename.pattern.len()),
-            ),
+            NameDialogState::Batch { rename, .. } => {
+                (rename.pattern.clone(), Some(0..rename.pattern.len()))
+            }
         };
         let state = cx.new(|_| mode);
         let input = cx.new(|cx| {
@@ -1369,7 +1244,7 @@ impl NameDialog {
             if initial_focus.replace(false) {
                 input.focus_handle(cx).focus(window, cx);
             }
-            let tokens = cx.theme().semantic_tokens();
+            let tokens = crate::theme::semantic_tokens(cx);
             let (error, batch_view) = {
                 let current = state_for_render.read(cx);
                 let error = current.error();
@@ -1474,9 +1349,11 @@ impl NameDialog {
                                 )
                             })
                             .when_some(error, |this, error| {
-                                this.child(error_alert(
+                                this.child(banner(
                                     ("name-dialog-error", token.as_u64()),
+                                    MessageKind::Error,
                                     error,
+                                    cx,
                                 ))
                             })
                             .focus_trap(("name-dialog-focus", token.as_u64()), &focus_handle),
@@ -1517,4 +1394,310 @@ impl Render for NameDialog {
         // the retained lifecycle/token handle for the caller.
         div().id("name-dialog-anchor")
     }
+}
+
+/// Minimal GPUI-kit confirmation modal shared by permissions and other
+/// elevated actions.
+pub fn open_confirm_dialog(
+    window: &mut Window,
+    cx: &mut App,
+    title: SharedString,
+    message: SharedString,
+    confirm_label: SharedString,
+    on_confirm: impl Fn(&mut Window, &mut App) + 'static,
+    on_cancel: impl Fn(&mut Window, &mut App) + 'static,
+) {
+    let scope_focus = cx.focus_handle();
+    let initial_focus = Cell::new(true);
+    let confirm_callback: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(on_confirm);
+    let cancel_callback: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(on_cancel);
+    let confirm = idempotent_handler(
+        Rc::new(Cell::new(false)),
+        Rc::new(move |window: &mut Window, cx: &mut App| {
+            confirm_callback(window, cx);
+            true
+        }),
+    );
+    let dismiss = idempotent_handler(
+        Rc::new(Cell::new(false)),
+        Rc::new(move |window: &mut Window, cx: &mut App| {
+            cancel_callback(window, cx);
+            true
+        }),
+    );
+    let on_confirm_action = {
+        let confirm = confirm.clone();
+        Rc::new(move |_: &ConfirmDialogAction, window: &mut Window, cx: &mut App| {
+            if confirm(window, cx) {
+                window.close_dialog(cx);
+            }
+        })
+    };
+    let on_cancel_action = {
+        let dismiss = dismiss.clone();
+        Rc::new(move |_: &CancelDialogAction, window: &mut Window, cx: &mut App| {
+            if dismiss(window, cx) {
+                window.close_dialog(cx);
+            }
+        })
+    };
+    let confirm_click = close_click(confirm);
+    let dismiss_click = close_click(dismiss);
+    let title_for_render = title.clone();
+    let message_for_render = message.clone();
+    window.open_dialog(cx, move |dialog, window, cx| {
+        if initial_focus.replace(false) {
+            scope_focus.focus(window, cx);
+        }
+        let tokens = crate::theme::semantic_tokens(cx);
+        let title = title_for_render.clone();
+        let message = message_for_render.clone();
+        let confirm_label = confirm_label.clone();
+        let confirm_click = confirm_click.clone();
+        let dismiss_click = dismiss_click.clone();
+        dialog_surface(
+            dialog
+                .keyboard(false)
+                .overlay_closable(false)
+                .title(dialog_title(title, cx))
+                .child(
+                    div()
+                        .id("confirm-dialog-content")
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(tokens.spacing.md)
+                        .track_focus(&scope_focus)
+                        .key_context(DIALOG_CONTEXT)
+                        .on_action(action_listener(on_confirm_action.clone()))
+                        .on_action(action_listener(on_cancel_action.clone()))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_size(tokens.typography.md.size)
+                                .child(message),
+                        ),
+                )
+                .footer(
+                    div()
+                        .id("confirm-dialog-footer")
+                        .key_context(DIALOG_CONTEXT)
+                        .on_action(action_listener(on_confirm_action.clone()))
+                        .on_action(action_listener(on_cancel_action.clone()))
+                        .child(
+                            DialogFooter::new()
+                                .child(
+                                    dialog_text("confirm-dialog-cancel", "Cancel", cx)
+                                        .on_click(click_listener(dismiss_click)),
+                                )
+                                .child(
+                                    filled_button("confirm-dialog-ok", confirm_label, cx)
+                                        .on_click(click_listener(confirm_click)),
+                                ),
+                        ),
+                ),
+            cx,
+        )
+    });
+}
+
+/// One-button informational modal for permission failures.
+pub fn open_alert_dialog(
+    window: &mut Window,
+    cx: &mut App,
+    title: SharedString,
+    message: SharedString,
+    on_close: impl Fn(&mut Window, &mut App) + 'static,
+) {
+    let scope_focus = cx.focus_handle();
+    let initial_focus = Cell::new(true);
+    let close_callback: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(on_close);
+    let close = idempotent_handler(
+        Rc::new(Cell::new(false)),
+        Rc::new(move |window: &mut Window, cx: &mut App| {
+            close_callback(window, cx);
+            true
+        }),
+    );
+    let on_confirm = {
+        let close = close.clone();
+        Rc::new(move |_: &ConfirmDialogAction, window: &mut Window, cx: &mut App| {
+            if close(window, cx) {
+                window.close_dialog(cx);
+            }
+        })
+    };
+    let on_cancel = {
+        let close = close.clone();
+        Rc::new(move |_: &CancelDialogAction, window: &mut Window, cx: &mut App| {
+            if close(window, cx) {
+                window.close_dialog(cx);
+            }
+        })
+    };
+    let close_click = close_click(close);
+    window.open_dialog(cx, move |dialog, window, cx| {
+        if initial_focus.replace(false) {
+            scope_focus.focus(window, cx);
+        }
+        let tokens = crate::theme::semantic_tokens(cx);
+        let title = title.clone();
+        let message = message.clone();
+        let close_click = close_click.clone();
+        dialog_surface(
+            dialog
+                .keyboard(false)
+                .overlay_closable(false)
+                .title(dialog_title(title, cx))
+                .child(
+                    div()
+                        .id("alert-dialog-content")
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(tokens.spacing.md)
+                        .track_focus(&scope_focus)
+                        .key_context(DIALOG_CONTEXT)
+                        .on_action(action_listener(on_confirm.clone()))
+                        .on_action(action_listener(on_cancel.clone()))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_size(tokens.typography.md.size)
+                                .child(message),
+                        ),
+                )
+                .footer(
+                    div()
+                        .id("alert-dialog-footer")
+                        .key_context(DIALOG_CONTEXT)
+                        .on_action(action_listener(on_confirm.clone()))
+                        .on_action(action_listener(on_cancel.clone()))
+                        .child(
+                            DialogFooter::new().child(
+                                filled_button("alert-dialog-ok", "OK", cx)
+                                    .on_click(click_listener(close_click)),
+                            ),
+                        ),
+                ),
+            cx,
+        )
+    });
+}
+
+/// Ownership editor: two compact inputs prefilled with the current names.
+pub fn open_ownership_dialog(
+    window: &mut Window,
+    cx: &mut App,
+    current_user: SharedString,
+    current_group: SharedString,
+    on_confirm: impl Fn(SharedString, SharedString, &mut Window, &mut App) + 'static,
+    on_cancel: impl Fn(&mut Window, &mut App) + 'static,
+) {
+    let scope_focus = cx.focus_handle();
+    let initial_focus = Cell::new(true);
+    let user_input = cx.new(|cx| {
+        let mut state = InputState::new(window, cx).placeholder("User name or ID");
+        state.set_value(current_user.to_string(), window, cx);
+        state
+    });
+    let group_input = cx.new(|cx| {
+        let mut state = InputState::new(window, cx).placeholder("Group name or ID");
+        state.set_value(current_group.to_string(), window, cx);
+        state
+    });
+    let confirm_callback = Rc::new(on_confirm);
+    let cancel_callback: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(on_cancel);
+    let confirm = idempotent_handler(
+        Rc::new(Cell::new(false)),
+        {
+            let user_input = user_input.clone();
+            let group_input = group_input.clone();
+            Rc::new(move |window: &mut Window, cx: &mut App| {
+                let user = user_input.read(cx).value().trim().to_string();
+                let group = group_input.read(cx).value().trim().to_string();
+                confirm_callback(SharedString::from(user), SharedString::from(group), window, cx);
+                true
+            })
+        },
+    );
+    let dismiss = idempotent_handler(
+        Rc::new(Cell::new(false)),
+        Rc::new(move |window: &mut Window, cx: &mut App| {
+            cancel_callback(window, cx);
+            true
+        }),
+    );
+    let on_confirm_action = {
+        let confirm = confirm.clone();
+        Rc::new(move |_: &ConfirmDialogAction, window: &mut Window, cx: &mut App| {
+            if confirm(window, cx) {
+                window.close_dialog(cx);
+            }
+        })
+    };
+    let on_cancel_action = {
+        let dismiss = dismiss.clone();
+        Rc::new(move |_: &CancelDialogAction, window: &mut Window, cx: &mut App| {
+            if dismiss(window, cx) {
+                window.close_dialog(cx);
+            }
+        })
+    };
+    let confirm_click = close_click(confirm);
+    let cancel_click = close_click(dismiss);
+    window.open_dialog(cx, move |dialog, window, cx| {
+        if initial_focus.replace(false) {
+            user_input.focus_handle(cx).focus(window, cx);
+        }
+        let tokens = crate::theme::semantic_tokens(cx);
+        let confirm_click = confirm_click.clone();
+        let cancel_click = cancel_click.clone();
+        dialog_surface(
+            dialog
+                .keyboard(false)
+                .overlay_closable(false)
+                .title(dialog_title("Change ownership", cx))
+                .child(
+                    div()
+                        .id("ownership-dialog-content")
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(tokens.spacing.sm)
+                        .track_focus(&scope_focus)
+                        .key_context(DIALOG_CONTEXT)
+                        .on_action(action_listener(on_confirm_action.clone()))
+                        .on_action(action_listener(on_cancel_action.clone()))
+                        .child(div().text_size(tokens.typography.xs.size).text_color(tokens.colors.muted_foreground).child("User"))
+                        .child(Input::new(&user_input).w_full())
+                        .child(div().text_size(tokens.typography.xs.size).text_color(tokens.colors.muted_foreground).child("Group"))
+                        .child(Input::new(&group_input).w_full()),
+                )
+                .footer(
+                    div()
+                        .id("ownership-dialog-footer")
+                        .key_context(DIALOG_CONTEXT)
+                        .on_action(action_listener(on_confirm_action.clone()))
+                        .on_action(action_listener(on_cancel_action.clone()))
+                        .child(
+                            DialogFooter::new()
+                                .child(
+                                    dialog_text("ownership-cancel", "Cancel", cx)
+                                        .on_click(click_listener(cancel_click)),
+                                )
+                                .child(
+                                    filled_button("ownership-ok", "Continue", cx)
+                                        .on_click(click_listener(confirm_click)),
+                                ),
+                        ),
+                ),
+            cx,
+        )
+    });
 }

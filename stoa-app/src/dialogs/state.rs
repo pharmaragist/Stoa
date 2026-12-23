@@ -627,7 +627,11 @@ impl BatchRenameState {
         let mut error = None;
         let mut targets = Vec::new();
         let mut seen = HashSet::new();
-        let sources: HashSet<PathBuf> = self.items.iter().map(|item| item.original.clone()).collect();
+        let sources: HashSet<PathBuf> = self
+            .items
+            .iter()
+            .map(|item| item.original.clone())
+            .collect();
         let total = self.items.len();
         for (index, item) in self.items.iter().enumerate() {
             let Some((name, _unchanged)) = item.target_name(trimmed, index) else {
@@ -655,9 +659,8 @@ impl BatchRenameState {
         }
         if error.is_none() {
             let hidden = total.saturating_sub(rows.len());
-            self.more_label = (hidden > 0).then(|| {
-                SharedString::from(format!("and {hidden} more selected item(s)"))
-            });
+            self.more_label = (hidden > 0)
+                .then(|| SharedString::from(format!("and {hidden} more selected item(s)")));
             self.preview = Rc::new(rows);
             self.error = None;
         } else {
@@ -671,7 +674,11 @@ impl BatchRenameState {
         let trimmed = self.pattern.trim();
         let mut operations = Vec::new();
         let mut seen = HashSet::new();
-        let sources: HashSet<PathBuf> = self.items.iter().map(|item| item.original.clone()).collect();
+        let sources: HashSet<PathBuf> = self
+            .items
+            .iter()
+            .map(|item| item.original.clone())
+            .collect();
         for (index, item) in self.items.iter().enumerate() {
             let Some((name, _)) = item.target_name(trimmed, index) else {
                 return Err("Enter a valid name pattern".to_owned());
@@ -915,6 +922,98 @@ mod tests {
     use std::os::unix::ffi::OsStringExt;
 
     use super::*;
+
+    #[test]
+    fn extension_split_preserves_stem_for_common_names() {
+        assert_eq!(split_extension("report.pdf"), ("report", ".pdf"));
+        assert_eq!(split_extension("archive.tar.gz"), ("archive.tar", ".gz"));
+        assert_eq!(split_extension(".gitignore"), (".gitignore", ""));
+        assert_eq!(split_extension("Makefile"), ("Makefile", ""));
+        assert_eq!(split_extension("trailing."), ("trailing.", ""));
+    }
+
+    #[test]
+    fn rename_state_selects_stem_and_preserves_extension_on_commit() {
+        let mut state = InlineRenameState::new_for_entry(PathBuf::from("/tmp/photo.jpg"), false);
+        assert_eq!(state.initial_selection(), Some(0..5));
+        state.set_value("holiday.jpg");
+        let commit = state.commit().expect("rename");
+        assert_eq!(commit.target(), Path::new("/tmp/holiday.jpg"));
+        assert_eq!(
+            commit.operation(),
+            Some(Operation::Rename {
+                from: PathBuf::from("/tmp/photo.jpg"),
+                to: PathBuf::from("/tmp/holiday.jpg"),
+            })
+        );
+    }
+
+    #[test]
+    fn rename_state_for_directory_keeps_full_name_selection() {
+        let state = InlineRenameState::new_for_entry(PathBuf::from("/tmp/Projects"), true);
+        assert_eq!(state.initial_selection(), None);
+    }
+
+    #[test]
+    fn batch_rename_preserves_extensions_and_numbers_results() {
+        let mut state = BatchRenameState::new(vec![
+            (PathBuf::from("/tmp/a.png"), false),
+            (PathBuf::from("/tmp/b.png"), false),
+            (PathBuf::from("/tmp/dir"), true),
+        ]);
+        state.set_pattern("{name}-{n}");
+        let commit = state.commit().expect("commit");
+        assert_eq!(
+            commit,
+            BatchRenameCommit::Replacements(vec![
+                (PathBuf::from("/tmp/a.png"), PathBuf::from("/tmp/a-1.png")),
+                (PathBuf::from("/tmp/b.png"), PathBuf::from("/tmp/b-2.png")),
+                (PathBuf::from("/tmp/dir"), PathBuf::from("/tmp/dir-3")),
+            ])
+        );
+    }
+
+    #[test]
+    fn batch_rename_rejects_duplicate_targets() {
+        let mut state = BatchRenameState::new(vec![
+            (PathBuf::from("/tmp/a.txt"), false),
+            (PathBuf::from("/tmp/b.txt"), false),
+        ]);
+        state.set_pattern("same");
+        assert!(state.commit().is_none());
+        assert_eq!(
+            state.error.as_deref(),
+            Some("Names must be unique — add {n} to the pattern")
+        );
+    }
+
+    #[test]
+    fn batch_rename_rejects_targets_of_other_selected_items() {
+        let mut state = BatchRenameState::new(vec![
+            (PathBuf::from("/tmp/a.txt"), false),
+            (PathBuf::from("/tmp/b.txt"), false),
+        ]);
+        state.set_pattern("b");
+        assert!(state.commit().is_none());
+        assert_eq!(
+            state.error.as_deref(),
+            Some("A new name conflicts with another selected item")
+        );
+    }
+
+    #[test]
+    fn batch_rename_keeps_dotfiles_whole() {
+        let mut state = BatchRenameState::new(vec![(PathBuf::from("/tmp/.env"), false)]);
+        state.set_pattern("{name}.local");
+        let commit = state.commit().expect("commit");
+        assert_eq!(
+            commit,
+            BatchRenameCommit::Replacements(vec![(
+                PathBuf::from("/tmp/.env"),
+                PathBuf::from("/tmp/.env.local")
+            )])
+        );
+    }
 
     fn non_utf8_path() -> PathBuf {
         PathBuf::from(OsString::from_vec(b"a\xffb".to_vec()))

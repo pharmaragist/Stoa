@@ -1,8 +1,10 @@
+use std::ffi::OsString;
+
 use super::*;
 
 impl Workspace {
     pub(super) fn begin_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.rename.is_some() {
+        if self.rename.is_some() || self.list.read(cx).is_editing() {
             return;
         }
         let (entries, focused) = {
@@ -14,57 +16,13 @@ impl Workspace {
             return;
         }
         let Some(entry) = focused.or_else(|| entries.into_iter().next()) else {
-            self.report(&"Select an item to rename", cx);
+            self.report(MessageKind::Warning, "Select an item to rename", cx);
             return;
         };
-        let source = entry.path;
-        let is_dir = entry.is_dir();
-        let validate_runner = self.runner.clone();
-        let validate_source = source.clone();
-        let this = cx.entity().downgrade();
-        let window_handle = self.window;
-        let commit_this = this.clone();
-        let commit_source = source.clone();
-        let cancel_this = this;
-        let view = cx.new(|cx| {
-            NameDialog::new_rename_with_token(
-                source,
-                is_dir,
-                window,
-                cx,
-                move |target| validate_runner.check_rename(&validate_source, target),
-                move |token: NameDialogToken, target, _, app| {
-                    let this = commit_this.clone();
-                    let source = commit_source.clone();
-                    defer_with_window(app, window_handle, this, move |this, window, cx| {
-                        if this.rename.as_ref().map(|dialog| dialog.read(cx).token()) != Some(token)
-                        {
-                            return;
-                        }
-                        this.rename = None;
-                        this.focus_list(window, cx);
-                        this.enqueue_operation(
-                            Operation::Rename {
-                                from: source,
-                                to: target,
-                            },
-                            window,
-                            cx,
-                        );
-                    });
-                },
-                move |_, app| {
-                    let this = cancel_this.clone();
-                    defer_with_window(app, window_handle, this, |this, window, cx| {
-                        this.rename = None;
-                        this.focus_list(window, cx);
-                        cx.notify();
-                    });
-                },
-            )
+        let path = entry.path;
+        self.list.update(cx, |list, cx| {
+            list.begin_inline_rename_path(&path, window, cx)
         });
-        self.rename = Some(view);
-        cx.notify();
     }
 
     fn begin_batch_rename(
@@ -75,7 +33,10 @@ impl Workspace {
     ) {
         let items: Vec<(PathBuf, bool)> = entries
             .into_iter()
-            .map(|entry| (entry.path, entry.is_dir()))
+            .map(|entry| {
+                let is_dir = entry.is_dir();
+                (entry.path, is_dir)
+            })
             .collect();
         let validate_runner = self.runner.clone();
         let this = cx.entity().downgrade();
@@ -103,11 +64,7 @@ impl Workspace {
                         this.rename = None;
                         this.focus_list(window, cx);
                         for (from, to) in replacements {
-                            this.enqueue_operation(
-                                Operation::Rename { from, to },
-                                window,
-                                cx,
-                            );
+                            this.enqueue_operation(Operation::Rename { from, to }, window, cx);
                         }
                     });
                 },
@@ -126,45 +83,36 @@ impl Workspace {
     }
 
     pub(super) fn begin_create_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.rename.is_some() {
+        if self.list.read(cx).is_editing() {
             return;
         }
         let parent = self.current_dir(cx);
-        let validate_runner = self.runner.clone();
-        let this = cx.entity().downgrade();
-        let window_handle = self.window;
-        let commit_this = this.clone();
-        let cancel_this = this;
-        let view = cx.new(|cx| {
-            NameDialog::new_create_with_token(
-                parent,
-                window,
-                cx,
-                move |target| validate_runner.check_create(target),
-                move |token: NameDialogToken, path, _, app| {
-                    let this = commit_this.clone();
-                    defer_with_window(app, window_handle, this, move |this, window, cx| {
-                        if this.rename.as_ref().map(|dialog| dialog.read(cx).token()) != Some(token)
-                        {
-                            return;
-                        }
-                        this.rename = None;
-                        this.focus_list(window, cx);
-                        this.enqueue_operation(Operation::CreateFolder { path }, window, cx);
-                    });
-                },
-                move |_, app| {
-                    let this = cancel_this.clone();
-                    defer_with_window(app, window_handle, this, |this, window, cx| {
-                        this.rename = None;
-                        this.focus_list(window, cx);
-                        cx.notify();
-                    });
-                },
-            )
-        });
-        self.rename = Some(view);
-        cx.notify();
+        let path = self.unique_folder_path(&parent, cx);
+        self.pending_inline_rename = Some(path.clone());
+        self.enqueue_operation(Operation::CreateFolder { path }, window, cx);
+    }
+
+    fn unique_folder_path(&self, parent: &Path, cx: &App) -> PathBuf {
+        let existing: std::collections::HashSet<OsString> = self
+            .list
+            .read(cx)
+            .entries()
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect();
+        let mut index = 1usize;
+        loop {
+            let name = if index == 1 {
+                OsString::from("New folder")
+            } else {
+                OsString::from(format!("New folder ({index})"))
+            };
+            let candidate = parent.join(&name);
+            if !existing.contains(&name) && !candidate.exists() {
+                return candidate;
+            }
+            index += 1;
+        }
     }
 
     pub(super) fn begin_create_from_template(
@@ -173,11 +121,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.rename.is_some() {
+        if self.rename.is_some() || self.list.read(cx).is_editing() {
             return;
         }
         let Some(template_name) = template.file_name().map(|name| name.to_os_string()) else {
-            self.report(&"Template has no file name", cx);
+            self.report(MessageKind::Warning, "Template has no file name", cx);
             return;
         };
         let parent = self.current_dir(cx);
@@ -269,9 +217,10 @@ impl Workspace {
         snapshot: SettingsSnapshot,
         cx: &mut Context<Self>,
     ) {
-        let display = DisplayOptions::new(
+        let display = DisplayOptions::with_folder_thumbnails(
             snapshot.show_icons,
             snapshot.show_thumbnails,
+            snapshot.show_folder_thumbnails,
             snapshot.icon_size_scale(),
             snapshot.view_mode,
         );
@@ -284,8 +233,14 @@ impl Workspace {
             nav.set_always_show_breadcrumbs(snapshot.always_show_breadcrumbs, cx);
         });
         self.preview.update(cx, |preview, cx| {
-            preview.apply_settings(snapshot.preview_mode, snapshot.preview_width, cx)
+            preview.apply_settings(
+                snapshot.preview_mode,
+                snapshot.preview_width,
+                snapshot.show_folder_thumbnails,
+                cx,
+            )
         });
+        stoa_app::theme::set_reduced_motion(cx, snapshot.reduced_motion);
     }
 
     pub(super) fn apply_settings(&mut self, snapshot: SettingsSnapshot, cx: &mut Context<Self>) {
@@ -307,66 +262,68 @@ impl Workspace {
         self.settings.update(snapshot);
         self.settings.queue_write(cx.background_executor());
         self.apply_visual_settings(snapshot, cx);
-        if let Some(popup) = self.settings_popup.clone() {
-            popup.update(cx, |popup, cx| popup.sync_external_view_mode(view_mode, cx));
+        if let Some(settings_window) = self.settings_window.as_ref() {
+            settings_window
+                .view
+                .update(cx, |window, cx| window.sync_external_view_mode(view_mode, cx));
         }
     }
 
-    pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_popup.is_some() {
+    pub(super) fn open_settings(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(settings_window) = self.settings_window.as_ref() {
+            let _ = settings_window
+                .window
+                .update(cx, |_, window, _| window.activate_window());
             return;
         }
-        let popup = SettingsPopup::new(self.settings.clone(), window, cx);
+        let opened = match open_settings_window(self.settings.clone(), cx) {
+            Ok(opened) => opened,
+            Err(error) => {
+                self.report_error(&error, cx);
+                return;
+            }
+        };
+        let settings_window_id = opened.window.window_id();
+        let weak = opened.view.downgrade();
+        self.subscriptions.push(cx.on_window_closed(move |app, closed_id| {
+            if closed_id != settings_window_id {
+                return;
+            }
+            if let Some(view) = weak.upgrade() {
+                let _ = view.update(app, |this, cx| this.handle_external_close(cx));
+            }
+        }));
         self.subscriptions.push(cx.subscribe(
-            &popup,
+            &opened.view,
             |this: &mut Self, _, event: &SettingsEvent, cx| match event {
                 SettingsEvent::Changed(snapshot) => this.apply_settings(*snapshot, cx),
                 SettingsEvent::Closed => {
-                    this.settings_popup = None;
+                    this.settings_window = None;
                     let window = this.window;
                     let this = cx.entity().downgrade();
                     defer_with_window(cx, window, this, |this, window, cx| {
+                        window.activate_window();
                         this.focus_list(window, cx);
                     });
                 }
             },
         ));
-        self.settings_popup = Some(popup);
+        self.settings_window = Some(opened);
         cx.notify();
     }
 
-    pub(super) fn open_properties(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.properties.is_some() {
-            return;
-        }
-        let entries = self.list.read(cx).selected_entries();
-        if entries.is_empty() {
-            self.report(&"Select items to inspect", cx);
-            return;
-        }
-        let this = cx.entity().downgrade();
-        let window_handle = self.window;
-        let popup = PropertiesPopup::with_close_callback(entries, window, cx, move |_, app| {
-            let this = this.clone();
-            defer_with_window(app, window_handle, this, |this, window, cx| {
-                this.properties = None;
-                this.focus_list(window, cx);
-            });
-        });
-        self.properties = Some(popup);
-        cx.notify();
-    }
 
     pub(super) fn open_change_default(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.default_app.is_some() {
-            return;
-        }
         let Some(entry) = self.primary_entry(cx) else {
-            self.report(&"Select a file to change its default app", cx);
+            self.report(
+                MessageKind::Warning,
+                "Select a file to change its default app",
+                cx,
+            );
             return;
         };
         let Some(mime) = crate::display::mime_from_name(&entry.path) else {
-            self.report(&"Cannot determine this file type", cx);
+            self.report(MessageKind::Warning, "Cannot determine this file type", cx);
             return;
         };
         let apps = open_with::apps_with_all(open_with::apps_for_entries(
@@ -375,27 +332,31 @@ impl Workspace {
         ));
         let this = cx.entity().downgrade();
         let window_handle = self.window;
-        self.show_app_picker(apps, mime.clone(), window, cx, move |app, app_cx| {
-            let desktop = app.desktop_entry.clone();
-            let mime = mime.clone();
-            defer_with_window(
-                app_cx,
-                window_handle,
-                this.clone(),
-                move |this, _window, cx| {
-                    this.set_default_app(mime.clone(), desktop.clone(), cx);
-                },
-            );
-        });
+        self.show_app_picker(
+            "Default application",
+            apps,
+            mime.clone(),
+            window,
+            cx,
+            move |app, app_cx| {
+                let desktop = app.desktop_entry.clone();
+                let mime = mime.clone();
+                defer_with_window(
+                    app_cx,
+                    window_handle,
+                    this.clone(),
+                    move |this, _window, cx| {
+                        this.set_default_app(mime.clone(), desktop.clone(), cx);
+                    },
+                );
+            },
+        );
     }
 
     pub(super) fn open_app_chooser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.default_app.is_some() {
-            return;
-        }
         let paths = self.absolute_paths(self.selected_paths(cx), cx);
         if paths.is_empty() {
-            self.report(&"Select an item to open", cx);
+            self.report(MessageKind::Warning, "Select an item to open", cx);
             return;
         }
         let focus = self.list.read(cx).focused_entry().cloned();
@@ -409,7 +370,7 @@ impl Workspace {
             open_with::apps_with_all(open_with::apps_for_entries(&entries, primary.as_ref()));
         let window_handle = self.window;
         let this = cx.entity().downgrade();
-        self.show_app_picker(apps, mime, window, cx, move |app, app_cx| {
+        self.show_app_picker("Open with", apps, mime, window, cx, move |app, app_cx| {
             let desktop = app.desktop_entry.clone();
             let paths = paths.clone();
             defer_with_window(
@@ -425,29 +386,26 @@ impl Workspace {
 
     fn show_app_picker(
         &mut self,
+        title: &'static str,
         apps: Vec<open_with::App>,
         mime: String,
         window: &mut Window,
         cx: &mut Context<Self>,
         on_pick: impl Fn(&open_with::App, &mut App) + 'static,
     ) {
+        if self.operations_open {
+            self.operations_open = false;
+            cx.notify();
+        }
         let this = cx.entity().downgrade();
         let window_handle = self.window;
-        let popup = AppPicker::new(
-            apps,
-            mime,
-            window,
-            cx,
-            move |app, _, app_cx| on_pick(app, app_cx),
-            move |_, app_cx| {
+        self.preview.update(cx, |preview, cx| {
+            preview.show_app_picker(title, apps, mime, window, cx, on_pick, move |app_cx| {
                 defer_with_window(app_cx, window_handle, this.clone(), |this, window, cx| {
-                    this.default_app = None;
                     this.focus_list(window, cx);
                 });
-            },
-        );
-        self.default_app = Some(popup);
-        cx.notify();
+            });
+        });
     }
 
     fn set_default_app(&mut self, mime: String, desktop_entry: PathBuf, cx: &mut Context<Self>) {
@@ -458,8 +416,8 @@ impl Workspace {
                 .spawn(async move { open_with::set_default(&mime, &desktop_entry) })
                 .await;
             let _ = this.update(cx, |this, cx| match result {
-                Ok(()) => this.report(&"Default application changed", cx),
-                Err(error) => this.report(&error, cx),
+                Ok(()) => this.report(MessageKind::Success, "Default application changed", cx),
+                Err(error) => this.report_error(&error, cx),
             });
         })
         .detach();
@@ -472,9 +430,13 @@ impl Workspace {
 
     pub(super) fn pin_current(&mut self, cx: &mut Context<Self>) {
         let path = self.current_dir(cx);
+        self.pin_folder(path, cx);
+    }
+
+    pub(super) fn pin_folder(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.sidebar
-            .update(cx, |sidebar, cx| sidebar.pin(path.clone(), cx));
-        self.report(&"Pinned current folder", cx);
+            .update(cx, |sidebar, cx| sidebar.pin(path, cx));
+        self.report(MessageKind::Success, "Added to Places", cx);
     }
 
     #[cfg(debug_assertions)]
@@ -572,7 +534,7 @@ impl Workspace {
     pub(super) fn delete_permanently(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let paths = self.absolute_paths(self.selected_paths(cx), cx);
         if paths.is_empty() {
-            self.report(&"Select items to delete", cx);
+            self.report(MessageKind::Warning, "Select items to delete", cx);
             return;
         }
         let this = cx.entity().downgrade();

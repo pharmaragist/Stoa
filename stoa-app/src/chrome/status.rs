@@ -5,42 +5,23 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, anyhow, bail};
 
-use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AsyncApp, Context, IntoElement, ParentElement, Render, RenderOnce, SharedString, Styled,
-    WeakEntity, Window, div,
+    App, AsyncApp, Context, IntoElement, Render, RenderOnce, SharedString, Styled, WeakEntity,
+    Window,
 };
 use gpui_component::status_bar::StatusBar;
-use gpui_component::{ActiveTheme as _, h_flex};
 use stoa_core::api::{Backend, Entry};
 
-pub use crate::display::format_binary_size as format_bytes;
+use crate::display::format_binary_size;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StatusSnapshot {
     pub selected_count: usize,
     pub selected_bytes: u64,
     pub free_bytes: Option<u64>,
-    pub error: Option<String>,
-    pub free_space_error: Option<String>,
 }
 
 impl StatusSnapshot {
-    pub fn from_entries<'a>(
-        entries: impl IntoIterator<Item = &'a Entry>,
-        free_bytes: Option<u64>,
-        error: Option<String>,
-    ) -> Self {
-        let (selected_count, selected_bytes) = selection_totals(entries);
-        Self {
-            selected_count,
-            selected_bytes,
-            free_bytes,
-            error: stored_error(error),
-            free_space_error: None,
-        }
-    }
-
     pub fn selection_text(&self) -> String {
         if self.selected_count == 0 {
             return "No selection".to_owned();
@@ -48,23 +29,14 @@ impl StatusSnapshot {
         format!(
             "{} selected · {}",
             self.selected_count,
-            format_bytes(self.selected_bytes)
+            format_binary_size(self.selected_bytes)
         )
     }
 
     pub fn free_text(&self) -> String {
         match self.free_bytes {
-            Some(bytes) => format!("{} free", format_bytes(bytes)),
+            Some(bytes) => format!("{} free", format_binary_size(bytes)),
             None => "Free space unavailable".to_owned(),
-        }
-    }
-
-    pub fn error_text(&self) -> Option<String> {
-        match (&self.error, &self.free_space_error) {
-            (Some(error), Some(free_error)) => Some(format!("{error} · free space: {free_error}")),
-            (Some(error), None) => Some(error.clone()),
-            (None, Some(free_error)) => Some(format!("free space: {free_error}")),
-            (None, None) => None,
         }
     }
 }
@@ -77,23 +49,6 @@ fn selection_totals<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> (usize,
         bytes = bytes.saturating_add(entry.size);
     }
     (count, bytes)
-}
-
-fn display_error(error: &str) -> String {
-    if error.chars().any(char::is_control) {
-        error
-            .chars()
-            .map(|ch| if ch.is_control() { ' ' } else { ch })
-            .collect()
-    } else {
-        error.to_owned()
-    }
-}
-
-fn stored_error(error: Option<String>) -> Option<String> {
-    error
-        .map(|error| display_error(&error))
-        .filter(|error| !error.trim().is_empty())
 }
 
 fn error_message(error: &impl std::fmt::Display) -> String {
@@ -154,7 +109,6 @@ pub struct StatusView {
     snapshot: StatusSnapshot,
     selection_text: SharedString,
     free_text: SharedString,
-    error_text: Option<SharedString>,
     directory: Option<PathBuf>,
     free_space: Arc<dyn FreeSpaceProvider>,
     selection_generation: u64,
@@ -168,12 +122,10 @@ impl StatusView {
         let snapshot = StatusSnapshot::default();
         let selection_text = SharedString::from(snapshot.selection_text());
         let free_text = SharedString::from(snapshot.free_text());
-        let error_text = snapshot.error_text().map(SharedString::from);
         Self {
             snapshot,
             selection_text,
             free_text,
-            error_text,
             directory: None,
             free_space,
             selection_generation: 0,
@@ -186,7 +138,6 @@ impl StatusView {
     fn refresh_texts(&mut self) {
         self.selection_text = SharedString::from(self.snapshot.selection_text());
         self.free_text = SharedString::from(self.snapshot.free_text());
-        self.error_text = self.snapshot.error_text().map(SharedString::from);
     }
 
     pub fn snapshot(&self) -> &StatusSnapshot {
@@ -216,7 +167,6 @@ impl StatusView {
             && self.snapshot.selected_count == 0
             && self.snapshot.selected_bytes == 0
             && self.snapshot.free_bytes.is_none()
-            && self.snapshot.free_space_error.is_none()
         {
             return;
         }
@@ -224,7 +174,6 @@ impl StatusView {
         self.snapshot.selected_count = 0;
         self.snapshot.selected_bytes = 0;
         self.snapshot.free_bytes = None;
-        self.snapshot.free_space_error = None;
         self.refresh_texts();
         cx.notify();
         self.pending_probe = Some(path.to_path_buf());
@@ -256,18 +205,13 @@ impl StatusView {
                     {
                         let changed = match free_space {
                             Ok(bytes) => {
-                                let changed = this.snapshot.free_bytes != Some(bytes)
-                                    || this.snapshot.free_space_error.is_some();
+                                let changed = this.snapshot.free_bytes != Some(bytes);
                                 this.snapshot.free_bytes = Some(bytes);
-                                this.snapshot.free_space_error = None;
                                 changed
                             }
-                            Err(error) => {
-                                let error = stored_error(Some(error.to_string()));
-                                let changed = this.snapshot.free_bytes.is_some()
-                                    || this.snapshot.free_space_error != error;
+                            Err(_) => {
+                                let changed = this.snapshot.free_bytes.is_some();
                                 this.snapshot.free_bytes = None;
-                                this.snapshot.free_space_error = error;
                                 changed
                             }
                         };
@@ -282,24 +226,6 @@ impl StatusView {
         })
         .detach();
     }
-
-    pub fn set_error(&mut self, error: Option<String>, cx: &mut Context<Self>) {
-        let error = stored_error(error);
-        if self.snapshot.error == error {
-            return;
-        }
-        self.snapshot.error = error;
-        self.refresh_texts();
-        cx.notify();
-    }
-
-    pub fn clear_error(&mut self, cx: &mut Context<Self>) {
-        self.set_error(None, cx);
-    }
-
-    pub fn report_error(&mut self, error: &impl std::fmt::Display, cx: &mut Context<Self>) {
-        self.set_error(Some(error_message(error)), cx);
-    }
 }
 
 impl Render for StatusView {
@@ -307,7 +233,6 @@ impl Render for StatusView {
         StatusBarElement {
             selection_text: self.selection_text.clone(),
             free_text: self.free_text.clone(),
-            error_text: self.error_text.clone(),
         }
     }
 }
@@ -316,24 +241,15 @@ impl Render for StatusView {
 pub struct StatusBarElement {
     selection_text: SharedString,
     free_text: SharedString,
-    error_text: Option<SharedString>,
 }
 
 impl RenderOnce for StatusBarElement {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let tokens = cx.theme().semantic_tokens();
+        let tokens = crate::theme::semantic_tokens(cx);
         StatusBar::new()
             .border_0()
             .text_size(tokens.typography.xs.size)
             .left(self.selection_text)
-            .child(h_flex().when_some(self.error_text, |this, error| {
-                this.child(
-                    div()
-                        .text_ellipsis()
-                        .text_color(cx.theme().danger_foreground)
-                        .child(error),
-                )
-            }))
             .right(self.free_text)
     }
 }

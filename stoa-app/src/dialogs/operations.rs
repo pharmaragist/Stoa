@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use stoa_core::api::{
-    ApplyOptions, Backend, ConflictResolution, CoreError, Operation, OperationState, Plan,
-    Progress, ProgressSink, UndoToken,
+    ApplyOptions, Backend, ConflictReason, ConflictResolution, CoreError, Operation,
+    OperationState, Plan, Progress, ProgressSink, UndoToken,
 };
 
 use crate::dialogs::cancel::{CancelOperation, NoopCancel, OperationId, is_cancelled};
@@ -14,6 +14,7 @@ use crate::dialogs::state::{
     ConflictAction, ConflictDecision, OperationFailure, ProgressState, operation_label,
     operation_path,
 };
+use crate::elevated;
 
 static UNDO_LOCK: Mutex<()> = Mutex::new(());
 const COPY_SUFFIX: &str = " (copy)";
@@ -86,6 +87,41 @@ impl OperationRunner {
         })
     }
 
+    /// A denial is retried once with pkexec. No undo token is produced: the
+    /// privileged step is not reversible by the unprivileged backend.
+    fn elevated_apply(
+        &self,
+        operation: &Operation,
+        resolution: ConflictResolution,
+        sink: &ProgressSink,
+    ) -> Result<ApplyOutcome, OperationFailure> {
+        let path = operation_path(operation);
+        match elevated::apply(operation, resolution) {
+            Ok(()) => {
+                sink(Progress {
+                    state: OperationState::Done,
+                    done: 1,
+                    total: 1,
+                    path: None,
+                });
+                Ok(ApplyOutcome::Done(Vec::new()))
+            }
+            Err(error) => {
+                sink(Progress {
+                    state: OperationState::Failed,
+                    done: 0,
+                    total: 1,
+                    path: path.clone(),
+                });
+                Err(OperationFailure::new(
+                    operation_label(operation),
+                    path,
+                    format!("Elevation failed: {error}"),
+                ))
+            }
+        }
+    }
+
     pub fn plan(&self, operation: &Operation) -> Result<Plan, OperationFailure> {
         self.backend
             .plan(operation)
@@ -129,6 +165,9 @@ impl OperationRunner {
             .iter()
             .find(|conflict| decision_for(&decisions, &conflict.path).is_none());
         if let Some(conflict) = unresolved {
+            if conflict.reason == ConflictReason::PermissionDenied {
+                return self.elevated_apply(&plan.operation, plan_resolution(&decisions), &sink);
+            }
             return Err(OperationFailure::from_conflict(
                 &plan.operation,
                 &conflict.reason,
@@ -151,7 +190,9 @@ impl OperationRunner {
             });
             return Ok(ApplyOutcome::Done(Vec::new()));
         }
-        self.check_resolved_steps(&resolved, &decisions)?;
+        if self.check_resolved_steps(&resolved, &decisions)? {
+            return self.elevated_apply(&resolved.operation, plan_resolution(&decisions), &sink);
+        }
         // Validation replans steps; a cancel raised there is still authoritative.
         if is_cancelled(&cancel) {
             report_cancelled(&sink, total, 0, operation_path(&resolved.operation));
@@ -159,7 +200,7 @@ impl OperationRunner {
         }
         let options = ApplyOptions {
             resolution: plan_resolution(&decisions),
-            cancel,
+            cancel: cancel.clone(),
         };
         let path = operation_path(&resolved.operation);
         let last_done = Arc::new(AtomicU64::new(0));
@@ -199,6 +240,9 @@ impl OperationRunner {
                 });
                 Ok(ApplyOutcome::Cancelled)
             }
+            Err(CoreError::PermissionDenied(_)) if !is_cancelled(&cancel) => {
+                self.elevated_apply(&resolved.operation, plan_resolution(&decisions), &sink)
+            }
             Err(error) => {
                 let failure = OperationFailure::from_core(&resolved.operation, &error);
                 sink(Progress {
@@ -212,11 +256,13 @@ impl OperationRunner {
         }
     }
 
+    /// Returns true when a fresh plan shows a permission conflict that should
+    /// be retried with elevation rather than reported to the user.
     fn check_resolved_steps(
         &self,
         resolved: &Plan,
         decisions: &[ConflictDecision],
-    ) -> Result<(), OperationFailure> {
+    ) -> Result<bool, OperationFailure> {
         for step in &resolved.steps {
             let fresh = self
                 .backend
@@ -230,10 +276,13 @@ impl OperationRunner {
                         "conflict without a path",
                     ));
                 }
+                if conflict.reason == ConflictReason::PermissionDenied {
+                    return Ok(true);
+                }
                 if !operation_paths(step).contains(&conflict.path) {
                     continue;
                 }
-                let overwrite = matches!(conflict.reason, stoa_core::api::ConflictReason::Exists)
+                let overwrite = matches!(conflict.reason, ConflictReason::Exists)
                     && decision_for(decisions, &conflict.path)
                         .is_some_and(|decision| decision.action == ConflictAction::Overwrite);
                 if overwrite {
@@ -246,7 +295,7 @@ impl OperationRunner {
                 ));
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Syntax-only check for a typed rename target. Existence, missing sources

@@ -3,6 +3,7 @@ use gpui_component::SemanticThemeTokens;
 use serde::{Deserialize, Serialize};
 use stoa_core::api::EntryKind;
 
+use crate::settings::LIST_ICON_VISIBILITY_MIN_SCALE;
 use crate::system_icons;
 
 /// User-selected layout for the file list.
@@ -13,12 +14,6 @@ pub enum ViewMode {
     List,
     Grid,
 }
-
-/// List rows drop their leading visual entirely below this scale so compact
-/// lists stay dense and do no thumbnail work.
-pub const LIST_ICON_VISIBILITY_MIN_SCALE: f32 = 0.6;
-#[allow(dead_code)]
-pub const ICON_VISIBILITY_MIN_SCALE: f32 = LIST_ICON_VISIBILITY_MIN_SCALE;
 
 /// The option-level presentation chosen for a list row's leading visual.
 ///
@@ -55,6 +50,7 @@ pub(crate) enum EffectiveDisplayMode {
 pub struct DisplayOptions {
     show_icons: bool,
     show_thumbnails: bool,
+    show_folder_thumbnails: bool,
     icon_size_scale: f32,
     view_mode: ViewMode,
 }
@@ -64,6 +60,7 @@ impl Default for DisplayOptions {
         Self {
             show_icons: true,
             show_thumbnails: false,
+            show_folder_thumbnails: false,
             icon_size_scale: 1.0,
             view_mode: ViewMode::List,
         }
@@ -77,9 +74,20 @@ impl DisplayOptions {
         icon_size_scale: f32,
         view_mode: ViewMode,
     ) -> Self {
+        Self::with_folder_thumbnails(show_icons, show_thumbnails, true, icon_size_scale, view_mode)
+    }
+
+    pub fn with_folder_thumbnails(
+        show_icons: bool,
+        show_thumbnails: bool,
+        show_folder_thumbnails: bool,
+        icon_size_scale: f32,
+        view_mode: ViewMode,
+    ) -> Self {
         Self {
             show_icons,
             show_thumbnails,
+            show_folder_thumbnails,
             icon_size_scale: if icon_size_scale.is_finite() {
                 icon_size_scale
             } else {
@@ -126,6 +134,10 @@ impl DisplayOptions {
         matches!(self.effective_mode(), EffectiveDisplayMode::Thumbnails)
     }
 
+    pub fn show_folder_thumbnails(self) -> bool {
+        self.show_folder_thumbnails
+    }
+
     /// Whether plain icons are permitted as the per-entry fallback when a
     /// requested thumbnail cannot be produced.
     ///
@@ -155,18 +167,21 @@ impl DisplayOptions {
 
     /// Space between grid tiles, both between columns and between bands.
     pub fn grid_gap(self, tokens: &SemanticThemeTokens) -> Pixels {
-        tokens.spacing.lg
+        tokens.spacing.md
     }
 
     /// Minimum tile width before the grid wraps to fewer columns.
     pub fn grid_tile_width(self, tokens: &SemanticThemeTokens) -> Pixels {
-        self.grid_icon_size(tokens) + tokens.spacing.xl * 3.0
+        self.grid_icon_size(tokens) + tokens.spacing.xl * 2.0
     }
 
-    /// Height of one virtualized grid band: one image, one label, balanced
+    /// Height of one virtualized grid band: one image, one label, compact
     /// token padding, and the gap before the next band.
     pub fn grid_row_height(self, tokens: &SemanticThemeTokens) -> Pixels {
-        self.grid_icon_size(tokens) + tokens.typography.sm.line_height + tokens.spacing.xl * 2.0
+        self.grid_icon_size(tokens)
+            + tokens.typography.sm.line_height
+            + tokens.spacing.xl
+            + tokens.spacing.sm
     }
 
     /// Visible tile height inside a grid band, leaving a full gap between rows.
@@ -184,6 +199,20 @@ pub(crate) fn grid_columns(available: Pixels, tile_width: Pixels, gap: Pixels) -
     (f32::from(available + gap) / f32::from(span))
         .floor()
         .max(1.0) as usize
+}
+
+/// Grid columns for a content width measured by the workspace slot.
+pub(crate) fn grid_columns_for_width(
+    content_width: Pixels,
+    options: DisplayOptions,
+    tokens: &SemanticThemeTokens,
+) -> usize {
+    let gap = options.grid_gap(tokens);
+    grid_columns(
+        content_width - gap,
+        options.grid_tile_width(tokens),
+        gap,
+    )
 }
 
 struct IconPathSet {
@@ -340,22 +369,10 @@ pub(crate) fn icon_path(kind: EntryKind, mime: &str, name: &str) -> SharedString
     icon_path_from(kind, mime, name, &LIST_ICON_PATHS)
 }
 
-#[allow(dead_code)]
-pub(crate) fn icon_path_for_entry(entry: &stoa_core::api::Entry) -> SharedString {
-    let mime = crate::display::mime_essence(&entry.path);
-    icon_path(entry.kind, &mime, &entry.name.to_string_lossy())
-}
-
 /// Grid tiles use a separate full-color-only icon set so an icon that exists
 /// only as a theme's symbolic asset cannot leak into large artwork.
 pub(crate) fn grid_icon_path(kind: EntryKind, mime: &str, name: &str) -> SharedString {
     icon_path_from(kind, mime, name, &GRID_ICON_PATHS)
-}
-
-#[allow(dead_code)]
-pub(crate) fn grid_icon_path_for_entry(entry: &stoa_core::api::Entry) -> SharedString {
-    let mime = crate::display::mime_essence(&entry.path);
-    grid_icon_path(entry.kind, &mime, &entry.name.to_string_lossy())
 }
 
 #[cfg(test)]
@@ -458,6 +475,31 @@ mod tests {
         assert_eq!(grid_columns(gpui::px(112.), tile, gap), 1);
         assert_eq!(grid_columns(gpui::px(224.), tile, gap), 2);
         assert_eq!(grid_columns(gpui::px(336.), tile, gap), 3);
+    }
+
+    #[test]
+    fn grid_columns_follow_token_geometry_as_width_changes() {
+        let tokens = SemanticThemeTokens::default();
+        let options = DisplayOptions::new(true, false, 1.0, ViewMode::Grid);
+        let tile = options.grid_tile_width(&tokens);
+        let gap = options.grid_gap(&tokens);
+        let pitch = tile + gap;
+        assert_eq!(
+            grid_columns_for_width(gpui::px(0.), options, &tokens),
+            1
+        );
+        assert_eq!(
+            grid_columns_for_width(tile + gap, options, &tokens),
+            1
+        );
+        assert_eq!(
+            grid_columns_for_width(tile + gap + pitch, options, &tokens),
+            2
+        );
+        assert_eq!(
+            grid_columns_for_width(tile + gap + pitch * 2.0, options, &tokens),
+            3
+        );
     }
 
     #[test]

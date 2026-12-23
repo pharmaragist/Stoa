@@ -1,19 +1,137 @@
 use super::*;
 
 impl Workspace {
+    /// An event from the other pane first makes that pane active, so all the
+    /// existing handlers can keep reading the aliases.
+    pub(super) fn on_pane_list_event(
+        &mut self,
+        pane: usize,
+        event: &FileListEvent,
+        cx: &mut Context<Self>,
+    ) {
+        // Background relists must not steal the active pane.
+        if pane != self.active_pane {
+            if matches!(event, FileListEvent::ListingUpdated) {
+                return;
+            }
+            self.set_active_pane(pane, cx);
+        }
+        self.on_list_event(event, cx);
+    }
+
+    pub(super) fn on_pane_nav_event(
+        &mut self,
+        pane: usize,
+        event: &NavEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if pane != self.active_pane {
+            self.set_active_pane(pane, cx);
+        }
+        match event {
+            NavEvent::Navigated { path, .. } => self.navigate_to(path.clone(), cx),
+            NavEvent::ToggleSearch => {
+                let window_handle = self.window;
+                let this = cx.entity().downgrade();
+                defer_with_window(cx, window_handle, this, |this, window, cx| {
+                    if this.filter.read(cx).is_visible() {
+                        this.clear_filter(window, cx);
+                    } else {
+                        this.begin_filter(window, cx);
+                    }
+                });
+            }
+            NavEvent::SetViewMode(mode) => self.set_view_mode(*mode, cx),
+            _ => self.sync_nav_state(cx),
+        }
+    }
+
+    pub(super) fn on_pane_filter_event(
+        &mut self,
+        pane: usize,
+        event: &FilterEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if pane != self.active_pane {
+            self.set_active_pane(pane, cx);
+        }
+        self.on_filter_event(event, cx);
+    }
+
     pub(super) fn on_list_event(&mut self, event: &FileListEvent, cx: &mut Context<Self>) {
         match event {
+            FileListEvent::Activated => {}
             FileListEvent::SelectionChanged => {
                 self.sync_entries(cx);
                 self.resolve_pending_selection(cx);
             }
             FileListEvent::OpenPath(path) => self.open_path_deferred(path.clone(), true, cx),
             FileListEvent::ListingFailed(message) => {
-                self.status
-                    .update(cx, |status, cx| status.set_error(Some(message.clone()), cx));
+                self.report_error(message, cx);
+            }
+            FileListEvent::ListingUpdated => {
+                let Some(path) = self.pending_inline_rename.clone() else {
+                    return;
+                };
+                let present = self
+                    .list
+                    .read(cx)
+                    .entries()
+                    .iter()
+                    .any(|entry| entry.path == path);
+                if !present {
+                    return;
+                }
+                self.pending_inline_rename = None;
+                let window_handle = self.window;
+                let this = cx.entity().downgrade();
+                defer_with_window(cx, window_handle, this, move |this, window, cx| {
+                    this.list.update(cx, |list, cx| {
+                        list.begin_inline_rename_path(&path, window, cx)
+                    });
+                });
+            }
+            FileListEvent::RenameCommitted { from, to } => {
+                let (from, to) = (from.clone(), to.clone());
+                let window_handle = self.window;
+                let this = cx.entity().downgrade();
+                defer_with_window(cx, window_handle, this, move |this, window, cx| {
+                    this.focus_list(window, cx);
+                    this.enqueue_operation(Operation::Rename { from, to }, window, cx);
+                });
+            }
+            FileListEvent::InlineEditFinished => {
+                let window_handle = self.window;
+                let this = cx.entity().downgrade();
+                defer_with_window(cx, window_handle, this, |this, window, cx| {
+                    this.focus_list(window, cx);
+                });
             }
             FileListEvent::SettingsChanged(snapshot) => {
                 self.apply_visual_settings(*snapshot, cx);
+            }
+        }
+    }
+
+    pub(super) fn on_preview_event(&mut self, event: &PreviewEvent, cx: &mut Context<Self>) {
+        match event {
+            PreviewEvent::Open(path) => self.open_path_deferred(path.clone(), true, cx),
+            PreviewEvent::OpenWith(_) => {
+                let window_handle = self.window;
+                let this = cx.entity().downgrade();
+                defer_with_window(cx, window_handle, this, |this, window, cx| {
+                    this.open_app_chooser(window, cx);
+                });
+            }
+            PreviewEvent::Rename(path) => {
+                let path = path.clone();
+                let window_handle = self.window;
+                let this = cx.entity().downgrade();
+                defer_with_window(cx, window_handle, this, move |this, window, cx| {
+                    this.list.update(cx, |list, cx| {
+                        list.begin_inline_rename_path(&path, window, cx)
+                    });
+                });
             }
         }
     }
@@ -56,6 +174,16 @@ impl Workspace {
         }
     }
 
+    pub(super) fn toggle_hidden(&mut self, cx: &mut Context<Self>) {
+        let mut snapshot = self.settings.snapshot();
+        snapshot.show_hidden = !self.list.read(cx).options().show_hidden;
+        self.settings.update(snapshot);
+        self.settings.queue_write(cx.background_executor());
+        self.apply_visual_settings(snapshot, cx);
+        self.sync_filter_context(cx);
+        cx.notify();
+    }
+
     pub(super) fn open_extension_item(
         &mut self,
         plugin: String,
@@ -72,7 +200,9 @@ impl Workspace {
                 .await;
             let _ = this.update(cx, |this, cx| match result {
                 Ok(path) => this.navigate_path(&path, cx),
-                Err(error) => this.report(&format!("Could not open {label}: {error}"), cx),
+                Err(error) => {
+                    this.report(MessageKind::Error, format!("Could not open {label}: {error}"), cx)
+                }
             });
         })
         .detach();
@@ -93,8 +223,10 @@ impl Workspace {
                 .spawn(async move { registry.run(&plugin, &command, &paths) })
                 .await;
             let _ = this.update(cx, |this, cx| match result {
-                Ok(message) => this.report(&message, cx),
-                Err(error) => this.report(&format!("Extension action failed: {error}"), cx),
+                Ok(message) => this.report(MessageKind::Success, message, cx),
+                Err(error) => {
+                    this.report(MessageKind::Error, format!("Extension action failed: {error}"), cx)
+                }
             });
         })
         .detach();
@@ -113,8 +245,10 @@ impl Workspace {
                 .spawn(async move { unmount_mount_point(&target) })
                 .await;
             let _ = this.update(cx, |this, cx| match result {
-                Ok(()) => this.report(&format!("Ejected {}", path.display()), cx),
-                Err(error) => this.report(&error, cx),
+                Ok(()) => {
+                    this.report(MessageKind::Success, format!("Ejected {}", path.display()), cx)
+                }
+                Err(error) => this.report_error(&error, cx),
             });
         })
         .detach();
@@ -249,9 +383,9 @@ impl Workspace {
                 if is_dir {
                     this.navigate_path(&path, cx);
                 } else if !allow_file_open {
-                    this.report(&"Sidebar path is not a directory", cx);
+                    this.report(MessageKind::Warning, "Sidebar path is not a directory", cx);
                 } else if let Some(Err(error)) = opened {
-                    this.report(&error, cx);
+                    this.report_error(&error, cx);
                 }
             });
         })
@@ -283,22 +417,36 @@ impl Workspace {
     }
 
     pub(super) fn navigate_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let pane = self.active_pane;
+        self.navigate_pane(pane, path, cx);
+        self.sync_active_tab(cx);
+        self.persist_path_history(self.settings.snapshot().remember_paths, cx);
+    }
+
+    /// Loads one pane's list/filter at `path` without touching the other pane.
+    pub(super) fn navigate_pane(&mut self, pane: usize, path: PathBuf, cx: &mut Context<Self>) {
         self.navigation_epoch = self.navigation_epoch.wrapping_add(1);
-        let options = self.list.read(cx).options().clone();
-        self.list.update(cx, |list, cx| list.open(path.clone(), cx));
+        if pane == self.active_pane {
+            self.pending_inline_rename = None;
+        }
+        let list = self.panes[pane].list.clone();
+        let filter = self.panes[pane].filter.clone();
+        let options = list.read(cx).options().clone();
+        list.update(cx, |list, cx| list.open(path.clone(), cx));
         let destination = path.clone();
-        self.filter.update(cx, |bar, cx| {
+        filter.update(cx, |bar, cx| {
             bar.reset_context(destination.clone(), options, cx)
         });
-        self.sync_search_state(cx);
-        let filter = self.filter.clone();
+        if pane == self.active_pane {
+            self.sync_search_state(cx);
+        }
         let this = cx.entity().downgrade();
         let window = self.window;
         cx.defer(move |app| {
             let _ = window.update(app, |_, window, app| {
                 if this
                     .update(app, |app_state, cx| {
-                        app_state.list.read(cx).path() == destination.as_path()
+                        app_state.panes[pane].list.read(cx).path() == destination.as_path()
                     })
                     .unwrap_or(false)
                 {
@@ -306,13 +454,13 @@ impl Workspace {
                 }
             });
         });
-        self.status
-            .update(cx, |status, cx| status.set_directory(&path, cx));
-        self.register_watch(&path, cx);
-        self.sync_nav_state(cx);
-        self.sync_entries(cx);
-        self.sync_active_tab(cx);
-        self.persist_path_history(self.settings.snapshot().remember_paths, cx);
+        self.register_watch(pane, &path, cx);
+        if pane == self.active_pane {
+            self.status
+                .update(cx, |status, cx| status.set_directory(&path, cx));
+            self.sync_nav_state(cx);
+            self.sync_entries(cx);
+        }
     }
 
     pub(super) fn begin_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {

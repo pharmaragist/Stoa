@@ -9,12 +9,13 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px,
 };
 use gpui_component::input::{Escape, Input, InputEvent, InputState};
-use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, Size};
+use gpui_component::{Icon, IconName, Sizable as _, Size};
 use stoa_core::api::{Entry, ListOptions};
 
 use super::controller::normalize_selection;
 use super::{FilterBackend, FilterController, FilterEvent, SelectionSnapshot};
 use crate::actions::{ApplyFilter, ClearFilter, StartFilter};
+use crate::chrome::{MessageKind, banner};
 use crate::theme::theme_element_id;
 
 pub struct FilterBar {
@@ -315,7 +316,7 @@ impl EventEmitter<FilterEvent> for FilterBar {}
 
 impl Render for FilterBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = cx.theme().semantic_tokens();
+        let tokens = crate::theme::semantic_tokens(cx);
         let visible = self.is_visible();
 
         let root = div()
@@ -359,15 +360,15 @@ impl Render for FilterBar {
                     .id(theme_element_id("filter-input"))
                     .w_full()
                     .h(px(50.))
-                    .pl(px(18.))
-                    .pr(px(10.))
-                    .rounded(px(24.))
+                    .pl(tokens.spacing.lg)
+                    .pr(tokens.spacing.sm)
+                    .rounded_full()
                     .bg(tokens.colors.surface)
                     .text_color(tokens.colors.foreground)
                     .shadow_md()
                     .flex()
                     .items_center()
-                    .gap(px(12.))
+                    .gap(tokens.spacing.md)
                     .child(
                         Icon::new(IconName::Search)
                             .with_size(Size::Medium)
@@ -394,12 +395,12 @@ impl Render for FilterBar {
                             div()
                                 .flex_shrink_0()
                                 .h(px(26.))
-                                .px(px(10.))
-                                .rounded(px(12.))
+                                .px(tokens.spacing.sm)
+                                .rounded_full()
                                 .bg(tokens.colors.muted.alpha(0.55))
                                 .flex()
                                 .items_center()
-                                .text_size(px(12.))
+                                .text_size(tokens.typography.sm.size)
                                 .text_color(tokens.colors.muted_foreground)
                                 .child(format!("{match_count}")),
                         )
@@ -407,9 +408,9 @@ impl Render for FilterBar {
                     .child(
                         div()
                             .id(theme_element_id("filter-close"))
-                            .w(px(32.))
-                            .h(px(32.))
-                            .rounded(px(14.))
+                            .w(tokens.spacing.xxl)
+                            .h(tokens.spacing.xxl)
+                            .rounded_full()
                             .flex_shrink_0()
                             .flex()
                             .items_center()
@@ -430,19 +431,12 @@ impl Render for FilterBar {
             );
 
         if let Some(error) = &self.error {
-            popup = popup.child(
-                div()
-                    .id(theme_element_id("filter-error"))
-                    .w_full()
-                    .px(px(18.))
-                    .py(px(10.))
-                    .rounded(px(18.))
-                    .bg(tokens.colors.surface)
-                    .shadow_md()
-                    .text_color(tokens.colors.destructive)
-                    .text_size(tokens.typography.xs.size)
-                    .child(error.clone()),
-            );
+            popup = popup.child(banner(
+                theme_element_id("filter-error"),
+                MessageKind::Error,
+                error.clone(),
+                cx,
+            ));
         }
 
         root.key_context(if self.editing { "search" } else { "list" })

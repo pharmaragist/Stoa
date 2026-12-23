@@ -1,5 +1,5 @@
 use super::tokens::{ColorRoles, EasingKind, Elevation, Rem, TextStyle, TokenSet, TokenSets};
-use gpui::{App, BoxShadow, Hsla, Pixels, SharedString, point, px, rems};
+use gpui::{App, BoxShadow, Hsla, Pixels, SharedString, Window, point, px, rems};
 use gpui_component::{
     ColorTokens, MotionTokens, RadiusTokens, SemanticThemeTokens, ShadowTokens, SpacingTokens,
     TextStyleToken, Theme, ThemeColor, ThemeMode, ThemeTokens,
@@ -93,7 +93,7 @@ pub fn apply_kde_font(cx: &mut App, font: Option<(String, f32)>) {
         ThemeMode::Dark => &sets.dark,
     };
     let root = type_root(set);
-    let mut tokens = Theme::global(cx).semantic_tokens();
+    let mut tokens = state.semantic.clone();
     if tokens.typography.sans == family
         && tokens.typography.mono == mono
         && Theme::global(cx).font_size == size
@@ -101,32 +101,59 @@ pub fn apply_kde_font(cx: &mut App, font: Option<(String, f32)>) {
         return;
     }
     apply_typography(&mut tokens, set, root, &family, &mono);
+    cx.global_mut::<crate::theme::ThemeState>().semantic = tokens.clone();
     Theme::update(cx, |theme| {
         theme.font_family = family;
         theme.mono_font_family = mono;
         theme.font_size = size;
         theme.apply_semantic_tokens(&tokens);
     });
+    sync_all_windows_rem_size(cx, root);
     cx.refresh_windows();
 }
 
 /// KDE's configured font size is the size of the body-medium role. Solving
 /// for the rem root keeps the rest of the M3 type scale proportional while
-/// matching the desktop's actual text size. Layout spacing stays on the fixed
-/// 16 px root, so a font change never moves the grid.
+/// matching the desktop's actual text size and Qt app scaling. Layout spacing
+/// stays on the fixed 16 px root (scaled only by `QT_SCALE_FACTOR`), so a
+/// font-only change never moves the grid.
 fn type_root(set: &TokenSet) -> Pixels {
+    let scale = crate::kde::qt_scale_factor();
     let Some((_, size)) = crate::kde::font() else {
-        return ROOT_FONT_SIZE;
+        return px(ROOT_FONT_SIZE.as_f32() * scale);
     };
     let medium = set.typography.body_medium.size.0;
     if medium > 0.0 {
         px(size / medium)
     } else {
-        ROOT_FONT_SIZE
+        px(ROOT_FONT_SIZE.as_f32() * scale)
     }
 }
 
-pub fn apply(cx: &mut App, sets: &TokenSets, theme_mode: ThemeMode) {
+pub fn type_root_px(cx: &App) -> Pixels {
+    cx.try_global::<crate::theme::ThemeState>()
+        .map(|state| type_root(state.tokens()))
+        .unwrap_or_else(|| px(ROOT_FONT_SIZE.as_f32() * crate::kde::qt_scale_factor()))
+}
+
+pub fn sync_window_rem_size(window: &mut Window, cx: &App) {
+    let root = type_root_px(cx);
+    if window.rem_size() != root {
+        window.set_rem_size(root);
+    }
+}
+
+fn sync_all_windows_rem_size(cx: &mut App, root: Pixels) {
+    for handle in cx.windows() {
+        let _ = handle.update(cx, |_, window, _| {
+            if window.rem_size() != root {
+                window.set_rem_size(root);
+            }
+        });
+    }
+}
+
+pub fn apply(cx: &mut App, sets: &TokenSets, theme_mode: ThemeMode) -> SemanticThemeTokens {
     let configured = kde_fonts();
     if let Some((font_family, mono_font_family, _)) = &configured {
         if cx.has_global::<Theme>() {
@@ -154,7 +181,8 @@ pub fn apply(cx: &mut App, sets: &TokenSets, theme_mode: ThemeMode) {
         ThemeMode::Dark => &sets.dark,
     };
     let colors = set.colors;
-    let to_px = rem_to_px;
+    let scale = crate::kde::qt_scale_factor();
+    let to_px = |value: Rem| px(value.0 * ROOT_FONT_SIZE.as_f32() * scale);
     let semantic = semantic_tokens(set, &to_px, &font_family, &mono_font_family);
     let scrim = colors.scrim().alpha(0.5);
     let defaults = MotionTokens::default();
@@ -211,8 +239,51 @@ pub fn apply(cx: &mut App, sets: &TokenSets, theme_mode: ThemeMode) {
         theme.motion.distance_short = distance_short;
         theme.motion.distance_medium = distance_medium;
     });
+    sync_all_windows_rem_size(cx, type_root(set));
+    semantic
 }
 
+pub fn set_reduced_motion(cx: &mut App, reduced: bool) {
+    let Some(state) = cx.try_global::<crate::theme::ThemeState>() else {
+        return;
+    };
+    let set = state.tokens().clone();
+    let defaults = MotionTokens::default();
+    let (duration_short, duration_medium, duration_long) = if reduced {
+        (Duration::ZERO, Duration::ZERO, Duration::ZERO)
+    } else {
+        (
+            Duration::from_millis(u64::from(set.motion.duration_short)),
+            Duration::from_millis(u64::from(set.motion.duration_medium)),
+            Duration::from_millis(u64::from(set.motion.duration_long)),
+        )
+    };
+    let distance_short = if reduced {
+        rems(0.)
+    } else {
+        rems(set.motion.distance_short.0)
+    };
+    let distance_medium = if reduced {
+        rems(0.)
+    } else {
+        rems(set.motion.distance_medium.0)
+    };
+    let spring_move = if reduced {
+        gpui_base::Spring::new(Duration::ZERO)
+    } else {
+        defaults.spring_move
+    };
+    Theme::update(cx, |theme| {
+        theme.motion.duration_fast = duration_short;
+        theme.motion.duration_normal = duration_medium;
+        theme.motion.duration_slow = duration_long;
+        theme.motion.distance_short = distance_short;
+        theme.motion.distance_medium = distance_medium;
+        theme.motion.spring_move = spring_move;
+    });
+}
+
+#[cfg(test)]
 fn rem_to_px(value: Rem) -> Pixels {
     px(value.0 * ROOT_FONT_SIZE.as_f32())
 }

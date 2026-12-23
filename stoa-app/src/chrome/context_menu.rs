@@ -7,7 +7,7 @@ use gpui::{
     StatefulInteractiveElement as _, Styled, div, img, px,
 };
 use gpui_component::menu::{ContextMenu, ContextMenuExt, PopupMenu, PopupMenuItem};
-use gpui_component::{ActiveTheme as _, h_flex};
+use gpui_component::h_flex;
 
 use crate::actions;
 use crate::extensions::ExtensionMenu;
@@ -18,14 +18,21 @@ use crate::system_icons;
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ChromeAction {
     Open,
+    OpenInNewTab,
     NewFolder,
     Cut,
     Copy,
+    CopyLocation,
+    Duplicate,
     Paste,
+    PasteIntoFolder,
     Rename,
     Trash,
+    DeletePermanently,
     SelectAll,
     ToggleHidden,
+    ViewAsList,
+    ViewAsGrid,
     SortByName,
     SortByModified,
     SortByCreated,
@@ -34,7 +41,10 @@ pub enum ChromeAction {
     SortByType,
     SortAscending,
     SortDescending,
-    ShowProperties,
+    PinCurrentFolder,
+    PinFolder,
+    OpenTerminal,
+    OpenProperties,
     ShowSettings,
 }
 
@@ -51,13 +61,13 @@ pub enum MenuNode {
     Separator,
 }
 
-/// Sort choices shared by every context-menu target.
+/// Sort choices shared by the background context menu.
 const SORT_MENU: &[MenuNode] = &[
     MenuNode::Action(ChromeAction::SortByName),
+    MenuNode::Action(ChromeAction::SortBySize),
     MenuNode::Action(ChromeAction::SortByModified),
     MenuNode::Action(ChromeAction::SortByCreated),
     MenuNode::Action(ChromeAction::SortByAccessed),
-    MenuNode::Action(ChromeAction::SortBySize),
     MenuNode::Action(ChromeAction::SortByType),
     MenuNode::Separator,
     MenuNode::Action(ChromeAction::SortAscending),
@@ -69,11 +79,18 @@ const SORT_BY: MenuNode = MenuNode::Submenu {
     items: SORT_MENU,
 };
 
-/// Menu shown when the right-click lands on empty list space: only actions
-/// that make sense without an item selection.
+const VIEW_MODE: MenuNode = MenuNode::Submenu {
+    label: "View Mode",
+    items: &[
+        MenuNode::Action(ChromeAction::ViewAsList),
+        MenuNode::Action(ChromeAction::ViewAsGrid),
+    ],
+};
+
+/// Menu shown when the right-click lands on empty list space (Dolphin viewport menu).
 pub const BACKGROUND_MENU: &[MenuNode] = &[
     MenuNode::Submenu {
-        label: "New",
+        label: "Create New",
         items: &[
             MenuNode::Action(ChromeAction::NewFolder),
             MenuNode::Separator,
@@ -82,74 +99,118 @@ pub const BACKGROUND_MENU: &[MenuNode] = &[
     },
     MenuNode::Action(ChromeAction::Paste),
     MenuNode::Separator,
+    MenuNode::Action(ChromeAction::PinCurrentFolder),
+    MenuNode::Separator,
+    VIEW_MODE,
     SORT_BY,
     MenuNode::Action(ChromeAction::ToggleHidden),
     MenuNode::Separator,
     MenuNode::Action(ChromeAction::SelectAll),
+    MenuNode::Separator,
+    MenuNode::Action(ChromeAction::OpenTerminal),
+    MenuNode::Action(ChromeAction::OpenProperties),
+    MenuNode::Separator,
     MenuNode::Action(ChromeAction::ShowSettings),
 ];
 
-/// Menu for a single selected file or folder.
-pub const ITEM_MENU: &[MenuNode] = &[
+/// Menu for a single selected file (mirrors Dolphin's item menu).
+pub const FILE_MENU: &[MenuNode] = &[
     MenuNode::Action(ChromeAction::Open),
     MenuNode::OpenWith,
-    MenuNode::Extensions,
     MenuNode::Separator,
     MenuNode::Action(ChromeAction::Cut),
     MenuNode::Action(ChromeAction::Copy),
+    MenuNode::Action(ChromeAction::CopyLocation),
+    MenuNode::Action(ChromeAction::Duplicate),
+    MenuNode::Separator,
     MenuNode::Action(ChromeAction::Rename),
     MenuNode::Action(ChromeAction::Trash),
+    MenuNode::Action(ChromeAction::DeletePermanently),
     MenuNode::Separator,
-    SORT_BY,
+    MenuNode::Extensions,
     MenuNode::Separator,
-    MenuNode::Action(ChromeAction::ShowProperties),
+    MenuNode::Action(ChromeAction::OpenProperties),
 ];
 
-/// Menu for two or more selected entries: no single-item-only actions.
+/// Menu for a single selected folder (mirrors Dolphin's directory item menu).
+pub const FOLDER_MENU: &[MenuNode] = &[
+    MenuNode::Action(ChromeAction::Open),
+    MenuNode::Action(ChromeAction::OpenInNewTab),
+    MenuNode::OpenWith,
+    MenuNode::Action(ChromeAction::PinFolder),
+    MenuNode::Separator,
+    MenuNode::Action(ChromeAction::Cut),
+    MenuNode::Action(ChromeAction::Copy),
+    MenuNode::Action(ChromeAction::CopyLocation),
+    MenuNode::Action(ChromeAction::Duplicate),
+    MenuNode::Action(ChromeAction::PasteIntoFolder),
+    MenuNode::Separator,
+    MenuNode::Action(ChromeAction::Rename),
+    MenuNode::Action(ChromeAction::Trash),
+    MenuNode::Action(ChromeAction::DeletePermanently),
+    MenuNode::Separator,
+    MenuNode::Action(ChromeAction::OpenTerminal),
+    MenuNode::Extensions,
+    MenuNode::Separator,
+    MenuNode::Action(ChromeAction::OpenProperties),
+];
+
+/// Menu for two or more selected entries.
 pub const MULTI_MENU: &[MenuNode] = &[
     MenuNode::Action(ChromeAction::Open),
     MenuNode::OpenWith,
-    MenuNode::Extensions,
     MenuNode::Separator,
     MenuNode::Action(ChromeAction::Cut),
     MenuNode::Action(ChromeAction::Copy),
+    MenuNode::Action(ChromeAction::CopyLocation),
+    MenuNode::Action(ChromeAction::Duplicate),
+    MenuNode::Separator,
     MenuNode::Action(ChromeAction::Rename),
     MenuNode::Action(ChromeAction::Trash),
+    MenuNode::Action(ChromeAction::DeletePermanently),
     MenuNode::Separator,
-    SORT_BY,
+    MenuNode::Extensions,
     MenuNode::Separator,
-    MenuNode::Action(ChromeAction::ShowProperties),
+    MenuNode::Action(ChromeAction::OpenProperties),
 ];
 
 /// Which surface the menu was opened on.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MenuTarget {
     Background,
-    Items { multiple: bool },
+    File,
+    Folder,
+    Multiple,
 }
 
 impl MenuTarget {
-    pub fn for_selection(count: usize) -> Self {
-        if count == 0 {
-            Self::Background
-        } else {
-            Self::Items {
-                multiple: count > 1,
-            }
+    pub fn for_selection(count: usize, single_is_dir: bool) -> Self {
+        match count {
+            0 => Self::Background,
+            1 if single_is_dir => Self::Folder,
+            1 => Self::File,
+            _ => Self::Multiple,
         }
     }
 }
 
 pub const MENU_ACTIONS: &[ChromeAction] = &[
     ChromeAction::Open,
+    ChromeAction::OpenInNewTab,
     ChromeAction::NewFolder,
     ChromeAction::Cut,
     ChromeAction::Copy,
+    ChromeAction::CopyLocation,
+    ChromeAction::Duplicate,
     ChromeAction::Paste,
+    ChromeAction::PasteIntoFolder,
     ChromeAction::Rename,
     ChromeAction::Trash,
+    ChromeAction::DeletePermanently,
     ChromeAction::SelectAll,
     ChromeAction::ToggleHidden,
+    ChromeAction::ViewAsList,
+    ChromeAction::ViewAsGrid,
     ChromeAction::SortByName,
     ChromeAction::SortByModified,
     ChromeAction::SortByCreated,
@@ -158,7 +219,10 @@ pub const MENU_ACTIONS: &[ChromeAction] = &[
     ChromeAction::SortByType,
     ChromeAction::SortAscending,
     ChromeAction::SortDescending,
-    ChromeAction::ShowProperties,
+    ChromeAction::PinCurrentFolder,
+    ChromeAction::PinFolder,
+    ChromeAction::OpenTerminal,
+    ChromeAction::OpenProperties,
     ChromeAction::ShowSettings,
 ];
 
@@ -168,12 +232,17 @@ impl ChromeAction {
     pub fn label(self) -> &'static str {
         match self {
             Self::Open => "Open",
-            Self::NewFolder => "Folder",
+            Self::OpenInNewTab => "Open in New Tab",
+            Self::NewFolder => "Folder…",
             Self::Cut => "Cut",
             Self::Copy => "Copy",
+            Self::CopyLocation => "Copy Location",
+            Self::Duplicate => "Duplicate Here",
             Self::Paste => "Paste",
+            Self::PasteIntoFolder => "Paste Into Folder",
             Self::Rename => "Rename",
             Self::Trash => "Move to Trash",
+            Self::DeletePermanently => "Delete",
             Self::SortByName => "Name",
             Self::SortByModified => "Modified",
             Self::SortByCreated => "Created",
@@ -182,22 +251,31 @@ impl ChromeAction {
             Self::SortByType => "Type",
             Self::SortAscending => "Ascending",
             Self::SortDescending => "Descending",
-            Self::ShowProperties => "Properties",
             Self::SelectAll => "Select All",
             Self::ToggleHidden => "Show Hidden Files",
-            Self::ShowSettings => "Settings…",
+            Self::ViewAsList => "List",
+            Self::ViewAsGrid => "Icons",
+            Self::PinCurrentFolder | Self::PinFolder => "Add to Places",
+            Self::OpenTerminal => "Open Terminal Here",
+            Self::OpenProperties => "Properties",
+            Self::ShowSettings => "Configure Stoa…",
         }
     }
 
     pub fn action_name(self) -> &'static str {
         match self {
             Self::Open => "stoa::Open",
+            Self::OpenInNewTab => "stoa::OpenInNewTab",
             Self::NewFolder => "stoa::CreateFolder",
             Self::Cut => "stoa::Cut",
             Self::Copy => "stoa::Copy",
+            Self::CopyLocation => "stoa::CopyLocation",
+            Self::Duplicate => "stoa::Duplicate",
             Self::Paste => "stoa::Paste",
+            Self::PasteIntoFolder => "stoa::PasteIntoFolder",
             Self::Rename => "stoa::Rename",
             Self::Trash => "stoa::Trash",
+            Self::DeletePermanently => "stoa::DeletePermanently",
             Self::SortByName => "stoa::SortByName",
             Self::SortByModified => "stoa::SortByModified",
             Self::SortByCreated => "stoa::SortByCreated",
@@ -206,9 +284,14 @@ impl ChromeAction {
             Self::SortByType => "stoa::SortByType",
             Self::SortAscending => "stoa::SortAscending",
             Self::SortDescending => "stoa::SortDescending",
-            Self::ShowProperties => "stoa::ShowProperties",
             Self::SelectAll => "stoa::SelectAll",
             Self::ToggleHidden => "stoa::ToggleHidden",
+            Self::ViewAsList => "stoa::ViewAsList",
+            Self::ViewAsGrid => "stoa::ViewAsGrid",
+            Self::PinCurrentFolder => "stoa::PinCurrentFolder",
+            Self::PinFolder => "stoa::PinFolder",
+            Self::OpenTerminal => "stoa::OpenTerminal",
+            Self::OpenProperties => "stoa::OpenProperties",
             Self::ShowSettings => "stoa::ShowSettings",
         }
     }
@@ -332,8 +415,9 @@ pub fn menu_entries_for(
 ) -> Vec<MenuEntry> {
     let layout = match target {
         MenuTarget::Background => BACKGROUND_MENU,
-        MenuTarget::Items { multiple: false } => ITEM_MENU,
-        MenuTarget::Items { multiple: true } => MULTI_MENU,
+        MenuTarget::File => FILE_MENU,
+        MenuTarget::Folder => FOLDER_MENU,
+        MenuTarget::Multiple => MULTI_MENU,
     };
     build_entries(layout, shortcuts, templates, open_with, extensions)
 }
@@ -486,7 +570,7 @@ fn render_menu(
     window: &mut gpui::Window,
     cx: &mut gpui::Context<PopupMenu>,
 ) -> PopupMenu {
-    let tokens = cx.theme().semantic_tokens();
+    let tokens = crate::theme::semantic_tokens(cx);
     menu = menu
         .min_w(tokens.spacing.xxl * 6.)
         .max_w(tokens.spacing.xxl * 9.);
@@ -563,7 +647,7 @@ fn menu_item(
 ) -> PopupMenuItem {
     let shortcut_action = action.boxed_clone();
     PopupMenuItem::element(move |_, cx| {
-        let tokens = cx.theme().semantic_tokens();
+        let tokens = crate::theme::semantic_tokens(cx);
         let right_click_action = shortcut_action.boxed_clone();
         h_flex()
             .id(label.clone())
@@ -593,7 +677,7 @@ fn menu_item(
                     })
                     .child(
                         div()
-                            .text_size(tokens.typography.sm.size)
+                            .text_size(tokens.typography.md.size)
                             .child(label.clone()),
                     ),
             )
@@ -646,7 +730,7 @@ mod tests {
         let entries =
             menu_entries_for(MenuTarget::Background, &NoShortcuts, &templates, &apps, &[]);
 
-        let new = submenu(&entries, "New");
+        let new = submenu(&entries, "Create New");
         assert!(matches!(
             new,
             [
@@ -675,92 +759,139 @@ mod tests {
     }
 
     #[test]
-    fn item_menu_offers_open_with_and_sort() {
+    fn file_and_folder_menus_match_dolphin_targets() {
         let apps = [OpenWithApp {
             name: "Text Editor".to_owned(),
             desktop_entry: PathBuf::from("/usr/share/applications/editor.desktop"),
             icon: Some("editor".to_owned()),
         }];
-        let entries = menu_entries_for(
-            MenuTarget::Items { multiple: false },
-            &NoShortcuts,
-            &[],
-            &apps,
-            &[],
-        );
-        let has_open_with = entries.iter().any(|entry| match entry {
-            MenuEntry::Submenu { label, .. } => label.as_ref() == "Open With",
-            MenuEntry::OpenWith { .. } => true,
-            _ => false,
-        });
-        assert!(has_open_with);
-        assert!(!entries.iter().any(|entry| matches!(
+        let file_entries = menu_entries_for(MenuTarget::File, &NoShortcuts, &[], &apps, &[]);
+        assert!(file_entries.iter().any(|entry| matches!(
+            entry,
+            MenuEntry::Submenu { label, .. } if label.as_ref() == "Open With"
+        )));
+        assert!(file_entries.iter().any(|entry| matches!(
+            entry,
+            MenuEntry::Action { action: ChromeAction::CopyLocation, .. }
+        )));
+        assert!(file_entries.iter().any(|entry| matches!(
+            entry,
+            MenuEntry::Action { action: ChromeAction::Duplicate, .. }
+        )));
+        assert!(file_entries.iter().any(|entry| matches!(
+            entry,
+            MenuEntry::Action { action: ChromeAction::DeletePermanently, .. }
+        )));
+        assert!(matches!(
+            file_entries.last(),
+            Some(MenuEntry::Action {
+                action: ChromeAction::OpenProperties,
+                ..
+            })
+        ));
+        assert!(!file_entries.iter().any(|entry| matches!(
             entry,
             MenuEntry::Action {
-                action: ChromeAction::Paste,
+                action: ChromeAction::OpenInNewTab
+                    | ChromeAction::PasteIntoFolder
+                    | ChromeAction::OpenTerminal,
                 ..
             }
         )));
-        let sort = submenu(&entries, "Sort by");
-        assert!(sort.iter().any(|entry| matches!(
+        assert!(!file_entries.iter().any(|entry| matches!(
             entry,
-            MenuEntry::Action {
-                action: ChromeAction::SortByModified,
-                ..
-            }
+            MenuEntry::Submenu { label, .. } if label.as_ref() == "Sort by"
         )));
+
+        let folder_entries = menu_entries_for(MenuTarget::Folder, &NoShortcuts, &[], &apps, &[]);
+        for expected in [
+            ChromeAction::OpenInNewTab,
+            ChromeAction::PinFolder,
+            ChromeAction::PasteIntoFolder,
+            ChromeAction::OpenTerminal,
+            ChromeAction::OpenProperties,
+        ] {
+            assert!(
+                folder_entries.iter().any(|entry| matches!(
+                    entry,
+                    MenuEntry::Action { action, .. } if *action == expected
+                )),
+                "folder menu missing {expected:?}"
+            );
+        }
     }
 
     #[test]
-    fn every_target_exposes_the_sort_submenu() {
-        let expected = [
+    fn background_menu_exposes_view_and_sort_submenus() {
+        let expected_sort = [
             ChromeAction::SortByName,
+            ChromeAction::SortBySize,
             ChromeAction::SortByModified,
             ChromeAction::SortByCreated,
             ChromeAction::SortByAccessed,
-            ChromeAction::SortBySize,
             ChromeAction::SortByType,
             ChromeAction::SortAscending,
             ChromeAction::SortDescending,
         ];
-        for target in [
-            MenuTarget::Background,
-            MenuTarget::Items { multiple: false },
-            MenuTarget::Items { multiple: true },
-        ] {
-            let entries = menu_entries_for(target, &NoShortcuts, &[], &[], &[]);
-            let sort = submenu(&entries, "Sort by");
-            for action in expected {
-                assert!(
-                    sort.iter().any(|entry| matches!(
-                        entry,
-                        MenuEntry::Action { action: found, .. } if *found == action
-                    )),
-                    "{target:?} missing {action:?}"
-                );
-            }
+        let entries = menu_entries_for(MenuTarget::Background, &NoShortcuts, &[], &[], &[]);
+        let sort = submenu(&entries, "Sort by");
+        for action in expected_sort {
+            assert!(
+                sort.iter().any(|entry| matches!(
+                    entry,
+                    MenuEntry::Action { action: found, .. } if *found == action
+                )),
+                "background menu missing {action:?}"
+            );
         }
+        let view = submenu(&entries, "View Mode");
+        assert!(view.iter().any(|entry| matches!(
+            entry,
+            MenuEntry::Action {
+                action: ChromeAction::ViewAsList,
+                ..
+            }
+        )));
+        assert!(view.iter().any(|entry| matches!(
+            entry,
+            MenuEntry::Action {
+                action: ChromeAction::ViewAsGrid,
+                ..
+            }
+        )));
     }
 
     #[test]
     fn empty_templates_and_apps_leave_no_orphan_separator() {
-        fn has_separator(entries: &[MenuEntry]) -> bool {
-            entries.iter().any(|entry| match entry {
-                MenuEntry::Separator => true,
-                MenuEntry::Submenu { entries, .. } => has_separator(entries),
-                _ => false,
-            })
+        fn has_orphan_separator(entries: &[MenuEntry]) -> bool {
+            let mut prev_sep = true;
+            for entry in entries {
+                match entry {
+                    MenuEntry::Separator if prev_sep => return true,
+                    MenuEntry::Separator => prev_sep = true,
+                    MenuEntry::Submenu { entries, .. } => {
+                        if has_orphan_separator(entries) {
+                            return true;
+                        }
+                        prev_sep = false;
+                    }
+                    _ => prev_sep = false,
+                }
+            }
+            matches!(entries.last(), Some(MenuEntry::Separator))
         }
-        let background = menu_entries_for(MenuTarget::Background, &NoShortcuts, &[], &[], &[]);
-        assert!(!has_separator(&submenu(&background, "New")));
-        let items = menu_entries_for(
-            MenuTarget::Items { multiple: false },
-            &NoShortcuts,
-            &[],
-            &[],
-            &[],
-        );
-        assert!(!has_separator(&submenu(&items, "Open With")));
+        for target in [
+            MenuTarget::Background,
+            MenuTarget::File,
+            MenuTarget::Folder,
+            MenuTarget::Multiple,
+        ] {
+            let entries = menu_entries_for(target, &NoShortcuts, &[], &[], &[]);
+            assert!(
+                !has_orphan_separator(&entries),
+                "{target:?} has orphan separator"
+            );
+        }
     }
 
     #[test]
@@ -774,10 +905,7 @@ mod tests {
                 icon: None,
             }],
         }];
-        for target in [
-            MenuTarget::Items { multiple: false },
-            MenuTarget::Items { multiple: true },
-        ] {
+        for target in [MenuTarget::File, MenuTarget::Folder, MenuTarget::Multiple] {
             let entries = menu_entries_for(target, &NoShortcuts, &[], &[], &extensions);
             let send = submenu(&entries, "Send via KDE Connect");
             assert!(matches!(
@@ -794,13 +922,7 @@ mod tests {
             entry,
             MenuEntry::Submenu { label, .. } if label.as_ref() == "Send via KDE Connect"
         )));
-        let without_devices = menu_entries_for(
-            MenuTarget::Items { multiple: false },
-            &NoShortcuts,
-            &[],
-            &[],
-            &[],
-        );
+        let without_devices = menu_entries_for(MenuTarget::File, &NoShortcuts, &[], &[], &[]);
         assert!(!without_devices.iter().any(|entry| matches!(
             entry,
             MenuEntry::Submenu { label, .. } if label.as_ref() == "Send via KDE Connect"

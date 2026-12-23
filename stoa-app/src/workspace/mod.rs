@@ -7,30 +7,33 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyWindowHandle, App, Bounds, Context, Entity, Focusable as _, KeystrokeEvent, MouseButton,
-    MouseDownEvent, SharedString, Subscription, TitlebarOptions, WeakEntity, Window, WindowBounds,
-    WindowOptions, div, px, size,
+    AnyElement, AnyWindowHandle, App, Bounds, Context, Div, DragMoveEvent, Empty, Entity,
+    Focusable as _, KeystrokeEvent, MouseButton, MouseDownEvent, Pixels, SharedString, Stateful,
+    Subscription, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, div, px, size,
 };
-use gpui_component::ActiveTheme as _;
+use stoa_app::theme::sync_window_rem_size;
 
 use crate::APP_ID;
-use crate::app_picker::AppPicker;
 use crate::platform::{open_path, unmount_mount_point};
 
 mod dbus;
 mod dialogs;
 mod events;
 mod operations;
+mod operations_view;
 mod render;
 mod tabs;
 mod watch;
 pub use dbus::handle_dbus_request;
 use crate::actions;
-use crate::chrome::{ContextMenuBindings, StatusView, SystemFreeSpace};
+use operations_view::{OperationsEvent, OperationsView};
+use crate::chrome::{
+    ContextMenuBindings, MessageKind, StatusView, SystemFreeSpace, ToastCenter, display_text,
+};
 use crate::clipboard::{Clipboard, Operation as ClipboardOperation};
 use crate::dialogs::{
     ApplyOutcome, CancelRegistry, ConflictDecision, NameDialog, NameDialogToken, OperationFailure,
-    OperationId, OperationRunner, ProgressPanel, ProgressState, progress_sink_with,
+    OperationId, OperationRunner, ProgressState, progress_sink_with,
 };
 use crate::dialogs::{open_conflict_dialog, open_delete_confirmation, open_error_dialog};
 use crate::dnd::{DndController, DndEvent};
@@ -41,9 +44,10 @@ use crate::list::{DisplayOptions, EntryKey, FileList, FileListEvent, SortMemory,
 use crate::nav::{HistoryState, NavBar, NavCommand, NavEvent, NavSnapshot};
 use crate::open_with;
 use crate::path_memory::PathMemory;
-use crate::preview::PreviewView;
-use crate::properties::PropertiesPopup;
-use crate::settings::{SettingsEvent, SettingsPopup, SettingsSnapshot, SettingsStore};
+use crate::preview::{PreviewEvent, PreviewView};
+use crate::settings::{
+    OpenSettingsWindow, SettingsEvent, SettingsSnapshot, SettingsStore, open_settings_window,
+};
 use crate::sidebar::{SidebarEvent, SidebarView};
 use crate::tabs::Tabs;
 use stoa_core::api::{
@@ -52,18 +56,7 @@ use stoa_core::api::{
 };
 use stoa_core::local::LocalBackend;
 
-pub(super) fn defer_with_window(
-    cx: &mut App,
-    window: AnyWindowHandle,
-    workspace: WeakEntity<Workspace>,
-    f: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
-) {
-    cx.defer(move |cx| {
-        let _ = window.update(cx, |_, window, cx| {
-            let _ = workspace.update(cx, |workspace, cx| f(workspace, window, cx));
-        });
-    });
-}
+pub(super) use stoa_app::chrome::defer_with_window;
 const FILTER_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Standalone file-picker mode. The chosen path goes to stdout and the
@@ -91,31 +84,51 @@ impl PickMode {
     }
 }
 
+struct Pane {
+    list: Entity<FileList>,
+    nav: Entity<NavBar>,
+    filter: Entity<FilterBar>,
+}
+
+#[derive(Clone, Copy)]
+struct RightResizeGesture {
+    start_x: Pixels,
+    start_width: f32,
+}
+
+struct RightResizeDrag;
+
 pub struct Workspace {
     window: AnyWindowHandle,
     backend: Arc<dyn Backend>,
+    // Aliases of the active pane's entities, not parallel state. Every existing
+    // caller keeps using these handles; set_active_pane repoints them.
     pub(crate) list: Entity<FileList>,
     nav: Entity<NavBar>,
-    tabs: Tabs,
     filter: Entity<FilterBar>,
+    panes: [Pane; 2],
+    active_pane: usize,
+    tabs: Tabs,
     status: Entity<StatusView>,
+    toasts: Entity<ToastCenter>,
     keymap_service: Entity<KeymapService>,
     settings: SettingsStore,
-    settings_popup: Option<Entity<SettingsPopup>>,
+    settings_window: Option<OpenSettingsWindow>,
     extensions: Arc<ExtensionRegistry>,
     sidebar: Entity<SidebarView>,
     sidebar_open: bool,
     preview: Entity<PreviewView>,
+    operations_view: Entity<OperationsView>,
+    operations_open: bool,
+    right_resize: Option<RightResizeGesture>,
     path_memory: PathMemory,
     navigation_epoch: u64,
-    properties: Option<Entity<PropertiesPopup>>,
-    default_app: Option<Entity<AppPicker>>,
-    progress: Option<Entity<ProgressPanel>>,
     progress_state: Option<Arc<Mutex<ProgressState>>>,
     operation_running: bool,
     undo_running: bool,
     operation_epoch: u64,
     rename: Option<Entity<NameDialog>>,
+    pending_inline_rename: Option<PathBuf>,
     runner: OperationRunner,
     canceller: Arc<CancelRegistry>,
     active_operation: Option<OperationId>,
@@ -126,6 +139,7 @@ pub struct Workspace {
     pending: VecDeque<Operation>,
     watch_tx: tokio::sync::mpsc::UnboundedSender<(u64, PathBuf)>,
     watch_generation: u64,
+    watch_ids: [u64; 2],
     picker: Option<PickMode>,
     pending_selection: Option<dbus::PendingSelection>,
     subscriptions: Vec<Subscription>,
@@ -143,37 +157,32 @@ impl Workspace {
         let home = dirs::home_dir();
         let settings = SettingsStore::deferred();
         let dnd = cx.new(|_| DndController::new());
-        let list = cx.new(|cx| {
-            let mut list = FileList::new(path.clone(), backend.clone(), dnd.clone(), cx);
-            list.set_settings(settings.clone(), cx);
-            list.set_sort_memory(SortMemory::load(SortMemory::default_path()));
-            list
-        });
-        list.update(cx, |list, cx| list.open(path.clone(), cx));
-        let options = list.read(cx).options().clone();
+        let sort_memory = SortMemory::load(SortMemory::default_path());
         let filter_backend = Arc::new(BackendFilter::new(backend.clone()));
-        let filter = cx.new(|cx| {
-            FilterBar::new(
-                path.clone(),
-                options.clone(),
-                filter_backend,
-                FILTER_INTERVAL,
-                window,
+        let thumbnails = cx.new(|_| stoa_app::thumbnail::ThumbnailCache::new());
+        let panes = [
+            Self::build_pane(
+                0, &path, &backend, &home, &settings, &dnd, &sort_memory, &filter_backend, &thumbnails, window,
                 cx,
-            )
-        });
-        let nav = cx.new(|cx| NavBar::new(path.clone(), home.clone(), false, window, cx));
+            ),
+            Self::build_pane(
+                1, &path, &backend, &home, &settings, &dnd, &sort_memory, &filter_backend, &thumbnails, window,
+                cx,
+            ),
+        ];
+        let list = panes[0].list.clone();
+        let nav = panes[0].nav.clone();
+        let filter = panes[0].filter.clone();
         let extensions = Arc::new(ExtensionRegistry::builtin());
         let sidebar_registry = extensions.clone();
         let sidebar = cx.new(|cx| SidebarView::new(window, sidebar_registry, cx));
         sidebar.update(cx, |sidebar, _cx| sidebar.set_settings(settings.clone()));
-        let preview = cx.new(|cx| PreviewView::new(cx));
+        let preview = cx.new(|cx| PreviewView::new(thumbnails.clone(), window, cx));
+        let operations_view = cx.new(|_| OperationsView::new());
         let status_backend = backend.clone();
         let status = cx.new(|_| StatusView::new(status_backend, Arc::new(SystemFreeSpace)));
+        let toasts = cx.new(|_| ToastCenter::new());
         let keymap_service = cx.new(|cx| KeymapService::new(user_keymap_path(), cx));
-        let list_focus = list.focus_handle(cx);
-        filter.update(cx, |bar, _cx| bar.set_list_focus(list_focus.clone()));
-        nav.update(cx, |bar, _cx| bar.set_list_focus(list_focus));
         let canceller = Arc::new(CancelRegistry::default());
         let runner = OperationRunner::new(backend.clone(), canceller.clone());
         let (watch_tx, watch_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, PathBuf)>();
@@ -183,26 +192,30 @@ impl Workspace {
             backend,
             list,
             nav,
+            panes,
+            active_pane: 0,
             tabs,
             filter,
             status,
+            toasts,
             keymap_service,
             settings,
-            settings_popup: None,
+            settings_window: None,
             extensions,
             sidebar,
             sidebar_open: true,
             preview,
+            operations_view,
+            operations_open: false,
+            right_resize: None,
             path_memory: PathMemory::new(PathMemory::default_path()),
             navigation_epoch: 0,
-            properties: None,
-            default_app: None,
-            progress: None,
             progress_state: None,
             operation_running: false,
             undo_running: false,
             operation_epoch: 0,
             rename: None,
+            pending_inline_rename: None,
             runner,
             canceller,
             active_operation: None,
@@ -213,6 +226,7 @@ impl Workspace {
             pending: VecDeque::new(),
             watch_tx,
             watch_generation: 0,
+            watch_ids: [0; 2],
             picker: PickMode::from_launch(launch),
             pending_selection: None,
             subscriptions: Vec::new(),
@@ -220,13 +234,60 @@ impl Workspace {
         this.subscribe(cx);
         this.refresh_menu_bindings(cx);
         this.hydrate_settings(restore_paths, cx);
-        this.register_watch(&path, cx);
+        this.register_watch(0, &path, cx);
+        this.register_watch(1, &path, cx);
         this.status
             .update(cx, |status, cx| status.set_directory(&path, cx));
         this.sync_nav_state(cx);
         this.sync_entries(cx);
         this.spawn_watch_feed(watch_rx, cx);
         this
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_pane(
+        instance: usize,
+        path: &Path,
+        backend: &Arc<dyn Backend>,
+        home: &Option<PathBuf>,
+        settings: &SettingsStore,
+        dnd: &Entity<DndController>,
+        sort_memory: &SortMemory,
+        filter_backend: &Arc<BackendFilter>,
+        thumbnails: &Entity<stoa_app::thumbnail::ThumbnailCache>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Pane {
+        let list = cx.new(|cx| {
+            let mut list = FileList::new_with_shared_cache(
+                instance,
+                path.to_path_buf(),
+                backend.clone(),
+                dnd.clone(),
+                thumbnails.clone(),
+                cx,
+            );
+            list.set_settings(settings.clone(), cx);
+            list.set_sort_memory(sort_memory.clone());
+            list
+        });
+        list.update(cx, |list, cx| list.open(path.to_path_buf(), cx));
+        let options = list.read(cx).options().clone();
+        let filter = cx.new(|cx| {
+            FilterBar::new(
+                path.to_path_buf(),
+                options,
+                filter_backend.clone(),
+                FILTER_INTERVAL,
+                window,
+                cx,
+            )
+        });
+        let nav = cx.new(|cx| NavBar::new(path.to_path_buf(), home.clone(), false, window, cx));
+        let list_focus = list.focus_handle(cx);
+        filter.update(cx, |bar, _| bar.set_list_focus(list_focus.clone()));
+        nav.update(cx, |bar, _| bar.set_list_focus(list_focus));
+        Pane { list, nav, filter }
     }
 
     /// Typing on the focused list opens the search field. Registered after the
@@ -245,43 +306,27 @@ impl Workspace {
     }
 
     fn subscribe(&mut self, cx: &mut Context<Self>) {
-        self.subscriptions.push(cx.subscribe(
-            &self.list,
-            |this: &mut Self, _, event: &FileListEvent, cx| {
-                this.on_list_event(event, cx);
-            },
-        ));
-        self.subscriptions.push(cx.subscribe(
-            &self.nav,
-            |this: &mut Self, _, event: &NavEvent, cx| match event {
-                NavEvent::Navigated { path, .. } => {
-                    this.navigate_to(path.clone(), cx);
-                }
-                NavEvent::ToggleSearch => {
-                    let window_handle = this.window;
-                    let this = cx.entity().downgrade();
-                    defer_with_window(cx, window_handle, this, |this, window, cx| {
-                        if this.filter.read(cx).is_visible() {
-                            this.clear_filter(window, cx);
-                        } else {
-                            this.begin_filter(window, cx);
-                        }
-                    });
-                }
-                NavEvent::SetViewMode(mode) => {
-                    this.set_view_mode(*mode, cx);
-                }
-                _ => {
-                    this.sync_nav_state(cx);
-                }
-            },
-        ));
-        self.subscriptions.push(cx.subscribe(
-            &self.filter,
-            |this: &mut Self, _, event: &FilterEvent, cx| {
-                this.on_filter_event(event, cx);
-            },
-        ));
+        for pane in 0..2 {
+            let list = self.panes[pane].list.clone();
+            self.subscriptions
+                .push(cx.subscribe(&list, move |this: &mut Self, _, event: &FileListEvent, cx| {
+                    this.on_pane_list_event(pane, event, cx);
+                }));
+            let nav = self.panes[pane].nav.clone();
+            self.subscriptions.push(cx.subscribe(
+                &nav,
+                move |this: &mut Self, _, event: &NavEvent, cx| {
+                    this.on_pane_nav_event(pane, event, cx);
+                },
+            ));
+            let filter = self.panes[pane].filter.clone();
+            self.subscriptions.push(cx.subscribe(
+                &filter,
+                move |this: &mut Self, _, event: &FilterEvent, cx| {
+                    this.on_pane_filter_event(pane, event, cx);
+                },
+            ));
+        }
         self.subscriptions.push(cx.subscribe(
             &self.sidebar,
             |this: &mut Self, _, event: &SidebarEvent, cx| {
@@ -311,15 +356,35 @@ impl Workspace {
                 this.refresh_menu_bindings(cx);
             },
         ));
+        self.subscriptions.push(cx.subscribe(
+            &self.preview,
+            |this: &mut Self, _, event: &PreviewEvent, cx| {
+                this.on_preview_event(event, cx);
+            },
+        ));
+        self.subscriptions.push(cx.subscribe(
+            &self.operations_view,
+            |this: &mut Self, _, event: &OperationsEvent, cx| match event {
+                OperationsEvent::Cancel => {
+                    if let Some(id) = this.active_operation {
+                        this.cancel_operation(id, cx);
+                    }
+                }
+            },
+        ));
     }
 
     /// Menu shortcut labels and per-item open-with providers are rebuilt only
     /// when the keymap changes, never on every frame.
     fn refresh_menu_bindings(&mut self, cx: &mut Context<Self>) {
         let keymap = self.keymap_service.read(cx).keymap().clone();
-        let list = self.list.clone();
+        let workspace = cx.entity().downgrade();
         let open_with = std::rc::Rc::new(move |cx: &App| {
-            let list = list.read(cx);
+            let Some(workspace) = workspace.upgrade() else {
+                return Vec::new();
+            };
+            let workspace = workspace.read(cx);
+            let list = workspace.list.read(cx);
             let focus = list.focused_entry().cloned();
             open_with::apps_for_entries(&list.selected_entries(), focus.as_ref())
         });
@@ -328,8 +393,10 @@ impl Workspace {
         let bindings = ContextMenuBindings::from_keymap(&keymap)
             .with_open_with(open_with)
             .with_extensions(extension_menus);
-        self.list
-            .update(cx, |list, _| list.set_context_menu(bindings));
+        for pane in &self.panes {
+            pane.list
+                .update(cx, |list, _| list.set_context_menu(bindings.clone()));
+        }
     }
 
     fn sync_entries(&self, cx: &mut Context<Self>) {
@@ -365,9 +432,61 @@ impl Workspace {
             .update(cx, |sidebar, cx| sidebar.set_nav_state(snapshot, cx));
     }
 
-    fn report(&self, error: &impl std::fmt::Display, cx: &mut Context<Self>) {
-        self.status
-            .update(cx, |status, cx| status.report_error(error, cx));
+    fn refresh_pane_aliases(&mut self) {
+        let pane = self.active_pane;
+        self.list = self.panes[pane].list.clone();
+        self.nav = self.panes[pane].nav.clone();
+        self.filter = self.panes[pane].filter.clone();
+    }
+
+    /// The alias points at whichever pane is active, so its history belongs to
+    /// that pane's slot on the tab.
+    fn sync_active_pane_history(&mut self, cx: &App) {
+        let history = self.nav.read(cx).history_state().clone();
+        if self.active_pane == 0 {
+            self.tabs.set_active_history(history);
+        } else {
+            self.tabs.set_active_secondary(history);
+        }
+    }
+
+    fn snapshot_pane_histories(&mut self, cx: &App) {
+        self.tabs.set_active_history(
+            self.panes[self.active_pane]
+                .nav
+                .read(cx)
+                .history_state()
+                .clone(),
+        );
+        let secondary = if self.active_pane == 0 { 1 } else { 0 };
+        let secondary_history = self.panes[secondary].nav.read(cx).history_state().clone();
+        self.tabs.set_active_secondary(secondary_history);
+        self.tabs.set_active_pane(self.active_pane);
+    }
+
+    fn set_active_pane(&mut self, pane: usize, cx: &mut Context<Self>) -> bool {
+        let pane = pane.min(1);
+        if pane == self.active_pane {
+            return false;
+        }
+        self.sync_active_pane_history(cx);
+        self.active_pane = pane;
+        self.refresh_pane_aliases();
+        self.tabs.set_active_pane(pane);
+        self.apply_visual_settings(self.settings.snapshot(), cx);
+        self.sync_search_state(cx);
+        self.sync_nav_state(cx);
+        self.sync_entries(cx);
+        true
+    }
+
+    fn report(&self, kind: MessageKind, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.toasts
+            .update(cx, |toasts, cx| toasts.push(kind, message, cx));
+    }
+
+    fn report_error(&self, error: &impl std::fmt::Display, cx: &mut Context<Self>) {
+        self.report(MessageKind::Error, display_text(error), cx);
     }
 
     fn current_dir(&self, cx: &App) -> PathBuf {
@@ -422,7 +541,7 @@ impl Workspace {
                 .spawn(async move { crate::platform::open_with(&desktop_entry, &paths) })
                 .await;
             if let Err(error) = result {
-                let _ = this.update(cx, |this, cx| this.report(&error, cx));
+                let _ = this.update(cx, |this, cx| this.report_error(&error, cx));
             }
         })
         .detach();
@@ -432,9 +551,7 @@ impl Workspace {
         let handle = self.list.focus_handle(cx);
         window.focus(&handle, cx);
     }
-}
 
-impl Workspace {
     /// Completes picker mode: the focused entry (or the open folder) is the
     /// answer, written to stdout for the process that launched Stoa.
     pub(super) fn pick_current(&mut self, cx: &mut Context<Self>) {
@@ -478,6 +595,7 @@ pub fn open_window(
         ..Default::default()
     };
     if let Err(error) = cx.open_window(options, |window, cx| {
+        sync_window_rem_size(window, cx);
         let workspace = cx.new(|cx| {
             Workspace::new(path.clone(), launch, restore_paths, window, cx)
         });

@@ -1,33 +1,31 @@
-use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext as _, ClickEvent, Context, Entity, FocusHandle, Focusable, ImageSource,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, div, img, px,
+    App, AppContext as _, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight,
+    ImageSource, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    div, img, px,
 };
-use gpui_component::ActiveTheme as _;
-use gpui_component::WindowExt as _;
-use gpui_component::dialog::DialogFooter;
-use gpui_component::h_flex;
+use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::{IconName, Sizable as _, Size, h_flex};
 
 use crate::actions::{Cancel as CancelDialogAction, Confirm as ConfirmDialogAction};
-use crate::chrome::{dialog_surface, dialog_text, dialog_title};
-use crate::dialogs::DIALOG_CONTEXT;
 use crate::open_with::App as OpenWithApp;
 use crate::system_icons;
-use crate::theme::StoaTheme as _;
 
 type PickCallback = Rc<dyn Fn(&OpenWithApp, &mut Window, &mut App) + 'static>;
 type CloseCallback = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
 
 pub struct AppPicker {
+    title: SharedString,
+    subtitle: SharedString,
     apps: Vec<OpenWithApp>,
     visible: Vec<OpenWithApp>,
+    selected: usize,
+    scroll_handle: ScrollHandle,
     input: Entity<InputState>,
-    subtitle: SharedString,
     focus_handle: FocusHandle,
     on_pick: Option<PickCallback>,
     on_close: Option<CloseCallback>,
@@ -37,6 +35,7 @@ pub struct AppPicker {
 
 impl AppPicker {
     pub fn new(
+        title: &'static str,
         apps: Vec<OpenWithApp>,
         mime: String,
         window: &mut Window,
@@ -44,7 +43,7 @@ impl AppPicker {
         on_pick: impl Fn(&OpenWithApp, &mut Window, &mut App) + 'static,
         on_close: impl Fn(&mut Window, &mut App) + 'static,
     ) -> Entity<Self> {
-        let popup = cx.new(|cx| {
+        let picker = cx.new(|cx| {
             let input = cx.new(|cx| {
                 InputState::new(window, cx).placeholder(SharedString::from("Search applications…"))
             });
@@ -56,10 +55,13 @@ impl AppPicker {
             });
             let visible = apps.clone();
             Self {
+                title: SharedString::new_static(title),
+                subtitle: SharedString::from(mime),
                 apps,
                 visible,
+                selected: 0,
+                scroll_handle: ScrollHandle::new(),
                 input,
-                subtitle: SharedString::from(format!("Open {mime} with")),
                 focus_handle: cx.focus_handle(),
                 on_pick: Some(Rc::new(on_pick)),
                 on_close: Some(Rc::new(on_close)),
@@ -67,69 +69,9 @@ impl AppPicker {
                 _subscription: subscription,
             }
         });
-        let focus = popup.read(cx).focus_handle.clone();
-        let input = popup.read(cx).input.clone();
-        let weak: WeakEntity<Self> = popup.downgrade();
-        let first_focus = Cell::new(true);
-
-        window.open_dialog(cx, move |dialog, window, cx| {
-            let content = weak.upgrade();
-            if first_focus.replace(false) && content.is_some() {
-                input.update(cx, |input, cx| input.focus(window, cx));
-            }
-            let cancel_content = weak.clone();
-            let confirm_content = weak.clone();
-            let enter_content = weak.clone();
-            let cancel_footer = weak.clone();
-            let close = weak.clone();
-
-            let mut content_div = div()
-                .id("app-picker-content")
-                .w_full()
-                .min_w_0()
-                .track_focus(&focus)
-                .key_context(DIALOG_CONTEXT)
-                .on_action(move |_: &CancelDialogAction, window, cx| {
-                    let _ = cancel_content.update(cx, |this, cx| this.close(window, cx));
-                })
-                .on_action(move |_: &ConfirmDialogAction, window, cx| {
-                    let _ = confirm_content.update(cx, |this, cx| this.choose_first(window, cx));
-                })
-                .on_key_down(move |event: &KeyDownEvent, window, cx| {
-                    if event.keystroke.key == "enter" {
-                        cx.stop_propagation();
-                        let _ = enter_content.update(cx, |this, cx| this.choose_first(window, cx));
-                    }
-                });
-            if let Some(popup) = content {
-                content_div = content_div.child(popup);
-            }
-
-            dialog_surface(
-                dialog
-                    .keyboard(false)
-                    .overlay_closable(false)
-                    .title(dialog_title("Choose application", cx))
-                    .child(content_div)
-                    .footer(
-                        div()
-                            .id("app-picker-footer")
-                            .key_context(DIALOG_CONTEXT)
-                            .on_action(move |_: &CancelDialogAction, window, cx| {
-                                let _ = cancel_footer.update(cx, |this, cx| this.close(window, cx));
-                            })
-                            .child(DialogFooter::new().child(
-                                dialog_text("app-picker-cancel", "Cancel", cx).on_click(
-                                    move |_: &ClickEvent, window, cx| {
-                                        let _ = close.update(cx, |this, cx| this.close(window, cx));
-                                    },
-                                ),
-                            )),
-                    ),
-                cx,
-            )
-        });
-        popup
+        let input = picker.read(cx).input.clone();
+        input.update(cx, |input, cx| input.focus(window, cx));
+        picker
     }
 
     pub fn is_closed(&self) -> bool {
@@ -141,23 +83,32 @@ impl AppPicker {
             return;
         }
         self.closed = true;
-        window.close_dialog(cx);
         if let Some(on_pick) = self.on_pick.take() {
             on_pick(app, window, cx);
         }
         self.notify_close(window, cx);
     }
 
-    fn choose_first(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Empty results are a guard, not a dismissal: keep the picker open so
-        // the user can adjust the query instead of losing the dialog.
-        let Some(app) = self.visible.first().cloned() else {
+    fn choose_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(app) = self.visible.get(self.selected).cloned() else {
             return;
         };
         self.choose(&app, window, cx);
     }
 
-    /// Filters once per typed change, not once per frame.
+    fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let len = self.visible.len();
+        if len == 0 {
+            return;
+        }
+        let next = (self.selected as isize + delta).clamp(0, len as isize - 1) as usize;
+        if next != self.selected {
+            self.selected = next;
+            self.scroll_handle.scroll_to_item(next);
+            cx.notify();
+        }
+    }
+
     fn refresh_visible(&mut self, cx: &App) {
         let query = self.input.read(cx).value().trim().to_lowercase();
         self.visible = self
@@ -166,6 +117,8 @@ impl AppPicker {
             .filter(|app| query.is_empty() || app.name.to_lowercase().contains(&query))
             .cloned()
             .collect();
+        self.selected = 0;
+        self.scroll_handle.scroll_to_item(0);
     }
 
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -173,7 +126,6 @@ impl AppPicker {
             return;
         }
         self.closed = true;
-        window.close_dialog(cx);
         self.notify_close(window, cx);
     }
 
@@ -193,92 +145,183 @@ impl Focusable for AppPicker {
 
 impl Render for AppPicker {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = cx.theme().semantic_tokens();
-        let hover = cx.stoa_theme().colors().surface_container_highest();
+        let tokens = crate::theme::semantic_tokens(cx);
+        let spacing = &tokens.spacing;
+        let hover = tokens.colors.muted.alpha(0.65);
+        let active_bg = tokens.colors.selection;
         let empty = self.visible.is_empty();
+        let count = self.visible.len();
+        let selected = self.selected;
 
         let rows = self.visible.iter().enumerate().map(|(index, app)| {
-            let app = app.clone();
             let choice = app.clone();
             let right_click_choice = app.clone();
             let icon = app.icon.as_deref().map(system_icons::icon_resource);
-            h_flex()
-                .id(("app-picker-row", index))
-                .items_center()
-                .gap(tokens.spacing.sm)
-                .px(tokens.spacing.sm)
-                .py(tokens.spacing.sm)
-                .rounded(tokens.radius.md)
-                .cursor_pointer()
-                .hover(move |this| this.bg(hover))
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.choose(&choice, window, cx);
-                }))
-                .on_aux_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                    if event.is_secondary() {
-                        this.choose(&right_click_choice, window, cx);
-                    }
-                }))
-                .when_some(icon, |this, icon| {
+            let show_sep = index + 1 < count;
+            let is_selected = index == selected;
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(
+                    h_flex()
+                        .id(("app-picker-row", index))
+                        .w_full()
+                        .items_center()
+                        .gap(spacing.md)
+                        .px(spacing.sm)
+                        .py(spacing.md)
+                        .rounded(tokens.radius.md)
+                        .cursor_pointer()
+                        .when(is_selected, |this| this.bg(active_bg))
+                        .when(!is_selected, |this| this.hover(move |s| s.bg(hover)))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.choose(&choice, window, cx);
+                        }))
+                        .on_aux_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                            if event.is_secondary() {
+                                this.choose(&right_click_choice, window, cx);
+                            }
+                        }))
+                        .when_some(icon, |this, icon| {
+                            this.child(
+                                img(ImageSource::Resource(icon))
+                                    .w(px(40.))
+                                    .h(px(40.))
+                                    .flex_none(),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(tokens.typography.md.size)
+                                .line_height(tokens.typography.md.line_height)
+                                .child(app.name.clone()),
+                        ),
+                )
+                .when(show_sep, |this| {
                     this.child(
-                        img(ImageSource::Resource(icon))
-                            .w(px(20.))
-                            .h(px(20.))
-                            .flex_none(),
+                        div()
+                            .h(spacing.hairline)
+                            .ml(px(40.) + spacing.md + spacing.sm)
+                            .mr(spacing.sm)
+                            .bg(tokens.colors.border.opacity(0.65)),
                     )
                 })
-                .child(div().flex_1().truncate().child(app.name.clone()))
         });
 
         div()
             .id("app-picker")
-            .w_full()
+            .size_full()
+            .min_h_0()
             .min_w_0()
+            .p(spacing.lg)
             .flex()
             .flex_col()
-            .gap(tokens.spacing.xs)
+            .gap(spacing.md)
             .text_color(tokens.colors.foreground)
-            .text_size(tokens.typography.sm.size)
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &CancelDialogAction, window, cx| {
+                this.close(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ConfirmDialogAction, window, cx| {
+                this.choose_selected(window, cx);
+            }))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "down" => {
+                        cx.stop_propagation();
+                        this.move_selection(1, cx);
+                    }
+                    "up" => {
+                        cx.stop_propagation();
+                        this.move_selection(-1, cx);
+                    }
+                    "escape" => {
+                        cx.stop_propagation();
+                        this.close(window, cx);
+                    }
+                    "enter" => {
+                        cx.stop_propagation();
+                        this.choose_selected(window, cx);
+                    }
+                    _ => {}
+                }
+            }))
             .child(
-                div()
-                    .pb(tokens.spacing.xs)
-                    .min_w_0()
-                    .whitespace_normal()
-                    .text_size(tokens.typography.xs.size)
-                    .text_color(tokens.colors.muted_foreground)
-                    .child(self.subtitle.clone()),
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(spacing.sm)
+                    .child(
+                        Button::new("app-picker-back")
+                            .icon(IconName::ArrowLeft)
+                            .ghost()
+                            .with_size(Size::Small)
+                            .rounded_full()
+                            .tooltip("Back")
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.close(window, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(tokens.typography.lg.size)
+                                    .line_height(tokens.typography.lg.line_height)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(self.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(tokens.typography.sm.size)
+                                    .line_height(tokens.typography.sm.line_height)
+                                    .text_color(tokens.colors.muted_foreground)
+                                    .child(self.subtitle.clone()),
+                            ),
+                    ),
             )
             .child(
                 div()
-                    .rounded(tokens.radius.md)
-                    .border(tokens.spacing.hairline)
+                    .w_full()
+                    .pb(spacing.xs)
+                    .border_b(spacing.hairline)
                     .border_color(tokens.colors.border)
-                    .px(tokens.spacing.sm)
                     .child(
                         Input::new(&self.input)
                             .appearance(false)
                             .bordered(false)
                             .focus_bordered(false)
+                            .with_size(Size::Large)
+                            .px_0()
                             .w_full(),
                     ),
             )
             .child(
                 div()
                     .id("app-picker-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll_handle)
                     .flex()
                     .flex_col()
-                    .gap(tokens.spacing.xs)
-                    .max_h(px(320.))
-                    .overflow_y_scroll()
                     .when(empty, |list| {
-                        list.child(
-                            div()
-                                .id("app-picker-empty")
-                                .py(tokens.spacing.lg)
-                                .text_center()
-                                .text_color(tokens.colors.muted_foreground)
-                                .child("No matching applications"),
-                        )
+                        list.child(crate::chrome::placeholder(
+                            &tokens,
+                            gpui_kit_assets::IconName::Search,
+                            "No matching applications",
+                            "Try a different search term.",
+                        ))
                     })
                     .children(rows),
             )

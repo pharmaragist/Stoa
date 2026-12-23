@@ -7,8 +7,7 @@
 //! tokens into the dialog surface, title and action buttons, so a dialog never
 //! has to restate them.
 
-use gpui::{App, Div, ParentElement as _, SharedString, Styled as _, div, px};
-use gpui_component::ActiveTheme as _;
+use gpui::{App, Div, FontWeight, ParentElement as _, SharedString, Styled as _, div, px};
 use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_component::dialog::{Dialog, DialogEntrance};
 
@@ -16,14 +15,15 @@ use crate::theme::StoaTheme as _;
 
 /// Paint the framework dialog with Stoa's elevated M3 surface.
 pub fn surface(dialog: Dialog, cx: &App) -> Dialog {
-    let tokens = cx.theme().semantic_tokens();
+    let tokens = crate::theme::semantic_tokens(cx);
     dialog
         .centered()
         // Dialogs appear at their final position: no slide, fade or scale.
         .entrance(DialogEntrance::None)
-        .w(px(520.))
+        .w(px(460.))
         .bg(cx.stoa_theme().colors().surface_container_high())
-        .border_0()
+        .border_1()
+        .border_color(tokens.colors.border.opacity(0.6))
         .rounded(tokens.radius.xl)
         .p(tokens.spacing.xl)
         .text_size(tokens.typography.md.size)
@@ -33,10 +33,11 @@ pub fn surface(dialog: Dialog, cx: &App) -> Dialog {
 /// A dialog headline. The framework's title wrapper supplies the weight; this
 /// element supplies the M3 title-large size and colour.
 pub fn title(text: impl Into<SharedString>, cx: &App) -> Div {
-    let tokens = cx.theme().semantic_tokens();
+    let tokens = crate::theme::semantic_tokens(cx);
     div()
         .text_size(tokens.typography.xl.size)
         .line_height(tokens.typography.xl.line_height)
+        .font_weight(FontWeight::SEMIBOLD)
         .text_color(tokens.colors.foreground)
         .child(text.into())
 }
@@ -46,12 +47,13 @@ fn action_button(
     label: impl Into<SharedString>,
     cx: &App,
 ) -> Button {
-    let tokens = cx.theme().semantic_tokens();
+    let tokens = crate::theme::semantic_tokens(cx);
     Button::new(id)
         .label(label)
-        .h(tokens.spacing.xxl * 1.25)
-        .px(tokens.spacing.xl)
+        .h(tokens.spacing.xxl + tokens.spacing.xs)
+        .px(tokens.spacing.lg)
         .rounded(tokens.radius.full)
+        .font_weight(FontWeight::MEDIUM)
         .text_size(tokens.typography.md.size)
 }
 
@@ -92,7 +94,7 @@ pub fn choice(
 /// Muted, full-width panel for a path or small list of paths. Long paths wrap
 /// inside the dialog width instead of pushing the surface past the viewport.
 pub fn path_box(text: impl Into<SharedString>, cx: &App) -> Div {
-    let tokens = cx.theme().semantic_tokens();
+    let tokens = crate::theme::semantic_tokens(cx);
     div()
         .w_full()
         .min_w_0()
@@ -104,12 +106,4 @@ pub fn path_box(text: impl Into<SharedString>, cx: &App) -> Div {
         .text_color(tokens.colors.muted_foreground)
         .whitespace_normal()
         .child(text.into())
-}
-
-/// Inline error banner for form validation and operation failures.
-pub fn error_alert(
-    id: impl Into<gpui::ElementId>,
-    message: impl Into<gpui_component::text::Text>,
-) -> gpui_component::alert::Alert {
-    gpui_component::alert::Alert::error(id, message)
 }

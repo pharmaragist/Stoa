@@ -16,7 +16,7 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::menu::{ContextMenuExt as _, PopupMenuItem};
-use gpui_component::{ActiveTheme as _, Icon, IconName, SemanticThemeTokens, Sizable as _, Size};
+use gpui_component::{Icon, IconName, SemanticThemeTokens, Sizable as _, Size};
 
 use crate::display::format_size;
 use crate::dnd::DndPayload;
@@ -96,6 +96,7 @@ enum Section {
 struct ExtensionSectionDisplay {
     plugin: SharedString,
     title: SharedString,
+    heading_id: ElementId,
     rows: Vec<DisplayRow>,
 }
 
@@ -343,18 +344,6 @@ impl SidebarView {
         }
     }
 
-    fn section_key(&self, section: Section) -> &str {
-        match section {
-            Section::Places => "place",
-            Section::Drives => "drive",
-            Section::Extension(index) => self
-                .extensions
-                .get(index)
-                .map_or("extension", |extension| extension.plugin.as_ref()),
-            Section::Pinned => "pin",
-        }
-    }
-
     fn is_collapsed(&self, section: Section) -> bool {
         self.collapsed.contains(&section)
     }
@@ -592,8 +581,12 @@ impl SidebarView {
                 let key = section.plugin.clone();
                 let rows = Self::build_rows(Section::Extension(index), &key, section.rows);
                 ExtensionSectionDisplay {
-                    plugin: SharedString::from(section.plugin),
+                    plugin: SharedString::from(section.plugin.clone()),
                     title: SharedString::from(section.title),
+                    heading_id: ElementId::Name(SharedString::from(format!(
+                        "sidebar-heading-{}",
+                        section.plugin
+                    ))),
                     rows,
                 }
             })
@@ -842,10 +835,10 @@ impl SidebarView {
                 Section::Places => Self::static_id("sidebar-heading-place"),
                 Section::Drives => Self::static_id("sidebar-heading-drive"),
                 Section::Pinned => Self::static_id("sidebar-heading-pin"),
-                Section::Extension(_) => ElementId::Name(SharedString::from(format!(
-                    "sidebar-heading-{}",
-                    self.section_key(section)
-                ))),
+                Section::Extension(index) => self.extensions.get(index).map_or_else(
+                    || Self::static_id("sidebar-heading-extension"),
+                    |extension| extension.heading_id.clone(),
+                ),
             })
             .h(HEADING_HEIGHT)
             .flex_shrink_0()
@@ -950,27 +943,14 @@ impl SidebarView {
 
     fn resize_handle(&self, tokens: &SemanticThemeTokens, cx: &mut Context<Self>) -> Stateful<Div> {
         let unit = tokens.spacing.xxl;
-        let line = tokens.colors.primary.alpha(0.6);
-        let group = SharedString::new_static("sidebar-resize");
         div()
             .id(Self::static_id("sidebar-resize-handle"))
-            .group(group.clone())
             .absolute()
             .right_0()
             .top_0()
             .bottom_0()
             .w(px(6.))
             .cursor_col_resize()
-            .child(
-                div()
-                    .absolute()
-                    .right_0()
-                    .top_0()
-                    .bottom_0()
-                    .w(px(2.))
-                    .bg(transparent_black())
-                    .group_hover(group, move |s| s.bg(line)),
-            )
             .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
                 if event.click_count() == 2
                     && let Some(settings) = this.settings.clone()
@@ -1280,7 +1260,7 @@ impl Focusable for SidebarView {
 
 impl Render for SidebarView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = cx.theme().semantic_tokens();
+        let tokens = crate::theme::semantic_tokens(cx);
 
         if !cx.has_active_drag() {
             self.pin_drag_active = false;

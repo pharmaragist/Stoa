@@ -1,15 +1,238 @@
 use super::*;
+use gpui::ClickEvent;
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::{Icon, Selectable as _, Sizable as _, Size};
+
+impl Workspace {
+    fn render_actions_strip(
+        &self,
+        tokens: &gpui_component::SemanticThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let muted = tokens.colors.muted_foreground;
+        let icon = |name: gpui_kit_assets::IconName, active: bool| {
+            Icon::default()
+                .path(name.path())
+                .w(px(18.))
+                .h(px(18.))
+                .text_color(if active { tokens.colors.primary } else { muted })
+        };
+        let hidden = self.settings.snapshot().show_hidden;
+        let split = self.tabs.active().split();
+        let operations = self.operations_open;
+        let busy =
+            self.active_operation.is_some() || !self.pending.is_empty() || self.undo_running;
+        div()
+            .id("stoa-actions-strip")
+            .w(px(50.))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_end()
+            .gap(tokens.spacing.xs)
+            .pb(tokens.spacing.sm)
+            .bg(tokens.colors.surface)
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Button::new("actions-operations")
+                            .ghost()
+                            .with_size(Size::Small)
+                            .w(px(36.))
+                            .h(px(36.))
+                            .rounded_full()
+                            .tooltip("File operations")
+                            .selected(operations)
+                            .toggled(operations)
+                            .when(operations, |button| button.bg(tokens.colors.selection))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_operations(cx);
+                            }))
+                            .child(icon(gpui_kit_assets::IconName::ListTodo, operations)),
+                    )
+                    .when(busy, |slot| {
+                        slot.child(
+                            div()
+                                .absolute()
+                                .top(px(1.))
+                                .right(px(1.))
+                                .w(px(8.))
+                                .h(px(8.))
+                                .rounded_full()
+                                .bg(tokens.colors.primary)
+                                .border_2()
+                                .border_color(tokens.colors.surface),
+                        )
+                    }),
+            )
+            .child(
+                Button::new("actions-new-folder")
+                    .ghost()
+                    .with_size(Size::Small)
+                    .w(px(36.))
+                    .h(px(36.))
+                    .rounded_full()
+                    .tooltip("New folder")
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.begin_create_folder(window, cx);
+                    }))
+                    .child(icon(gpui_kit_assets::IconName::FolderPlus, false)),
+            )
+            .child(
+                Button::new("actions-toggle-split")
+                    .ghost()
+                    .with_size(Size::Small)
+                    .w(px(36.))
+                    .h(px(36.))
+                    .rounded_full()
+                    .tooltip("Toggle split view")
+                    .selected(split)
+                    .toggled(split)
+                    .when(split, |button| button.bg(tokens.colors.selection))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_split(cx);
+                    }))
+                    .child(icon(gpui_kit_assets::IconName::Columns2, split)),
+            )
+            .child(
+                Button::new("actions-toggle-hidden")
+                    .ghost()
+                    .with_size(Size::Small)
+                    .w(px(36.))
+                    .h(px(36.))
+                    .rounded_full()
+                    .tooltip("Toggle hidden files")
+                    .selected(hidden)
+                    .toggled(hidden)
+                    .when(hidden, |button| button.bg(tokens.colors.selection))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_hidden(cx);
+                    }))
+                    .child(icon(gpui_kit_assets::IconName::EyeOff, hidden)),
+            )
+    }
+
+    fn render_right_resize_handle(
+        &mut self,
+        tokens: &gpui_component::SemanticThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let unit = tokens.spacing.xxl;
+        div()
+            .id("stoa-right-resize-handle")
+            .absolute()
+            .left_0()
+            .top_0()
+            .bottom_0()
+            .w(px(6.))
+            .cursor_col_resize()
+            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                if event.click_count() != 2 {
+                    return;
+                }
+                let mut snapshot = this.settings.snapshot();
+                let default = SettingsSnapshot::default().preview_width;
+                if snapshot.preview_width == default {
+                    return;
+                }
+                snapshot.preview_width = default;
+                this.settings.update(snapshot);
+                let applied = this.settings.snapshot();
+                this.preview.update(cx, |preview, cx| {
+                    preview.apply_settings(
+                        applied.preview_mode,
+                        applied.preview_width,
+                        applied.show_folder_thumbnails,
+                        cx,
+                    )
+                });
+                this.settings.queue_write(cx.background_executor());
+                cx.notify();
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this: &mut Self, event: &MouseDownEvent, _, _| {
+                    this.right_resize = Some(RightResizeGesture {
+                        start_x: event.position.x,
+                        start_width: this.settings.snapshot().preview_width,
+                    });
+                }),
+            )
+            .on_drag(RightResizeDrag, |_, _, _, app| app.new(|_| Empty))
+            .on_drag_move(cx.listener(
+                move |this: &mut Self, event: &DragMoveEvent<RightResizeDrag>, _, cx| {
+                    let Some(gesture) = this.right_resize else {
+                        return;
+                    };
+                    let before = this.settings.snapshot().preview_width;
+                    let mut snapshot = this.settings.snapshot();
+                    snapshot.preview_width =
+                        gesture.start_width - (event.event.position.x - gesture.start_x) / unit;
+                    this.settings.update(snapshot);
+                    let applied = this.settings.snapshot();
+                    if applied.preview_width == before {
+                        return;
+                    }
+                    this.preview.update(cx, |preview, cx| {
+                        preview.apply_settings(
+                            applied.preview_mode,
+                            applied.preview_width,
+                            applied.show_folder_thumbnails,
+                            cx,
+                        )
+                    });
+                    this.settings.queue_write(cx.background_executor());
+                    cx.notify();
+                },
+            ))
+    }
+}
 
 impl Render for Workspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = cx.theme().semantic_tokens();
-        let width_list = self.list.clone();
+        let tokens = std::rc::Rc::new(stoa_app::theme::semantic_tokens(cx));
         let preview_visible = self.preview.read(cx).visible();
-        let preview_width = tokens.spacing.xxl * self.preview.read(cx).width_steps();
+        let right_width = tokens.spacing.xxl * self.preview.read(cx).width_steps();
         let grid = self.settings.snapshot().view_mode == ViewMode::Grid;
+        let right_panel = if self.operations_open || preview_visible {
+            let panel: AnyElement = if self.operations_open {
+                self.operations_view.clone().into_any_element()
+            } else {
+                self.preview.clone().into_any_element()
+            };
+            let handle = self.render_right_resize_handle(&tokens, cx);
+            Some(
+                div()
+                    .id("stoa-right-panel")
+                    .relative()
+                    .w(right_width)
+                    .flex_shrink_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(panel)
+                    .child(handle),
+            )
+        } else {
+            None
+        };
 
         let root = div()
             .id("stoa-root")
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -29,7 +252,7 @@ impl Render for Workspace {
                 cx.listener(|this: &mut Self, action: &actions::OpenWith, _, cx| {
                     let paths = this.absolute_paths(this.selected_paths(cx), cx);
                     if paths.is_empty() {
-                        this.report(&"Select an item to open", cx);
+                        this.report(MessageKind::Warning, "Select an item to open", cx);
                         return;
                     }
                     this.launch_open_with(action.desktop_entry.clone(), paths, cx);
@@ -39,7 +262,7 @@ impl Render for Workspace {
                 cx.listener(|this: &mut Self, action: &actions::ExtensionAction, _, cx| {
                     let paths = this.absolute_paths(this.selected_paths(cx), cx);
                     if paths.is_empty() {
-                        this.report(&"Select items first", cx);
+                        this.report(MessageKind::Warning, "Select items first", cx);
                         return;
                     }
                     this.run_extension_action(
@@ -53,13 +276,13 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this: &mut Self, _: &actions::OpenWithSecondary, _, cx| {
                     let Some(entry) = this.primary_entry(cx) else {
-                        this.report(&"Select a file to open", cx);
+                        this.report(MessageKind::Warning, "Select a file to open", cx);
                         return;
                     };
                     let apps =
                         open_with::apps_for_entries(std::slice::from_ref(&entry), Some(&entry));
                     let Some(app) = apps.get(1) else {
-                        this.report(&"No second application is available", cx);
+                        this.report(MessageKind::Warning, "No second application is available", cx);
                         return;
                     };
                     let paths = this.absolute_paths(this.selected_paths(cx), cx);
@@ -140,6 +363,28 @@ impl Render for Workspace {
             .on_action(cx.listener(|this: &mut Self, _: &actions::Copy, _, cx| {
                 this.copy_selection(false, cx);
             }))
+            .on_action(cx.listener(
+                |this: &mut Self, _: &actions::CopyLocation, _, cx| {
+                    let paths = this.absolute_paths(this.selected_paths(cx), cx);
+                    let targets = if paths.is_empty() {
+                        vec![this.current_dir(cx)]
+                    } else {
+                        paths
+                    };
+                    let text = targets
+                        .iter()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                    this.report(MessageKind::Success, "Copied location", cx);
+                },
+            ))
+            .on_action(cx.listener(
+                |this: &mut Self, _: &actions::Duplicate, window, cx| {
+                    this.duplicate_selection(window, cx);
+                },
+            ))
             .on_action(cx.listener(|this: &mut Self, _: &actions::Cut, _, cx| {
                 this.copy_selection(true, cx);
             }))
@@ -148,11 +393,29 @@ impl Render for Workspace {
                     this.paste(window, cx);
                 }),
             )
+            .on_action(cx.listener(
+                |this: &mut Self, _: &actions::PasteIntoFolder, _, cx| {
+                    let Some(entry) = this.primary_entry(cx).filter(Entry::is_dir) else {
+                        this.report(MessageKind::Warning, "Select a folder to paste into", cx);
+                        return;
+                    };
+                    this.paste_into(entry.path, cx);
+                },
+            ))
+            .on_action(cx.listener(
+                |this: &mut Self, _: &actions::OpenInNewTab, window, cx| {
+                    let Some(entry) = this.primary_entry(cx).filter(Entry::is_dir) else {
+                        this.report(MessageKind::Warning, "Select a folder to open", cx);
+                        return;
+                    };
+                    this.open_path_in_new_tab(entry.path, window, cx);
+                },
+            ))
             .on_action(
                 cx.listener(|this: &mut Self, _: &actions::Trash, window, cx| {
                     let paths = this.absolute_paths(this.selected_paths(cx), cx);
                     if paths.is_empty() {
-                        this.report(&"Select items to trash", cx);
+                        this.report(MessageKind::Warning, "Select items to trash", cx);
                         return;
                     }
                     this.enqueue_operation(Operation::Trash { paths }, window, cx);
@@ -236,19 +499,19 @@ impl Render for Workspace {
             )
             .on_action(
                 cx.listener(|this: &mut Self, _: &actions::ToggleHidden, _, cx| {
-                    let mut snapshot = this.settings.snapshot();
-                    snapshot.show_hidden = !this.list.read(cx).options().show_hidden;
-                    this.settings.update(snapshot);
-                    this.settings.queue_write(cx.background_executor());
-                    this.apply_visual_settings(snapshot, cx);
-                    this.sync_filter_context(cx);
+                    this.toggle_hidden(cx);
                 }),
             )
             .on_action(
                 cx.listener(|this: &mut Self, _: &actions::TogglePreview, _, cx| {
+                    if this.operations_open {
+                        this.operations_open = false;
+                        cx.notify();
+                        return;
+                    }
                     if let Some(message) = this.preview.update(cx, |preview, cx| preview.toggle(cx))
                     {
-                        this.report(&message, cx);
+                        this.report(MessageKind::Info, message, cx);
                     }
                 }),
             )
@@ -275,6 +538,11 @@ impl Render for Workspace {
                 }),
             )
             .on_action(
+                cx.listener(|this: &mut Self, _: &actions::ReopenTab, _window, _cx| {
+                    this.tabs.reopen_last_closed();
+                }),
+            )
+            .on_action(
                 cx.listener(|this: &mut Self, _: &actions::NextTab, window, cx| {
                     this.next_tab(window, cx);
                 }),
@@ -285,8 +553,53 @@ impl Render for Workspace {
                 }),
             )
             .on_action(
+                cx.listener(|this: &mut Self, _: &actions::ToggleSplit, _, cx| {
+                    this.toggle_split(cx);
+                }),
+            )
+            .on_action(
                 cx.listener(|this: &mut Self, _: &actions::ShowSettings, window, cx| {
                     this.open_settings(window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::OpenProperties, _, cx| {
+                    if this.operations_open {
+                        this.operations_open = false;
+                        cx.notify();
+                    }
+                    if let Some(message) = this.preview.update(cx, |preview, cx| preview.show(cx)) {
+                        this.report(MessageKind::Info, message, cx);
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::OpenTerminal, _, cx| {
+                    let dir = this
+                        .primary_entry(cx)
+                        .filter(Entry::is_dir)
+                        .map(|entry| entry.path)
+                        .unwrap_or_else(|| this.current_dir(cx));
+                    let weak = cx.entity().downgrade();
+                    cx.spawn(async move |_, cx| {
+                        let result = cx
+                            .background_executor()
+                            .spawn(async move { crate::platform::open_terminal(&dir) })
+                            .await;
+                        if let Err(error) = result {
+                            let _ = weak.update(cx, |this, cx| this.report_error(&error, cx));
+                        }
+                    })
+                    .detach();
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::PinFolder, _, cx| {
+                    let Some(entry) = this.primary_entry(cx).filter(Entry::is_dir) else {
+                        this.report(MessageKind::Warning, "Select a folder to pin", cx);
+                        return;
+                    };
+                    this.pin_folder(entry.path, cx);
                 }),
             )
             .on_action(
@@ -300,11 +613,6 @@ impl Render for Workspace {
                 }),
             )
             .on_action(
-                cx.listener(|this: &mut Self, _: &actions::ShowProperties, window, cx| {
-                    this.open_properties(window, cx);
-                }),
-            )
-            .on_action(
                 cx.listener(|this: &mut Self, _: &actions::PinCurrentFolder, _, cx| {
                     this.pin_current(cx);
                 }),
@@ -314,6 +622,7 @@ impl Render for Workspace {
                     .id("stoa-workspace")
                     .size_full()
                     .flex()
+                    .child(self.render_actions_strip(&tokens, cx))
                     .when(self.sidebar_open, |workspace| {
                         workspace.child(
                             div()
@@ -383,69 +692,90 @@ impl Render for Workspace {
                                         ),
                                 )
                             })
-                            .child(
-                                div()
+                            .child({
+                                let split = self.tabs.active().split();
+                                let mut content = div()
                                     .id("stoa-content-stack")
                                     .flex_1()
                                     .min_h_0()
-                                    .flex()
-                                    .child(
-                                        div()
-                                            .id("stoa-list-area")
-                                            .relative()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .when(grid, |area| area.p(tokens.spacing.md))
-                                            .child(
-                                                div()
-                                                    .on_children_prepainted(move |bounds, _, cx| {
-                                                        let Some(slot) = bounds.first() else {
-                                                            return;
-                                                        };
-                                                        width_list.update(cx, |list, cx| {
-                                                            list.set_content_width(
-                                                                slot.size.width,
-                                                                cx,
-                                                            );
-                                                        });
-                                                    })
-                                                    .id("stoa-list-slot")
-                                                    .flex_1()
-                                                    .min_h_0()
-                                                    .child(self.list.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("stoa-filter")
-                                                    .absolute()
-                                                    .top(tokens.spacing.xs)
-                                                    .right(tokens.spacing.md)
-                                                    .w(px(320.))
-                                                    .child(self.filter.clone()),
-                                            ),
-                                    )
-                                    .when(preview_visible, |stack| {
-                                        stack.child(
+                                    .flex();
+                                let pane_count = if split { 2 } else { 1 };
+                                for pane in 0..pane_count {
+                                    let pane_list = self.panes[pane].list.clone();
+                                    let pane_filter = self.panes[pane].filter.clone();
+                                    let area_id: gpui::ElementId = if pane == 0 {
+                                        gpui::ElementId::Name(SharedString::new_static("stoa-list-area"))
+                                    } else {
+                                        gpui::ElementId::Name(SharedString::from(format!("stoa-list-area-{pane}")))
+                                    };
+                                    let slot_id: gpui::ElementId = if pane == 0 {
+                                        gpui::ElementId::Name(SharedString::new_static("stoa-list-slot"))
+                                    } else {
+                                        gpui::ElementId::Name(SharedString::from(format!("stoa-list-slot-{pane}")))
+                                    };
+                                    let filter_id: gpui::ElementId = if pane == 0 {
+                                        gpui::ElementId::Name(SharedString::new_static("stoa-filter"))
+                                    } else {
+                                        gpui::ElementId::Name(SharedString::from(format!("stoa-filter-{pane}")))
+                                    };
+                                    let mut pane_area = div()
+                                        .id(area_id)
+                                        .relative()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .when(grid, |area| area.p(tokens.spacing.md));
+                                    if pane == 1 {
+                                        pane_area = pane_area
+                                            .border_l(tokens.spacing.hairline)
+                                            .border_color(tokens.colors.border);
+                                    }
+                                    let width_list = pane_list.clone();
+                                    let width_tokens = tokens.clone();
+                                    pane_area = pane_area
+                                        .child(
                                             div()
-                                                .id("stoa-preview")
-                                                .w(preview_width)
-                                                .flex_shrink_0()
-                                                .child(self.preview.clone()),
+                                                .id(slot_id)
+                                                .relative()
+                                                .flex_1()
+                                                .min_h_0()
+                                                .child(
+                                                    // Measured before the list child paints so
+                                                    // Grid column sync uses this frame's width.
+                                                    gpui::canvas(
+                                                        move |bounds, _, cx| {
+                                                            width_list.update(cx, |list, _| {
+                                                                list.set_content_width(
+                                                                    bounds.size.width,
+                                                                    &width_tokens,
+                                                                );
+                                                            });
+                                                        },
+                                                        |_, _, _, _| {},
+                                                    )
+                                                    .absolute()
+                                                    .inset_0(),
+                                                )
+                                                .child(pane_list),
                                         )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id("stoa-progress")
-                                    .when_some(self.progress.clone(), |slot, panel| {
-                                        slot.child(panel)
-                                    }),
-                            )
+                                        .child(
+                                            div()
+                                                .id(filter_id)
+                                                .absolute()
+                                                .top(tokens.spacing.xs)
+                                                .right(tokens.spacing.md)
+                                                .w(px(320.))
+                                                .child(pane_filter),
+                                        );
+                                    content = content.child(pane_area);
+                                }
+                                content.when_some(right_panel, |stack, panel| stack.child(panel))
+                            })
                             .child(div().id("stoa-status").child(self.status.clone())),
                     ),
-            );
+            )
+            .child(self.toasts.clone());
 
         root
     }

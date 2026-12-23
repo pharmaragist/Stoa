@@ -7017,6 +7017,7 @@ dependencies = [
  "gpui-pre",
  "gpui-pre-platform",
  "humansize",
+ "image",
  "libc",
  "md-5",
  "mime",

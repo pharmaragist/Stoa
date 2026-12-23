@@ -7,11 +7,15 @@
 use std::fs;
 use std::path::PathBuf;
 
-pub fn path() -> Option<PathBuf> {
+fn config_file(name: &str) -> Option<PathBuf> {
     let config_dir = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| dirs::home_dir().map(|home| home.join(".config")))?;
-    Some(config_dir.join("kdeglobals"))
+    Some(config_dir.join(name))
+}
+
+pub fn path() -> Option<PathBuf> {
+    config_file("kdeglobals")
 }
 
 pub fn content() -> Option<String> {
@@ -48,13 +52,40 @@ fn value_in(content: &str, section: &str, key: &str) -> Option<String> {
     found
 }
 
-/// KDE font family and its pixel size. `font=Family,10,-1,...` stores point
-/// size second and pixel size third; a positive pixel size wins.
-pub fn font() -> Option<(String, f32)> {
-    font_in(&content()?)
+const DEFAULT_DPI: f32 = 96.0;
+
+fn env_positive_f32(name: &str) -> Option<f32> {
+    let raw = std::env::var(name).ok()?;
+    let value = raw.trim().parse::<f32>().ok()?;
+    (value.is_finite() && value > 0.0).then_some(value)
 }
 
-fn font_in(content: &str) -> Option<(String, f32)> {
+fn kcmfonts_dpi() -> Option<f32> {
+    let content = fs::read_to_string(config_file("kcmfonts")?).ok()?;
+    let value = value_in(&content, "General", "forceFontDPI")?
+        .parse::<f32>()
+        .ok()?;
+    (value.is_finite() && value > 0.0).then_some(value)
+}
+
+pub fn font_dpi() -> f32 {
+    env_positive_f32("QT_FONT_DPI")
+        .or_else(kcmfonts_dpi)
+        .unwrap_or(DEFAULT_DPI)
+}
+
+pub fn qt_scale_factor() -> f32 {
+    env_positive_f32("QT_SCALE_FACTOR").unwrap_or(1.0)
+}
+
+/// KDE font family and its pixel size, respecting `QT_FONT_DPI`, KDE's
+/// `forceFontDPI`, and `QT_SCALE_FACTOR`. `font=Family,10,-1,...` stores
+/// point size second and pixel size third; a positive pixel size wins.
+pub fn font() -> Option<(String, f32)> {
+    font_in(&content()?, font_dpi(), qt_scale_factor())
+}
+
+fn font_in(content: &str, dpi: f32, scale: f32) -> Option<(String, f32)> {
     let raw = value_in(content, "General", "font")?;
     let mut fields = raw.split(',');
     let family = fields.next()?.trim();
@@ -64,10 +95,10 @@ fn font_in(content: &str) -> Option<(String, f32)> {
         return None;
     }
     let size = match pixels {
-        Some(px) if px > 0.0 => px,
-        _ => points.map(|points| points * 96.0 / 72.0)?,
+        Some(px) if px > 0.0 => px * scale,
+        _ => points.map(|points| points * dpi / 72.0 * scale)?,
     };
-    Some((family.to_owned(), size.clamp(8.0, 32.0)))
+    Some((family.to_owned(), size.clamp(8.0, 64.0)))
 }
 
 /// KDE's configured fixed-width family, shared by the monospace type role
@@ -105,12 +136,27 @@ mod tests {
     fn parses_kde_ui_font_family_and_size() {
         let content = "[General]\nfont=ZedMono NF,10,-1,5,50,0,0,0,0,0\n";
         assert_eq!(
-            font_in(content),
+            font_in(content, 96.0, 1.0),
             Some(("ZedMono NF".to_owned(), 10.0 * 96.0 / 72.0))
+        );
+        assert_eq!(
+            font_in(content, 120.0, 1.0),
+            Some(("ZedMono NF".to_owned(), 10.0 * 120.0 / 72.0))
+        );
+        assert_eq!(
+            font_in(content, 96.0, 1.5),
+            Some(("ZedMono NF".to_owned(), 10.0 * 96.0 / 72.0 * 1.5))
         );
 
         let pixels = "[General]\nfont=Noto Sans,10,15,-1,5,50,0,0,0,0,0\n";
-        assert_eq!(font_in(pixels), Some(("Noto Sans".to_owned(), 15.0)));
+        assert_eq!(
+            font_in(pixels, 96.0, 1.0),
+            Some(("Noto Sans".to_owned(), 15.0))
+        );
+        assert_eq!(
+            font_in(pixels, 96.0, 1.5),
+            Some(("Noto Sans".to_owned(), 22.5))
+        );
     }
 
     #[test]

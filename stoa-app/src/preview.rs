@@ -1,91 +1,286 @@
 //! Preview sidebar.
 //!
-//! The panel only renders listing metadata and asynchronously loaded preview
-//! data. Nothing here stats, decodes or reads a file on the foreground: the
-//! thumbnail cache and a bounded background read do the work, and a generation
-//! guard drops results for a selection that has already moved on. Every display
-//! string is formatted once when the selection changes, never in `render`.
+//! The panel renders a small tabbed inspector (General, Permissions, Details).
+//! Filesystem metadata is collected on the background executor and guarded by
+//! a selection generation, so the foreground and render paths only read cached
+//! display strings and never stat, format, or decode.
 
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gpui::prelude::FluentBuilder as _;
+use gpui::prelude::*;
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, ImageSource, InteractiveElement as _,
-    IntoElement, ObjectFit, ParentElement as _, Render, SharedString, Styled as _,
-    StyledImage as _, Window, div, img, px,
+    AnyElement, AnyWindowHandle, ClipboardItem, ClickEvent, Context, Entity, EventEmitter,
+    FontWeight, ImageSource, IntoElement, MouseButton, ObjectFit, Render, SharedString,
+    WeakEntity, Window, div, img, px,
 };
 use gpui_component::ActiveTheme as _;
-use gpui_component::IconName;
-use gpui_component::Sizable as _;
-use gpui_component::Size;
+use gpui_component::Disableable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::description_list::{DescriptionItem, DescriptionList};
-use gpui_component::empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle};
+use gpui_component::{Sizable as _, Size};
+use gpui_component::checkbox::Checkbox;
 use gpui_component::scroll::ScrollableElement as _;
-use stoa_core::api::{Entry, EntryKind};
+use gpui_component::tab::{Tab, TabBar};
+use stoa_core::api::Entry;
 
-use crate::display::{display_name_owned, display_path, format_modified, format_size, kind_label, mime_essence};
+use crate::app_picker::AppPicker;
+use crate::chrome::defer_with_window;
+use crate::dialogs::{open_alert_dialog, open_confirm_dialog, open_ownership_dialog};
+use crate::display::mime_essence;
+use crate::file_info::{self, FileInfo};
+use crate::permissions::{
+    self, ApplyError, ModeState, PermissionChange, PermissionChangeKind, mode_bits,
+};
 use crate::settings::PreviewMode;
-use crate::system_icons::{FILE_ICON, FILE_SYMLINK_ICON, FOLDER_ICON, icon_resource};
 use crate::thumbnail::{ThumbnailCache, ThumbnailInfo, ThumbnailKey, supports_mime};
 
 const TEXT_PREVIEW_LIMIT: u64 = 4096;
 
-/// Display strings derived from the selected entry once per selection change.
-struct Details {
-    name: SharedString,
-    kind: SharedString,
-    mime: SharedString,
-    size: Option<SharedString>,
-    modified: SharedString,
-    path: SharedString,
-    link_target: Option<SharedString>,
+#[derive(Clone, Debug)]
+pub enum PreviewEvent {
+    Open(PathBuf),
+    OpenWith(PathBuf),
+    Rename(PathBuf),
 }
 
-impl Details {
-    fn new(entry: &Entry) -> Self {
-        let kind = entry.visual_kind();
-        Self {
-            name: SharedString::from(display_name_owned(&entry.name)),
-            kind: SharedString::from(kind_label(kind)),
-            mime: SharedString::from(mime_essence(&entry.path)),
-            size: (kind != EntryKind::Directory)
-                .then(|| SharedString::from(format_size(entry.size))),
-            modified: SharedString::from(format_modified(entry.modified)),
-            path: SharedString::from(display_path(&entry.path)),
-            link_target: entry
-                .link_target
-                .map(|target| SharedString::from(kind_label(target))),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreviewTab {
+    General,
+    Permissions,
+    Details,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PermToggle {
+    OwnerRead,
+    OwnerWrite,
+    OwnerExec,
+    GroupRead,
+    GroupWrite,
+    GroupExec,
+    OtherRead,
+    OtherWrite,
+    OtherExec,
+    SetUid,
+    SetGid,
+    Sticky,
+    Recursive,
+}
+
+impl PermToggle {
+    fn apply(self, mode: &mut ModeState, checked: bool) {
+        match self {
+            Self::OwnerRead => mode.owner_read = checked,
+            Self::OwnerWrite => mode.owner_write = checked,
+            Self::OwnerExec => mode.owner_exec = checked,
+            Self::GroupRead => mode.group_read = checked,
+            Self::GroupWrite => mode.group_write = checked,
+            Self::GroupExec => mode.group_exec = checked,
+            Self::OtherRead => mode.other_read = checked,
+            Self::OtherWrite => mode.other_write = checked,
+            Self::OtherExec => mode.other_exec = checked,
+            Self::SetUid => mode.setuid = checked,
+            Self::SetGid => mode.setgid = checked,
+            Self::Sticky => mode.sticky = checked,
+            Self::Recursive => {}
         }
     }
+}
+
+/// Display strings derived from the selected entry once metadata arrives.
+struct PreviewInfo {
+    name: SharedString,
+    path: SharedString,
+    kind: SharedString,
+    mime: Option<SharedString>,
+    type_label: SharedString,
+    open_with: SharedString,
+    location: SharedString,
+    link_target: Option<SharedString>,
+    size: SharedString,
+    size_on_disk: SharedString,
+    created: SharedString,
+    modified: SharedString,
+    accessed: SharedString,
+    file_system: SharedString,
+    mounted_on: SharedString,
+    mounted_from: SharedString,
+    free_space: SharedString,
+    user_name: SharedString,
+    group_name: SharedString,
+    permissions: SharedString,
+    item_count: Option<SharedString>,
+    mode: Option<u32>,
+    uid: Option<u32>,
+    is_dir: bool,
+    is_symlink: bool,
+}
+
+fn dash(value: Option<String>) -> SharedString {
+    value
+        .filter(|text| !text.is_empty())
+        .map(SharedString::from)
+        .unwrap_or_else(|| SharedString::new_static("—"))
+}
+
+impl From<FileInfo> for PreviewInfo {
+    fn from(info: FileInfo) -> Self {
+        let kind = SharedString::from(info.kind.clone());
+        let type_label = if info.is_dir {
+            kind.clone()
+        } else if !info.mime.is_empty() {
+            SharedString::from(format!("{} ({})", info.kind, info.mime))
+        } else {
+            kind.clone()
+        };
+        let permissions = info
+            .mode
+            .map(|mode| {
+                SharedString::from(format!(
+                    "{:04o} ({})",
+                    mode & 0o7777,
+                    file_info::mode_string(mode)
+                ))
+            })
+            .unwrap_or_else(|| SharedString::new_static("—"));
+        Self {
+            name: SharedString::from(info.name),
+            path: SharedString::from(info.path),
+            kind,
+            mime: (!info.mime.is_empty()).then(|| SharedString::from(info.mime)),
+            type_label,
+            open_with: dash(info.open_with),
+            location: SharedString::from(info.location),
+            link_target: info.link_target.map(SharedString::from),
+            size: dash(info.size),
+            size_on_disk: dash(info.size_on_disk),
+            created: SharedString::from(info.created),
+            modified: SharedString::from(info.modified),
+            accessed: SharedString::from(info.accessed),
+            file_system: dash(info.file_system),
+            mounted_on: dash(info.mounted_on),
+            mounted_from: dash(info.mounted_from),
+            free_space: dash(info.free_space),
+            user_name: dash(info.user_name),
+            group_name: dash(info.group_name),
+            permissions,
+            item_count: info.item_count.map(SharedString::from),
+            mode: info.mode,
+            uid: info.uid,
+            is_dir: info.is_dir,
+            is_symlink: info.is_symlink,
+        }
+    }
+}
+
+fn change_description(change: &PermissionChange) -> String {
+    let mut text = match &change.kind {
+        PermissionChangeKind::Mode(mode) => format!(
+            "Permissions: {:o} ({})",
+            mode,
+            file_info::mode_string(*mode)
+        ),
+        PermissionChangeKind::Owner { uid, gid } => {
+            let uid = uid.map(|id| id.to_string()).unwrap_or_else(|| "unchanged".to_owned());
+            let gid = gid.map(|id| id.to_string()).unwrap_or_else(|| "unchanged".to_owned());
+            format!("Owner: user {uid}, group {gid}")
+        }
+    };
+    if change.recursive {
+        text.push_str("\nApplied to all subfolders and their contents.");
+    }
+    text
+}
+
+fn permission_checkbox(
+    id: &'static str,
+    label: &'static str,
+    checked: bool,
+    disabled: bool,
+    toggle: PermToggle,
+    this: WeakEntity<PreviewView>,
+) -> Checkbox {
+    Checkbox::new(id)
+        .label(label)
+        .checked(checked)
+        .disabled(disabled)
+        .on_click(move |checked, window, cx| {
+            if let Some(preview) = this.upgrade() {
+                preview.update(cx, |this, cx| {
+                    this.toggle_permission(toggle, *checked, window, cx)
+                });
+            }
+        })
+}
+
+/// Compact permission cell used under the Read / Write / Execute headers.
+fn permission_box(
+    id: &'static str,
+    name: &'static str,
+    checked: bool,
+    disabled: bool,
+    toggle: PermToggle,
+    this: WeakEntity<PreviewView>,
+) -> Checkbox {
+    Checkbox::new(id)
+        .accessibility_label(name)
+        .checked(checked)
+        .disabled(disabled)
+        .on_click(move |checked, window, cx| {
+            if let Some(preview) = this.upgrade() {
+                preview.update(cx, |this, cx| {
+                    this.toggle_permission(toggle, *checked, window, cx)
+                });
+            }
+        })
 }
 
 pub struct PreviewView {
     mode: PreviewMode,
     width_steps: f32,
     open: bool,
+    show_folder_thumbnails: bool,
+    window: AnyWindowHandle,
     entry: Option<Entry>,
-    details: Option<Details>,
+    tab: PreviewTab,
+    info: Option<PreviewInfo>,
+    advanced_open: bool,
+    recursive: bool,
+    applying: bool,
     thumb_key: Option<ThumbnailKey>,
     text: Option<SharedString>,
+    archive_entries: Option<Result<Vec<SharedString>, SharedString>>,
+    extracting: bool,
+    app_picker: Option<Entity<AppPicker>>,
     generation: u64,
     thumbnails: Entity<ThumbnailCache>,
 }
 
 impl PreviewView {
-    pub fn new(cx: &mut Context<Self>) -> Self {
-        let thumbnails = cx.new(|_| ThumbnailCache::new());
+    pub fn new(
+        thumbnails: Entity<ThumbnailCache>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         cx.subscribe(&thumbnails, |_, _, _, cx| cx.notify()).detach();
         Self {
             mode: PreviewMode::OnDemand,
             width_steps: crate::settings::SettingsSnapshot::default().preview_width,
             open: false,
+            show_folder_thumbnails: false,
+            window: window.window_handle(),
             entry: None,
-            details: None,
+            tab: PreviewTab::General,
+            info: None,
+            advanced_open: false,
+            recursive: false,
+            applying: false,
             thumb_key: None,
             text: None,
+            archive_entries: None,
+            extracting: false,
+            app_picker: None,
             generation: 0,
             thumbnails,
         }
@@ -108,9 +303,12 @@ impl PreviewView {
         &mut self,
         mode: PreviewMode,
         width_steps: f32,
+        show_folder_thumbnails: bool,
         cx: &mut Context<Self>,
     ) {
-        let changed = self.mode != mode || (self.width_steps - width_steps).abs() >= f32::EPSILON;
+        let changed = self.mode != mode
+            || (self.width_steps - width_steps).abs() >= f32::EPSILON
+            || self.show_folder_thumbnails != show_folder_thumbnails;
         if !changed {
             return;
         }
@@ -121,6 +319,10 @@ impl PreviewView {
         }
         self.mode = mode;
         self.width_steps = width_steps;
+        self.show_folder_thumbnails = show_folder_thumbnails;
+        if !show_folder_thumbnails && self.entry.as_ref().is_some_and(Entry::is_dir) {
+            self.thumb_key = None;
+        }
         cx.notify();
     }
 
@@ -137,11 +339,50 @@ impl PreviewView {
         }
     }
 
-    pub fn close(&mut self, cx: &mut Context<Self>) {
-        if self.mode == PreviewMode::OnDemand && self.open {
-            self.open = false;
-            cx.notify();
+    /// Ensures the inspector panel is visible (used by `Properties`).
+    pub fn show(&mut self, cx: &mut Context<Self>) -> Option<&'static str> {
+        match self.mode {
+            PreviewMode::OnDemand => {
+                if !self.open {
+                    self.open = true;
+                    cx.notify();
+                }
+                None
+            }
+            PreviewMode::Disabled => Some("Preview is disabled in settings"),
+            PreviewMode::Always => None,
         }
+    }
+
+    pub fn show_app_picker(
+        &mut self,
+        title: &'static str,
+        apps: Vec<crate::open_with::App>,
+        mime: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_pick: impl Fn(&crate::open_with::App, &mut gpui::App) + 'static,
+        on_close: impl Fn(&mut gpui::App) + 'static,
+    ) {
+        self.show(cx);
+        let weak = cx.entity().downgrade();
+        let picker = AppPicker::new(
+            title,
+            apps,
+            mime,
+            window,
+            cx,
+            move |app, _, cx| on_pick(app, cx),
+            move |_, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.app_picker = None;
+                    cx.notify();
+                });
+                on_close(cx);
+            },
+        );
+        self.app_picker = Some(picker);
+        cx.notify();
     }
 
     pub fn set_selection(&mut self, selected: &[Entry], cx: &mut Context<Self>) {
@@ -154,22 +395,118 @@ impl PreviewView {
         }
         self.generation = self.generation.wrapping_add(1);
         self.entry = single;
+        self.tab = PreviewTab::General;
+        self.info = None;
+        self.advanced_open = false;
+        self.recursive = false;
+        self.applying = false;
         self.thumb_key = None;
         self.text = None;
+        self.archive_entries = None;
+        self.extracting = false;
+        self.app_picker = None;
         let Some(entry) = self.entry.clone() else {
-            self.details = None;
             cx.notify();
             return;
         };
-        let details = Details::new(&entry);
-        let mime = details.mime.clone();
-        self.details = Some(details);
-        self.request_preview(&entry, mime, cx);
+        let mime = mime_essence(&entry.path);
+        self.spawn_load_info(&entry, cx);
+        if crate::archive::is_archive(&entry.path) {
+            self.spawn_load_archive(&entry, cx);
+        } else {
+            self.request_preview(&entry, SharedString::from(mime), cx);
+        }
         cx.notify();
     }
 
+    fn spawn_load_archive(&mut self, entry: &Entry, cx: &mut Context<Self>) {
+        let generation = self.generation;
+        let path = entry.path.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::archive::list_entries(&path) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                this.archive_entries = Some(match result {
+                    Ok(items) => Ok(items.into_iter().take(100).map(SharedString::from).collect()),
+                    Err(err) => Err(SharedString::from(err)),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn extract_archive(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.extracting {
+            return;
+        }
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "extracted".to_owned());
+        let destination = parent.join(stem);
+        let generation = self.generation;
+        let handle = self.window;
+        self.extracting = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::archive::extract_to(&path, &destination) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                this.extracting = false;
+                cx.notify();
+                if let Err(message) = result {
+                    let weak = cx.entity().downgrade();
+                    defer_with_window(cx, handle, weak, move |_, window, cx| {
+                        open_alert_dialog(
+                            window,
+                            cx,
+                            SharedString::new_static("Extract failed"),
+                            SharedString::from(message),
+                            |_, _| {},
+                        );
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn spawn_load_info(&mut self, entry: &Entry, cx: &mut Context<Self>) {
+        let generation = self.generation;
+        let entry = entry.clone();
+        cx.spawn(async move |this, cx| {
+            let info = cx
+                .background_executor()
+                .spawn(async move { file_info::collect(&entry) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                this.info = Some(PreviewInfo::from(info));
+                this.applying = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn request_preview(&mut self, entry: &Entry, mime: SharedString, cx: &mut Context<Self>) {
-        if supports_mime(&mime) {
+        if supports_mime(&mime) && (self.show_folder_thumbnails || !entry.is_dir()) {
             let key = ThumbnailKey::new(&entry.path);
             let info = ThumbnailInfo {
                 key: key.clone(),
@@ -203,16 +540,1012 @@ impl PreviewView {
         .detach();
     }
 
-    fn icon(entry: &Entry) -> AnyElement {
-        let icon = match entry.visual_kind() {
-            EntryKind::Directory => FOLDER_ICON,
-            EntryKind::Symlink => FILE_SYMLINK_ICON,
-            _ => FILE_ICON,
+    fn needs_elevation(&self) -> bool {
+        let euid = permissions::current_euid();
+        if euid == 0 {
+            return false;
+        }
+        match self.info.as_ref().and_then(|info| info.uid) {
+            Some(uid) => uid != euid,
+            None => true,
+        }
+    }
+
+    fn toggle_permission(
+        &mut self,
+        toggle: PermToggle,
+        checked: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.applying {
+            return;
+        }
+        if toggle == PermToggle::Recursive {
+            if self.recursive != checked {
+                self.recursive = checked;
+                cx.notify();
+            }
+            return;
+        }
+        let Some(entry) = self.entry.clone() else {
+            return;
         };
-        img(ImageSource::Resource(icon_resource(icon)))
-            .w(px(44.))
-            .h(px(44.))
+        if self.info.as_ref().is_some_and(|info| info.is_symlink) {
+            return;
+        }
+        let Some(old_mode) = self.info.as_ref().and_then(|info| info.mode) else {
+            return;
+        };
+        let mut state = mode_bits(old_mode);
+        toggle.apply(&mut state, checked);
+        let new_mode = state.to_mode();
+        if new_mode == old_mode {
+            return;
+        }
+        let recursive = self.recursive && entry.is_dir();
+        let change = PermissionChange::mode(entry.path, new_mode, recursive);
+        if self.needs_elevation() {
+            self.prompt_elevation(change, window, cx);
+            return;
+        }
+        // Optimistic UI; revert if the local syscall is denied or fails.
+        if let Some(info) = self.info.as_mut() {
+            info.mode = Some(new_mode);
+        }
+        self.applying = true;
+        cx.notify();
+        let generation = self.generation;
+        let handle = self.window;
+        let change_for_task = change.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { permissions::apply_local(&change_for_task) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                this.applying = false;
+                match result {
+                    Ok(()) => cx.notify(),
+                    Err(ApplyError::PermissionDenied) => {
+                        if let Some(info) = this.info.as_mut() {
+                            info.mode = Some(old_mode);
+                        }
+                        cx.notify();
+                        let weak = cx.entity().downgrade();
+                        defer_with_window(cx, handle, weak, move |this, window, cx| {
+                            this.prompt_elevation(change, window, cx)
+                        });
+                    }
+                    Err(ApplyError::Failed(message)) => {
+                        if let Some(info) = this.info.as_mut() {
+                            info.mode = Some(old_mode);
+                        }
+                        cx.notify();
+                        let weak = cx.entity().downgrade();
+                        defer_with_window(cx, handle, weak, move |_this, window, cx| {
+                            open_alert_dialog(
+                                window,
+                                cx,
+                                SharedString::new_static("Permission change failed"),
+                                SharedString::from(message),
+                                |_, _| {},
+                            );
+                        });
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn open_ownership(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.applying {
+            return;
+        }
+        let Some(info) = self.info.as_ref() else {
+            return;
+        };
+        if info.is_symlink {
+            return;
+        }
+        let user = info.user_name.clone();
+        let group = info.group_name.clone();
+        let this = cx.entity().downgrade();
+        open_ownership_dialog(
+            window,
+            cx,
+            user,
+            group,
+            move |user, group, _window, app| {
+                let this = this.clone();
+                app.defer(move |app| {
+                    let _ = this.update(app, |this, cx| {
+                        this.begin_ownership(user.clone(), group.clone(), cx)
+                    });
+                });
+            },
+            |_, _| {},
+        );
+    }
+
+    fn begin_ownership(
+        &mut self,
+        user: SharedString,
+        group: SharedString,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.entry.clone() else {
+            return;
+        };
+        let handle = self.window;
+        if user.trim().is_empty() || group.trim().is_empty() {
+            let this = cx.entity().downgrade();
+            defer_with_window(cx, handle, this, |_this, window, cx| {
+                open_alert_dialog(
+                    window,
+                    cx,
+                    SharedString::new_static("Change ownership"),
+                    SharedString::new_static("Enter both a user and a group."),
+                    |_, _| {},
+                );
+            });
+            return;
+        }
+        let generation = self.generation;
+        let user_text = user.to_string();
+        let group_text = group.to_string();
+        self.applying = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let (uid, gid) = cx
+                .background_executor()
+                .spawn(async move {
+                    (
+                        permissions::resolve_user(&user_text),
+                        permissions::resolve_group(&group_text),
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                this.applying = false;
+                match (uid, gid) {
+                    (Some(uid), Some(gid)) => {
+                        let recursive = this.recursive && entry.is_dir();
+                        let change = PermissionChange::owner(entry.path.clone(), Some(uid), Some(gid), recursive);
+                        let weak = cx.entity().downgrade();
+                        defer_with_window(cx, handle, weak, move |this, window, cx| {
+                            this.prompt_elevation(change, window, cx)
+                        });
+                    }
+                    _ => {
+                        cx.notify();
+                        let weak = cx.entity().downgrade();
+                        defer_with_window(cx, handle, weak, |_this, window, cx| {
+                            open_alert_dialog(
+                                window,
+                                cx,
+                                SharedString::new_static("Change ownership"),
+                                SharedString::new_static("Unknown user or group."),
+                                |_, _| {},
+                            );
+                        });
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// First of two assurance dialogs for an administratively privileged change.
+    fn prompt_elevation(
+        &mut self,
+        change: PermissionChange,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let handle = self.window;
+        let this = cx.entity().downgrade();
+        let change_for_second = change.clone();
+        let message = SharedString::from(format!(
+            "{}\nChanging these permissions requires administrator privileges.",
+            change_description(&change)
+        ));
+        open_confirm_dialog(
+            window,
+            cx,
+            SharedString::new_static("Administrator privileges required"),
+            message,
+            SharedString::new_static("Continue"),
+            move |_, app| {
+                let this = this.clone();
+                let change = change_for_second.clone();
+                app.defer(move |app| {
+                    let _ = handle.update(app, |_, window, app| {
+                        let _ = this.update(app, |this, cx| {
+                            this.confirm_elevation(change, window, cx)
+                        });
+                    });
+                });
+            },
+            |_, _| {},
+        );
+    }
+
+    fn confirm_elevation(
+        &mut self,
+        change: PermissionChange,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let this = cx.entity().downgrade();
+        let change_for_apply = change.clone();
+        let message = SharedString::from(format!(
+            "{}\nStoa will ask the system for administrator authentication and apply the change as root.",
+            change_description(&change)
+        ));
+        open_confirm_dialog(
+            window,
+            cx,
+            SharedString::new_static("Confirm administrator action"),
+            message,
+            SharedString::new_static("Authenticate"),
+            move |_, app| {
+                let this = this.clone();
+                let change = change_for_apply.clone();
+                app.defer(move |app| {
+                    let _ = this.update(app, |this, cx| this.run_elevated(change.clone(), cx));
+                });
+            },
+            |_, _| {},
+        );
+    }
+
+    fn run_elevated(&mut self, change: PermissionChange, cx: &mut Context<Self>) {
+        let Some(entry) = self.entry.clone() else {
+            return;
+        };
+        let generation = self.generation;
+        let handle = self.window;
+        self.applying = true;
+        cx.notify();
+        let change_for_task = change.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::elevated::apply_permissions(&change_for_task) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        match change.kind {
+                            PermissionChangeKind::Mode(mode) => {
+                                if let Some(info) = this.info.as_mut() {
+                                    info.mode = Some(mode);
+                                }
+                                this.applying = false;
+                                cx.notify();
+                            }
+                            PermissionChangeKind::Owner { .. } => {
+                                this.spawn_load_info(&entry, cx);
+                                cx.notify();
+                            }
+                        }
+                    }
+                    Err(message) => {
+                        this.applying = false;
+                        cx.notify();
+                        let weak = cx.entity().downgrade();
+                        defer_with_window(cx, handle, weak, move |_this, window, cx| {
+                            open_alert_dialog(
+                                window,
+                                cx,
+                                SharedString::new_static("Permission change failed"),
+                                SharedString::from(message),
+                                |_, _| {},
+                            );
+                        });
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn render_tabs(
+        &self,
+        tokens: &gpui_component::SemanticThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let selected = match self.tab {
+            PreviewTab::General => 0,
+            PreviewTab::Permissions => 1,
+            PreviewTab::Details => 2,
+        };
+        let weak = cx.entity().downgrade();
+        TabBar::new("preview-tabs")
+            .underline()
+            .w_full()
+            .px(tokens.spacing.lg)
+            .selected_index(selected)
+            .on_click(move |index, _, cx| {
+                let next = match index {
+                    0 => PreviewTab::General,
+                    1 => PreviewTab::Permissions,
+                    _ => PreviewTab::Details,
+                };
+                if let Some(view) = weak.upgrade() {
+                    view.update(cx, |this, cx| {
+                        if this.tab != next {
+                            this.tab = next;
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .child(Tab::new().label("General").flex_1())
+            .child(Tab::new().label("Permissions").flex_1())
+            .child(Tab::new().label("Details").flex_1())
             .into_any_element()
+    }
+
+    fn tab_scroll(
+        id: &'static str,
+        tokens: &gpui_component::SemanticThemeTokens,
+    ) -> gpui_component::scroll::Scrollable<gpui::Stateful<gpui::Div>> {
+        let spacing = &tokens.spacing;
+        div()
+            .id(id)
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .p(spacing.lg)
+            .flex()
+            .flex_col()
+            .gap(spacing.md)
+    }
+
+    fn section_group(tokens: &gpui_component::SemanticThemeTokens) -> gpui::Div {
+        div().flex().flex_col().gap(tokens.spacing.xs)
+    }
+
+    fn section_title(
+        label: &'static str,
+        tokens: &gpui_component::SemanticThemeTokens,
+    ) -> AnyElement {
+        div()
+            .pb(tokens.spacing.xxs)
+            .text_size(tokens.typography.sm.size)
+            .line_height(tokens.typography.sm.line_height)
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(tokens.colors.muted_foreground)
+            .child(label)
+            .into_any_element()
+    }
+
+    fn loading_label(tokens: &gpui_component::SemanticThemeTokens) -> AnyElement {
+        div()
+            .text_size(tokens.typography.md.size)
+            .line_height(tokens.typography.md.line_height)
+            .text_color(tokens.colors.muted_foreground)
+            .child("Loading…")
+            .into_any_element()
+    }
+
+    fn row(
+        label: &'static str,
+        value: SharedString,
+        tokens: &gpui_component::SemanticThemeTokens,
+    ) -> AnyElement {
+        div()
+            .flex()
+            .items_start()
+            .justify_between()
+            .gap(tokens.spacing.md)
+            .min_w_0()
+            .w_full()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(tokens.typography.md.size)
+                    .line_height(tokens.typography.md.line_height)
+                    .text_color(tokens.colors.muted_foreground)
+                    .child(label),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .text_size(tokens.typography.md.size)
+                    .line_height(tokens.typography.md.line_height)
+                    .text_color(tokens.colors.foreground)
+                    .text_right()
+                    .whitespace_normal()
+                    .child(value),
+            )
+            .into_any_element()
+    }
+
+    fn divider(tokens: &gpui_component::SemanticThemeTokens) -> AnyElement {
+        div()
+            .w_full()
+            .h(tokens.spacing.hairline)
+            .flex_shrink_0()
+            .bg(tokens.colors.border.opacity(0.65))
+            .into_any_element()
+    }
+
+    fn preview_body(
+        &self,
+        tokens: &gpui_component::SemanticThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let spacing = &tokens.spacing;
+        let thumbnail = self
+            .thumb_key
+            .as_ref()
+            .and_then(|key| self.thumbnails.read(cx).resource(key));
+        if let Some(source) = thumbnail {
+            return Some(
+                div()
+                    .w_full()
+                    .h(px(190.))
+                    .min_h_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .overflow_hidden()
+                    .child(
+                        img(ImageSource::Resource(source))
+                            .size_full()
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if let Some(text) = self.text.clone() {
+            return Some(
+                div()
+                    .id("preview-text")
+                    .w_full()
+                    .h(px(190.))
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .p(spacing.sm)
+                    .text_size(tokens.typography.mono_md.size)
+                    .line_height(tokens.typography.mono_md.line_height)
+                    .font_family(tokens.typography.mono.clone())
+                    .text_color(tokens.colors.foreground)
+                    .whitespace_normal()
+                    .child(text)
+                    .into_any_element(),
+            );
+        }
+        None
+    }
+
+    fn render_actions(
+        &self,
+        entry: &Entry,
+        tokens: &gpui_component::SemanticThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let spacing = &tokens.spacing;
+        let path = entry.path.clone();
+        let open_label: SharedString = if entry.is_dir() {
+            SharedString::new_static("Open folder")
+        } else {
+            SharedString::new_static("Open")
+        };
+        let open_path = path.clone();
+        let open_with_path = path.clone();
+        let rename_path = path.clone();
+        let copy_text = path.to_string_lossy().into_owned();
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(spacing.xs)
+            .child(
+                Button::new("preview-action-open")
+                    .label(open_label)
+                    .ghost()
+                    .with_size(Size::Small)
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        cx.emit(PreviewEvent::Open(open_path.clone()));
+                    })),
+            )
+            .child(
+                Button::new("preview-action-open-with")
+                    .label("Open with…")
+                    .ghost()
+                    .with_size(Size::Small)
+                    .disabled(entry.is_dir())
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        cx.emit(PreviewEvent::OpenWith(open_with_path.clone()));
+                    })),
+            )
+            .child(
+                Button::new("preview-action-rename")
+                    .label("Rename")
+                    .ghost()
+                    .with_size(Size::Small)
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        cx.emit(PreviewEvent::Rename(rename_path.clone()));
+                    })),
+            )
+            .child(
+                Button::new("preview-action-copy-path")
+                    .label("Copy path")
+                    .ghost()
+                    .with_size(Size::Small)
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn render_archive_section(
+        &self,
+        entry: &Entry,
+        tokens: &gpui_component::SemanticThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let spacing = &tokens.spacing;
+        let path = entry.path.clone();
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(spacing.sm)
+            .child(Self::section_title("Archive", tokens))
+            .child(
+                Button::new("preview-extract-archive")
+                    .label(if self.extracting {
+                        "Extracting…"
+                    } else {
+                        "Extract here"
+                    })
+                    .ghost()
+                    .with_size(Size::Small)
+                    .disabled(self.extracting)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.extract_archive(path.clone(), cx);
+                    })),
+            );
+        let body: AnyElement = match &self.archive_entries {
+            None => Self::loading_label(tokens),
+            Some(Err(err)) => div()
+                .text_size(tokens.typography.sm.size)
+                .text_color(tokens.colors.destructive)
+                .child(err.clone())
+                .into_any_element(),
+            Some(Ok(items)) if items.is_empty() => div()
+                .text_size(tokens.typography.sm.size)
+                .text_color(tokens.colors.muted_foreground)
+                .child("Empty archive")
+                .into_any_element(),
+            Some(Ok(items)) => div()
+                .id("preview-archive-entries")
+                .w_full()
+                .max_h(px(180.))
+                .overflow_y_scrollbar()
+                .flex()
+                .flex_col()
+                .gap(spacing.xxs)
+                .children(items.iter().map(|name| {
+                    div()
+                        .truncate()
+                        .text_size(tokens.typography.mono_md.size)
+                        .line_height(tokens.typography.mono_md.line_height)
+                        .font_family(tokens.typography.mono.clone())
+                        .text_color(tokens.colors.foreground)
+                        .child(name.clone())
+                }))
+                .into_any_element(),
+        };
+        Self::section_group(tokens)
+            .child(header)
+            .child(body)
+            .child(Self::divider(tokens))
+            .into_any_element()
+    }
+
+    fn render_general(
+        &self,
+        tokens: &gpui_component::SemanticThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut column = Self::tab_scroll("preview-general", tokens);
+        if let Some(body) = self.preview_body(tokens, cx) {
+            column = column.child(body);
+        }
+        if let Some(entry) = self.entry.as_ref() {
+            column = column.child(self.render_actions(entry, tokens, cx));
+            if crate::archive::is_archive(&entry.path) {
+                column = column.child(self.render_archive_section(entry, tokens, cx));
+            }
+        }
+        if let Some(info) = self.info.as_ref() {
+            column = column
+                .child(
+                    Self::section_group(tokens)
+                        .child(Self::row("Name", info.name.clone(), tokens))
+                        .child(Self::row("Type", info.type_label.clone(), tokens))
+                        .child(Self::row("Open with", info.open_with.clone(), tokens))
+                        .child(Self::row("Location", info.location.clone(), tokens))
+                        .when_some(info.link_target.clone(), |this, target| {
+                            this.child(Self::row("Link to", target, tokens))
+                        }),
+                )
+                .child(Self::divider(tokens))
+                .child(
+                    Self::section_group(tokens)
+                        .child(Self::row("Size", info.size.clone(), tokens))
+                        .child(Self::row("Size on disk", info.size_on_disk.clone(), tokens))
+                        .child(Self::row("Created", info.created.clone(), tokens))
+                        .child(Self::row("Modified", info.modified.clone(), tokens))
+                        .child(Self::row("Accessed", info.accessed.clone(), tokens)),
+                )
+                .child(Self::divider(tokens))
+                .child(
+                    Self::section_group(tokens)
+                        .child(Self::row("File system", info.file_system.clone(), tokens))
+                        .child(Self::row("Mounted on", info.mounted_on.clone(), tokens))
+                        .child(Self::row("Mounted from", info.mounted_from.clone(), tokens))
+                        .child(Self::row("Free space", info.free_space.clone(), tokens)),
+                );
+        } else {
+            column = column.child(Self::loading_label(tokens));
+        }
+        column.into_any_element()
+    }
+
+    fn render_permissions(
+        &self,
+        tokens: &gpui_component::SemanticThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let spacing = &tokens.spacing;
+        let mut column = Self::tab_scroll("preview-permissions", tokens);
+        let Some(info) = self.info.as_ref() else {
+            return column.child(Self::loading_label(tokens)).into_any_element();
+        };
+        let mode = info.mode.map(mode_bits).unwrap_or_default();
+        let has_mode = info.mode.is_some();
+        let editable = !info.is_symlink;
+        let disabled = self.applying || !has_mode || !editable;
+        let weak = cx.entity().downgrade();
+
+        let header = |label: &'static str| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_center()
+                .text_size(tokens.typography.sm.size)
+                .line_height(tokens.typography.sm.line_height)
+                .text_color(tokens.colors.muted_foreground)
+                .child(label)
+        };
+        let access_row = |label: &'static str,
+                          read_id: &'static str,
+                          write_id: &'static str,
+                          exec_id: &'static str,
+                          read_name: &'static str,
+                          write_name: &'static str,
+                          exec_name: &'static str,
+                          read: bool,
+                          write: bool,
+                          exec: bool,
+                          read_toggle: PermToggle,
+                          write_toggle: PermToggle,
+                          exec_toggle: PermToggle,
+                          weak: WeakEntity<PreviewView>| {
+            div()
+                .flex()
+                .items_center()
+                .gap(spacing.sm)
+                .min_w_0()
+                .child(
+                    div()
+                        .w(px(72.))
+                        .flex_shrink_0()
+                        .text_size(tokens.typography.md.size)
+                        .line_height(tokens.typography.md.line_height)
+                        .text_color(tokens.colors.foreground)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .justify_center()
+                        .child(permission_box(
+                            read_id,
+                            read_name,
+                            read,
+                            disabled,
+                            read_toggle,
+                            weak.clone(),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .justify_center()
+                        .child(permission_box(
+                            write_id,
+                            write_name,
+                            write,
+                            disabled,
+                            write_toggle,
+                            weak.clone(),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .justify_center()
+                        .child(permission_box(
+                            exec_id,
+                            exec_name,
+                            exec,
+                            disabled,
+                            exec_toggle,
+                            weak,
+                        )),
+                )
+                .into_any_element()
+        };
+
+        column = column
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(spacing.sm)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(spacing.sm)
+                            .child(div().w(px(72.)).flex_shrink_0())
+                            .child(header("Read"))
+                            .child(header("Write"))
+                            .child(header("Execute")),
+                    )
+                    .child(access_row(
+                        "Owner",
+                        "perm-owner-read",
+                        "perm-owner-write",
+                        "perm-owner-exec",
+                        "Owner read",
+                        "Owner write",
+                        "Owner execute",
+                        mode.owner_read,
+                        mode.owner_write,
+                        mode.owner_exec,
+                        PermToggle::OwnerRead,
+                        PermToggle::OwnerWrite,
+                        PermToggle::OwnerExec,
+                        weak.clone(),
+                    ))
+                    .child(access_row(
+                        "Group",
+                        "perm-group-read",
+                        "perm-group-write",
+                        "perm-group-exec",
+                        "Group read",
+                        "Group write",
+                        "Group execute",
+                        mode.group_read,
+                        mode.group_write,
+                        mode.group_exec,
+                        PermToggle::GroupRead,
+                        PermToggle::GroupWrite,
+                        PermToggle::GroupExec,
+                        weak.clone(),
+                    ))
+                    .child(access_row(
+                        "Others",
+                        "perm-other-read",
+                        "perm-other-write",
+                        "perm-other-exec",
+                        "Others read",
+                        "Others write",
+                        "Others execute",
+                        mode.other_read,
+                        mode.other_write,
+                        mode.other_exec,
+                        PermToggle::OtherRead,
+                        PermToggle::OtherWrite,
+                        PermToggle::OtherExec,
+                        weak.clone(),
+                    )),
+            )
+            .when(info.is_dir, |column| {
+                column.child(Self::divider(tokens)).child(
+                    Self::section_group(tokens)
+                        .child(permission_checkbox(
+                            "perm-delete-rename",
+                            "Delete or rename",
+                            mode.sticky,
+                            disabled,
+                            PermToggle::Sticky,
+                            weak.clone(),
+                        ))
+                        .child(
+                            div()
+                                .text_size(tokens.typography.sm.size)
+                                .line_height(tokens.typography.sm.line_height)
+                                .text_color(tokens.colors.muted_foreground)
+                                .whitespace_normal()
+                                .child("Only the owner can delete or rename items in this folder."),
+                        ),
+                )
+            })
+            .child(Self::divider(tokens))
+            .child(
+                Self::section_group(tokens)
+                    .child(
+                        div()
+                            .id("perm-advanced-toggle")
+                            .flex()
+                            .items_center()
+                            .gap(spacing.xs)
+                            .cursor_pointer()
+                            .text_size(tokens.typography.sm.size)
+                            .line_height(tokens.typography.sm.line_height)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(tokens.colors.muted_foreground)
+                            .hover(|style| style.text_color(tokens.colors.foreground))
+                            .child(if self.advanced_open {
+                                "Advanced Permissions ▾"
+                            } else {
+                                "Advanced Permissions ▸"
+                            })
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.advanced_open = !this.advanced_open;
+                                cx.notify();
+                            })),
+                    )
+                    .when(self.advanced_open, |group| {
+                        group
+                            .child(permission_checkbox(
+                                "perm-setuid",
+                                "Set owner ID (setuid)",
+                                mode.setuid,
+                                disabled,
+                                PermToggle::SetUid,
+                                weak.clone(),
+                            ))
+                            .child(permission_checkbox(
+                                "perm-setgid",
+                                "Set group ID (setgid)",
+                                mode.setgid,
+                                disabled,
+                                PermToggle::SetGid,
+                                weak.clone(),
+                            ))
+                    }),
+            )
+            .child(Self::divider(tokens))
+            .child(
+                Self::section_group(tokens)
+                    .child(Self::section_title("Ownership", tokens))
+                    .child(Self::row("User", info.user_name.clone(), tokens))
+                    .child(Self::row("Group", info.group_name.clone(), tokens))
+                    .child(
+                        div().pt(spacing.xs).child(
+                            Button::new("preview-change-ownership")
+                                .label("Change ownership…")
+                                .ghost()
+                                .with_size(Size::Small)
+                                .disabled(self.applying || !editable)
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.open_ownership(window, cx);
+                                })),
+                        ),
+                    )
+                    .child(
+                        div().pt(spacing.xs).child(
+                            Checkbox::new("perm-recursive")
+                                .label("Apply changes to all subfolders and their contents")
+                                .checked(self.recursive)
+                                .disabled(self.applying || !info.is_dir || !editable)
+                                .on_click({
+                                    let weak = weak.clone();
+                                    move |checked, window, cx| {
+                                        if let Some(preview) = weak.upgrade() {
+                                            preview.update(cx, |this, cx| {
+                                                this.toggle_permission(
+                                                    PermToggle::Recursive,
+                                                    *checked,
+                                                    window,
+                                                    cx,
+                                                )
+                                            });
+                                        }
+                                    }
+                                }),
+                        ),
+                    ),
+            );
+        if self.applying {
+            column = column.child(
+                div()
+                    .text_size(tokens.typography.sm.size)
+                    .line_height(tokens.typography.sm.line_height)
+                    .text_color(tokens.colors.muted_foreground)
+                    .child("Applying…"),
+            );
+        }
+        column.into_any_element()
+    }
+
+    fn render_details(
+        &self,
+        tokens: &gpui_component::SemanticThemeTokens,
+    ) -> AnyElement {
+        let mut column = Self::tab_scroll("preview-details", tokens);
+        if let Some(info) = self.info.as_ref() {
+            column = column
+                .child(
+                    Self::section_group(tokens)
+                        .child(Self::row("Name", info.name.clone(), tokens))
+                        .child(Self::row("Type", info.kind.clone(), tokens))
+                        .when_some(info.mime.clone(), |this, mime| {
+                            this.child(Self::row("MIME type", mime, tokens))
+                        })
+                        .when_some(info.link_target.clone(), |this, target| {
+                            this.child(Self::row("Link to", target, tokens))
+                        })
+                        .when_some(info.item_count.clone(), |this, count| {
+                            this.child(Self::row("Contents", count, tokens))
+                        }),
+                )
+                .child(Self::divider(tokens))
+                .child(
+                    Self::section_group(tokens)
+                        .child(Self::row("Location", info.location.clone(), tokens))
+                        .child(Self::row("Full path", info.path.clone(), tokens))
+                        .child(Self::row("Size", info.size.clone(), tokens))
+                        .child(Self::row("Size on disk", info.size_on_disk.clone(), tokens)),
+                )
+                .child(Self::divider(tokens))
+                .child(
+                    Self::section_group(tokens)
+                        .child(Self::row("Permissions", info.permissions.clone(), tokens))
+                        .child(Self::row("Owner", info.user_name.clone(), tokens))
+                        .child(Self::row("Group", info.group_name.clone(), tokens)),
+                )
+                .child(Self::divider(tokens))
+                .child(
+                    Self::section_group(tokens)
+                        .child(Self::row("Created", info.created.clone(), tokens))
+                        .child(Self::row("Modified", info.modified.clone(), tokens))
+                        .child(Self::row("Accessed", info.accessed.clone(), tokens)),
+                );
+        } else {
+            column = column.child(Self::loading_label(tokens));
+        }
+        column.into_any_element()
     }
 }
 
@@ -255,183 +1588,111 @@ fn read_text_preview(path: &Path) -> Option<SharedString> {
     ))
 }
 
+impl EventEmitter<PreviewEvent> for PreviewView {}
+
 impl Render for PreviewView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = cx.theme().semantic_tokens();
-        let metadata_max_height = (window.viewport_size().height * 0.4).max(px(140.));
-        let spacing = &tokens.spacing;
-        let Some(entry) = self.entry.as_ref() else {
+        let tokens = crate::theme::semantic_tokens(cx);
+        let spring_policy = cx.theme().motion_tokens().spring_move;
+        let reduced = cx.theme().motion_tokens().duration_normal.is_zero();
+        if let Some(picker) = self.app_picker.clone() {
+            let content = if reduced {
+                div().size_full().min_h_0().flex().flex_col().child(picker)
+            } else {
+                let offset = gpui_base::spring(
+                    "preview-picker-slide",
+                    0.0_f32,
+                    spring_policy,
+                    window,
+                    cx,
+                );
+                let opacity = gpui_base::spring(
+                    "preview-picker-fade",
+                    1.0_f32,
+                    spring_policy,
+                    window,
+                    cx,
+                )
+                .clamp(0.0, 1.0);
+                div()
+                    .size_full()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .opacity(opacity)
+                    .relative()
+                    .left(px(offset))
+                    .child(picker)
+            };
+            return div()
+                .id("preview-panel")
+                .size_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .border_l(tokens.spacing.hairline)
+                .border_color(tokens.colors.border)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(content)
+                .into_any_element();
+        }
+        let Some(_entry) = self.entry.as_ref().map(Clone::clone) else {
             return div()
                 .size_full()
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .p(spacing.md)
                 .border_l(tokens.spacing.hairline)
                 .border_color(tokens.colors.border)
-                .bg(tokens.colors.background)
-                .child(
-                    Empty::new().header(
-                        EmptyHeader::new()
-                            .title(EmptyTitle::new().child("Nothing selected"))
-                            .description(
-                                EmptyDescription::new()
-                                    .child("Select a file to see its preview."),
-                            ),
-                    ),
-                )
+                .child(crate::chrome::placeholder(
+                    &tokens,
+                    gpui_kit_assets::IconName::ListTodo,
+                    "Nothing selected",
+                    "Select a file to see its preview.",
+                ))
                 .into_any_element();
         };
-
-        let thumbnail = self
-            .thumb_key
-            .as_ref()
-            .and_then(|key| self.thumbnails.read(cx).resource(key));
-        let body: AnyElement = if let Some(source) = thumbnail {
-            div()
-                .size_full()
-                .min_h_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .overflow_hidden()
-                .rounded(tokens.radius.md)
-                .bg(tokens.colors.muted)
-                .child(
-                    img(ImageSource::Resource(source))
-                        .size_full()
-                        .object_fit(ObjectFit::Contain),
-                )
-                .into_any_element()
-        } else if let Some(text) = self.text.clone() {
-            div()
-                .id("preview-text")
-                .size_full()
-                .min_h_0()
-                .overflow_y_scrollbar()
-                .rounded(tokens.radius.md)
-                .bg(tokens.colors.muted)
-                .p(spacing.sm)
-                .text_size(tokens.typography.xs.size)
-                .text_color(tokens.colors.foreground)
-                .whitespace_normal()
-                .child(text)
-                .into_any_element()
+        let tabs = self.render_tabs(&tokens, cx);
+        let content = match self.tab {
+            PreviewTab::General => self.render_general(&tokens, cx),
+            PreviewTab::Permissions => self.render_permissions(&tokens, cx),
+            PreviewTab::Details => self.render_details(&tokens),
+        };
+        let body = if reduced {
+            div().flex_1().min_h_0().flex().flex_col().child(content)
         } else {
+            let tab_key = match self.tab {
+                PreviewTab::General => "preview-tab-general",
+                PreviewTab::Permissions => "preview-tab-permissions",
+                PreviewTab::Details => "preview-tab-details",
+            };
+            let fade = gpui_base::spring(
+                (tab_key, "fade"),
+                1.0_f32,
+                spring_policy,
+                window,
+                cx,
+            )
+            .clamp(0.0, 1.0);
             div()
-                .size_full()
+                .flex_1()
                 .min_h_0()
                 .flex()
                 .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(spacing.sm)
-                .rounded(tokens.radius.md)
-                .bg(tokens.colors.muted)
-                .child(Self::icon(entry))
-                .child(
-                    div()
-                        .text_size(tokens.typography.xs.size)
-                        .text_color(tokens.colors.muted_foreground)
-                        .child("No preview available"),
-                )
-                .into_any_element()
+                .opacity(fade)
+                .child(content)
         };
-
-        let mut items = Vec::with_capacity(7);
-        if let Some(details) = self.details.as_ref() {
-            items.push(DescriptionItem::new("Kind").value(details.kind.clone()));
-            items.push(DescriptionItem::new("MIME").value(details.mime.clone()));
-            if let Some(size) = details.size.as_ref() {
-                items.push(DescriptionItem::new("Size").value(size.clone()));
-            }
-            items.push(DescriptionItem::new("Modified").value(details.modified.clone()));
-            if let Some(target) = details.link_target.as_ref() {
-                items.push(DescriptionItem::new("Link target").value(target.clone()));
-            }
-            items.push(
-                DescriptionItem::new("Path").value(
-                    div()
-                        .min_w_0()
-                        .whitespace_normal()
-                        .child(details.path.clone())
-                        .into_any_element(),
-                ),
-            );
-        }
-
-        let close = Button::new("preview-close")
-            .icon(IconName::Close)
-            .ghost()
-            .with_size(Size::Small)
-            .tooltip("Close preview")
-            .on_click(cx.listener(|this, _, _, cx| this.close(cx)));
-
-        let header = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(spacing.sm)
-            .min_w_0()
-            .px(spacing.md)
-            .pt(spacing.md)
-            .pb(spacing.sm)
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .truncate()
-                    .text_size(tokens.typography.md.size)
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .child(
-                        self.details
-                            .as_ref()
-                            .map(|details| details.name.clone())
-                            .unwrap_or_default(),
-                    ),
-            )
-            .when(self.mode == PreviewMode::OnDemand, |header| {
-                header.child(close)
-            });
-
         div()
+            .id("preview-panel")
             .size_full()
             .min_w_0()
             .flex()
             .flex_col()
             .border_l(tokens.spacing.hairline)
             .border_color(tokens.colors.border)
-            .bg(tokens.colors.background)
-            .child(header)
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .px(spacing.md)
-                    .py(spacing.sm)
-                    .child(body),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .min_h_0()
-                    .min_w_0()
-                    .max_h(metadata_max_height)
-                    .overflow_y_scrollbar()
-                    .px(spacing.md)
-                    .pb(spacing.md)
-                    .pt(spacing.xs)
-                    .border_t(tokens.spacing.hairline)
-                    .border_color(tokens.colors.border)
-                    .child(
-                        DescriptionList::horizontal()
-                            .columns(1)
-                            .bordered(false)
-                            .label_width(px(72.))
-                            .with_size(Size::Small)
-                            .children(items),
-                    ),
-            )
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(tabs)
+            .child(body)
             .into_any_element()
     }
 }

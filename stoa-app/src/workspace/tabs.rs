@@ -5,16 +5,23 @@ use gpui::{ClickEvent, IntoElement, div, px};
 impl Workspace {
     pub(super) fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let path = self.current_dir(cx);
-        let current = self.nav.read(cx).history_state();
-        self.tabs.set_active_history(current);
+        self.open_path_in_new_tab(path, window, cx);
+    }
+
+    pub(super) fn open_path_in_new_tab(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.snapshot_pane_histories(cx);
         self.tabs.open_path(path);
         self.activate_active_tab(cx);
         self.focus_list(window, cx);
     }
 
     pub(super) fn close_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let current = self.nav.read(cx).history_state();
-        self.tabs.set_active_history(current);
+        self.snapshot_pane_histories(cx);
         if !self.tabs.close_active() {
             return;
         }
@@ -27,8 +34,7 @@ impl Workspace {
             self.focus_list(window, cx);
             return;
         }
-        let current = self.nav.read(cx).history_state();
-        self.tabs.set_active_history(current);
+        self.snapshot_pane_histories(cx);
         if !self.tabs.select(index) {
             return;
         }
@@ -50,8 +56,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let current = self.nav.read(cx).history_state();
-        self.tabs.set_active_history(current);
+        self.snapshot_pane_histories(cx);
         if !cycle(&mut self.tabs) {
             return;
         }
@@ -59,25 +64,47 @@ impl Workspace {
         self.focus_list(window, cx);
     }
 
+    /// Restores both histories and both lists from the newly active tab.
     pub(super) fn activate_active_tab(&mut self, cx: &mut Context<Self>) {
-        let history = self.tabs.active_history().clone();
-        let path = history.current.clone();
-        self.nav
-            .update(cx, |nav, cx| nav.restore_history(history, cx));
-        self.navigate_to(path, cx);
+        let primary = self.tabs.active_history().clone();
+        let secondary = self.tabs.active_secondary().clone();
+        let pane = self.tabs.active().pane();
+        self.panes[0]
+            .nav
+            .update(cx, |nav, cx| nav.restore_history(primary.clone(), cx));
+        self.panes[1]
+            .nav
+            .update(cx, |nav, cx| nav.restore_history(secondary.clone(), cx));
+        self.active_pane = pane;
+        self.refresh_pane_aliases();
+        self.navigate_pane(0, primary.current, cx);
+        self.navigate_pane(1, secondary.current, cx);
+        self.sync_search_state(cx);
+        self.sync_nav_state(cx);
+        self.sync_entries(cx);
     }
 
     /// Keep the active tab's cached path and history in step with navigation.
     pub(super) fn sync_active_tab(&mut self, cx: &App) {
-        let history = self.nav.read(cx).history_state();
-        self.tabs.set_active_history(history);
+        self.sync_active_pane_history(cx);
+    }
+
+    /// Toggle split view for the active tab only. The other tabs keep their
+    /// own flag and secondary history.
+    pub(super) fn toggle_split(&mut self, cx: &mut Context<Self>) {
+        self.snapshot_pane_histories(cx);
+        let split = self.tabs.toggle_split();
+        if !split {
+            self.set_active_pane(0, cx);
+        }
+        cx.notify();
     }
 
     /// A single-tab workspace needs no strip: tabs only appear once a second
     /// folder is opened. Each tab is its folder name; hair-thin vertical rules
     /// separate them, with no underline rails or trailing controls.
     pub(super) fn render_tab_bar(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let tokens = cx.theme().semantic_tokens();
+        let tokens = stoa_app::theme::semantic_tokens(cx);
         let tabs = self.tabs.tabs();
         if tabs.len() <= 1 {
             return div().into_any_element();

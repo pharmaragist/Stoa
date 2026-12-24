@@ -22,6 +22,66 @@ impl Workspace {
         let operations = self.operations_open;
         let busy =
             self.active_operation.is_some() || !self.pending.is_empty() || self.undo_running;
+        let current = self.current_dir(cx);
+        let (quick_places, quick_drives): (
+            Vec<(&'static str, &'static str, PathBuf)>,
+            Vec<(&'static str, &'static str, PathBuf)>,
+        ) = if self.sidebar_open {
+            (Vec::new(), Vec::new())
+        } else {
+            let mut places = Vec::new();
+            if let Some(p) = dirs::home_dir() {
+                places.push(("Home", stoa_app::system_icons::SIDEBAR_USER_HOME_ICON, p));
+            }
+            if let Some(p) = dirs::desktop_dir() {
+                places.push(("Desktop", stoa_app::system_icons::SIDEBAR_FRAME_ICON, p));
+            }
+            if let Some(p) = dirs::document_dir() {
+                places.push((
+                    "Documents",
+                    stoa_app::system_icons::SIDEBAR_FOLDER_DOCUMENTS_ICON,
+                    p,
+                ));
+            }
+            if let Some(p) = dirs::download_dir() {
+                places.push((
+                    "Downloads",
+                    stoa_app::system_icons::SIDEBAR_FOLDER_DOWNLOAD_ICON,
+                    p,
+                ));
+            }
+            if let Some(p) = dirs::audio_dir() {
+                places.push((
+                    "Music",
+                    stoa_app::system_icons::SIDEBAR_FOLDER_MUSIC_ICON,
+                    p,
+                ));
+            }
+            if let Some(p) = dirs::picture_dir() {
+                places.push(("Pictures", stoa_app::system_icons::SIDEBAR_GALLERY_ICON, p));
+            }
+            if let Some(p) = dirs::video_dir() {
+                places.push((
+                    "Videos",
+                    stoa_app::system_icons::SIDEBAR_FOLDER_VIDEOS_ICON,
+                    p,
+                ));
+            }
+            let drives = vec![(
+                "File System",
+                stoa_app::system_icons::SIDEBAR_HARD_DRIVE_ICON,
+                PathBuf::from("/"),
+            )];
+            (places, drives)
+        };
+        let path_icon = |path: &'static str, active: bool| {
+            Icon::default()
+                .path(path)
+                .w(px(18.))
+                .h(px(18.))
+                .text_color(if active { tokens.colors.primary } else { muted })
+        };
+        let has_quick_nav = !quick_places.is_empty() || !quick_drives.is_empty();
         div()
             .id("stoa-actions-strip")
             .w(px(50.))
@@ -30,17 +90,74 @@ impl Workspace {
             .flex()
             .flex_col()
             .items_center()
-            .justify_end()
-            .gap(tokens.spacing.xs)
-            .pb(tokens.spacing.sm)
+            .justify_between()
+            .py(tokens.spacing.sm)
             .bg(tokens.colors.surface)
             .child(
                 div()
-                    .relative()
                     .flex()
+                    .flex_col()
                     .items_center()
-                    .justify_center()
+                    .gap(tokens.spacing.xs)
+                    .children(quick_places.into_iter().enumerate().map(|(i, (label, icon_path, path))| {
+                        let active = current == path;
+                        Button::new(("actions-place", i))
+                            .ghost()
+                            .with_size(Size::Small)
+                            .w(px(36.))
+                            .h(px(36.))
+                            .rounded_full()
+                            .tooltip(label)
+                            .selected(active)
+                            .toggled(active)
+                            .when(active, |button| button.bg(tokens.colors.selection))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.open_path_deferred(path.clone(), false, cx);
+                            }))
+                            .child(path_icon(icon_path, active))
+                    }))
+                    .when(has_quick_nav, |col| {
+                        col.child(
+                            div()
+                                .w(px(24.))
+                                .h(tokens.spacing.hairline)
+                                .my(tokens.spacing.xxs)
+                                .bg(tokens.colors.border),
+                        )
+                    })
+                    .children(quick_drives.into_iter().enumerate().map(|(i, (label, icon_path, path))| {
+                        let active = current == path;
+                        Button::new(("actions-drive", i))
+                            .ghost()
+                            .with_size(Size::Small)
+                            .w(px(36.))
+                            .h(px(36.))
+                            .rounded_full()
+                            .tooltip(label)
+                            .selected(active)
+                            .toggled(active)
+                            .when(active, |button| button.bg(tokens.colors.selection))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.open_path_deferred(path.clone(), false, cx);
+                            }))
+                            .child(path_icon(icon_path, active))
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(tokens.spacing.xs)
                     .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
                         Button::new("actions-operations")
                             .ghost()
                             .with_size(Size::Small)
@@ -119,7 +236,8 @@ impl Workspace {
                         this.toggle_hidden(cx);
                     }))
                     .child(icon(gpui_kit_assets::IconName::EyeOff, hidden)),
-            )
+            ),
+        )
     }
 
     fn render_right_resize_handle(
@@ -335,6 +453,57 @@ impl Render for Workspace {
                 }),
             )
             .on_action(
+                cx.listener(|this: &mut Self, _: &actions::GlobalSearch, window, cx| {
+                    if this.operations_open {
+                        this.operations_open = false;
+                        cx.notify();
+                    }
+                    let dir = this.current_dir(cx);
+                    let snap = this.settings.snapshot();
+                    let options = stoa_app::global_search::SearchOptions {
+                        skip_heavy_dirs: snap.search_skip_heavy_dirs,
+                        skip_hidden: snap.search_skip_hidden,
+                    };
+                    let weak_open = cx.entity().downgrade();
+                    let weak_close = weak_open.clone();
+                    let handle = this.window;
+                    this.preview.update(cx, |preview, cx| {
+                        preview.show_global_search(
+                            dir,
+                            options,
+                            window,
+                            cx,
+                            move |path, _, app_cx| {
+                                let target_dir = if path.is_dir() {
+                                    path.clone()
+                                } else {
+                                    path.parent().map(Path::to_path_buf).unwrap_or(path)
+                                };
+                                defer_with_window(
+                                    app_cx,
+                                    handle,
+                                    weak_open.clone(),
+                                    move |this, window, cx| {
+                                        this.open_path_deferred(target_dir, true, cx);
+                                        this.focus_list(window, cx);
+                                    },
+                                );
+                            },
+                            move |app_cx| {
+                                defer_with_window(
+                                    app_cx,
+                                    handle,
+                                    weak_close.clone(),
+                                    |this, window, cx| {
+                                        this.focus_list(window, cx);
+                                    },
+                                );
+                            },
+                        );
+                    });
+                }),
+            )
+            .on_action(
                 cx.listener(|this: &mut Self, _: &actions::ApplyFilter, window, cx| {
                     this.filter.update(cx, |bar, cx| bar.accept(window, cx));
                     this.focus_list(window, cx);
@@ -409,6 +578,30 @@ impl Render for Workspace {
                         return;
                     };
                     this.open_path_in_new_tab(entry.path, window, cx);
+                },
+            ))
+            .on_action(cx.listener(
+                |this: &mut Self, _: &actions::ExtractArchive, window, cx| {
+                    let Some(entry) = this
+                        .primary_entry(cx)
+                        .filter(|entry| !entry.is_dir() && stoa_app::archive::is_archive(&entry.path))
+                    else {
+                        this.report(MessageKind::Warning, "Select an archive to extract", cx);
+                        return;
+                    };
+                    if this.operations_open {
+                        this.operations_open = false;
+                        cx.notify();
+                    }
+                    let weak = cx.entity().downgrade();
+                    let window_handle = this.window;
+                    this.preview.update(cx, |preview, cx| {
+                        preview.show_archive(entry.path, window, cx, move |app_cx| {
+                            defer_with_window(app_cx, window_handle, weak.clone(), |this, window, cx| {
+                                this.focus_list(window, cx);
+                            });
+                        });
+                    });
                 },
             ))
             .on_action(

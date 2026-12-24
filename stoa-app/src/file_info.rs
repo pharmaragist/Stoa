@@ -129,14 +129,14 @@ fn format_ts(ts: Option<std::time::SystemTime>) -> String {
     crate::display::format_modified(dur.as_secs() as i64)
 }
 
-struct DirStats {
-    bytes: u64,
-    disk_bytes: u64,
-    files: usize,
-    dirs: usize,
+pub struct DirStats {
+    pub bytes: u64,
+    pub disk_bytes: u64,
+    pub files: usize,
+    pub dirs: usize,
 }
 
-fn dir_stats(root: &Path) -> DirStats {
+pub fn dir_stats(root: &Path) -> DirStats {
     let mut stats = DirStats {
         bytes: 0,
         disk_bytes: 0,
@@ -149,7 +149,8 @@ fn dir_stats(root: &Path) -> DirStats {
             continue;
         };
         for entry in read.flatten() {
-            let Ok(meta) = entry.metadata() else {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
                 continue;
             };
             let ft = meta.file_type();
@@ -162,7 +163,7 @@ fn dir_stats(root: &Path) -> DirStats {
                 stats.disk_bytes = stats
                     .disk_bytes
                     .saturating_add(meta.blocks().saturating_mul(512));
-                stack.push(entry.path());
+                stack.push(path);
             } else {
                 stats.files += 1;
                 stats.bytes = stats.bytes.saturating_add(meta.len());

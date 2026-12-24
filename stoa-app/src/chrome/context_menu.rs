@@ -19,6 +19,7 @@ use crate::system_icons;
 pub enum ChromeAction {
     Open,
     OpenInNewTab,
+    ExtractArchive,
     NewFolder,
     Cut,
     Copy,
@@ -132,6 +133,26 @@ pub const FILE_MENU: &[MenuNode] = &[
     MenuNode::Action(ChromeAction::OpenProperties),
 ];
 
+/// Menu for a single selected archive file.
+pub const ARCHIVE_MENU: &[MenuNode] = &[
+    MenuNode::Action(ChromeAction::Open),
+    MenuNode::OpenWith,
+    MenuNode::Action(ChromeAction::ExtractArchive),
+    MenuNode::Separator,
+    MenuNode::Action(ChromeAction::Cut),
+    MenuNode::Action(ChromeAction::Copy),
+    MenuNode::Action(ChromeAction::CopyLocation),
+    MenuNode::Action(ChromeAction::Duplicate),
+    MenuNode::Separator,
+    MenuNode::Action(ChromeAction::Rename),
+    MenuNode::Action(ChromeAction::Trash),
+    MenuNode::Action(ChromeAction::DeletePermanently),
+    MenuNode::Separator,
+    MenuNode::Extensions,
+    MenuNode::Separator,
+    MenuNode::Action(ChromeAction::OpenProperties),
+];
+
 /// Menu for a single selected folder (mirrors Dolphin's directory item menu).
 pub const FOLDER_MENU: &[MenuNode] = &[
     MenuNode::Action(ChromeAction::Open),
@@ -179,15 +200,17 @@ pub const MULTI_MENU: &[MenuNode] = &[
 pub enum MenuTarget {
     Background,
     File,
+    Archive,
     Folder,
     Multiple,
 }
 
 impl MenuTarget {
-    pub fn for_selection(count: usize, single_is_dir: bool) -> Self {
+    pub fn for_selection(count: usize, single_is_dir: bool, single_is_archive: bool) -> Self {
         match count {
             0 => Self::Background,
             1 if single_is_dir => Self::Folder,
+            1 if single_is_archive => Self::Archive,
             1 => Self::File,
             _ => Self::Multiple,
         }
@@ -197,6 +220,7 @@ impl MenuTarget {
 pub const MENU_ACTIONS: &[ChromeAction] = &[
     ChromeAction::Open,
     ChromeAction::OpenInNewTab,
+    ChromeAction::ExtractArchive,
     ChromeAction::NewFolder,
     ChromeAction::Cut,
     ChromeAction::Copy,
@@ -233,6 +257,7 @@ impl ChromeAction {
         match self {
             Self::Open => "Open",
             Self::OpenInNewTab => "Open in New Tab",
+            Self::ExtractArchive => "Extract…",
             Self::NewFolder => "Folder…",
             Self::Cut => "Cut",
             Self::Copy => "Copy",
@@ -266,6 +291,7 @@ impl ChromeAction {
         match self {
             Self::Open => "stoa::Open",
             Self::OpenInNewTab => "stoa::OpenInNewTab",
+            Self::ExtractArchive => "stoa::ExtractArchive",
             Self::NewFolder => "stoa::CreateFolder",
             Self::Cut => "stoa::Cut",
             Self::Copy => "stoa::Copy",
@@ -416,6 +442,7 @@ pub fn menu_entries_for(
     let layout = match target {
         MenuTarget::Background => BACKGROUND_MENU,
         MenuTarget::File => FILE_MENU,
+        MenuTarget::Archive => ARCHIVE_MENU,
         MenuTarget::Folder => FOLDER_MENU,
         MenuTarget::Multiple => MULTI_MENU,
     };

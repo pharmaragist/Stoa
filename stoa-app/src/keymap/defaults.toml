@@ -7,6 +7,7 @@ version = 1
 [global]
 "ctrl-l" = "stoa::OpenLocation"
 "ctrl-f" = "stoa::StartFilter"
+"ctrl-shift-f" = "stoa::GlobalSearch"
 "ctrl-h" = "stoa::ToggleHidden"
 "ctrl-shift-n" = "stoa::CreateFolder"
 "ctrl-1" = "stoa::ViewAsList"

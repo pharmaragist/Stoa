@@ -40,10 +40,6 @@ impl Color {
         self.0
     }
 
-    pub fn with_alpha(self, alpha: f32) -> Self {
-        Self(self.0.alpha(alpha))
-    }
-
     pub fn to_hex(self) -> String {
         let Rgba { r, g, b, a } = self.0.to_rgb();
         let channel = |value: f32| (value.clamp(0., 1.) * 255.).round() as u8;

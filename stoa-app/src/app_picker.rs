@@ -74,10 +74,6 @@ impl AppPicker {
         picker
     }
 
-    pub fn is_closed(&self) -> bool {
-        self.closed
-    }
-
     fn choose(&mut self, app: &OpenWithApp, window: &mut Window, cx: &mut Context<Self>) {
         if self.closed {
             return;
@@ -169,9 +165,9 @@ impl Render for AppPicker {
                         .w_full()
                         .items_center()
                         .gap(spacing.md)
-                        .px(spacing.sm)
+                        .px(spacing.md)
                         .py(spacing.md)
-                        .rounded(tokens.radius.md)
+                        .rounded(tokens.radius.lg)
                         .cursor_pointer()
                         .when(is_selected, |this| this.bg(active_bg))
                         .when(!is_selected, |this| this.hover(move |s| s.bg(hover)))
@@ -196,8 +192,9 @@ impl Render for AppPicker {
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(tokens.typography.md.size)
-                                .line_height(tokens.typography.md.line_height)
+                                .text_size(tokens.typography.lg.size)
+                                .line_height(tokens.typography.lg.line_height)
+                                .font_weight(FontWeight::MEDIUM)
                                 .child(app.name.clone()),
                         ),
                 )
@@ -259,7 +256,7 @@ impl Render for AppPicker {
                         Button::new("app-picker-back")
                             .icon(IconName::ArrowLeft)
                             .ghost()
-                            .with_size(Size::Small)
+                            .with_size(Size::Medium)
                             .rounded_full()
                             .tooltip("Back")
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -275,16 +272,16 @@ impl Render for AppPicker {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(tokens.typography.lg.size)
-                                    .line_height(tokens.typography.lg.line_height)
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(tokens.typography.xl.size)
+                                    .line_height(tokens.typography.xl.line_height)
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .child(self.title.clone()),
                             )
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(tokens.typography.sm.size)
-                                    .line_height(tokens.typography.sm.line_height)
+                                    .text_size(tokens.typography.md.size)
+                                    .line_height(tokens.typography.md.line_height)
                                     .text_color(tokens.colors.muted_foreground)
                                     .child(self.subtitle.clone()),
                             ),

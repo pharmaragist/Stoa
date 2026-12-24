@@ -48,19 +48,19 @@ pub(crate) const GRID_FILE_PDF_ICON: &str = FILE_PDF_ICON;
 pub(crate) const GRID_FILE_ARCHIVE_ICON: &str = FILE_ARCHIVE_ICON;
 pub(crate) const GRID_FILE_SYMLINK_ICON: &str = FILE_SYMLINK_ICON;
 pub(crate) const GRID_FILE_QUESTION_ICON: &str = FILE_QUESTION_ICON;
-pub(crate) const SIDEBAR_USER_HOME_ICON: &str = "system-icons/symbolic/user-home-symbolic";
-pub(crate) const SIDEBAR_FRAME_ICON: &str = "system-icons/symbolic/user-desktop-symbolic";
-pub(crate) const SIDEBAR_FOLDER_DOCUMENTS_ICON: &str =
+pub const SIDEBAR_USER_HOME_ICON: &str = "system-icons/symbolic/user-home-symbolic";
+pub const SIDEBAR_FRAME_ICON: &str = "system-icons/symbolic/user-desktop-symbolic";
+pub const SIDEBAR_FOLDER_DOCUMENTS_ICON: &str =
     "system-icons/symbolic/folder-documents-symbolic";
 pub(crate) const SIDEBAR_FOLDER_TEMPLATES_ICON: &str =
     "system-icons/symbolic/folder-templates-symbolic";
-pub(crate) const SIDEBAR_FOLDER_DOWNLOAD_ICON: &str =
+pub const SIDEBAR_FOLDER_DOWNLOAD_ICON: &str =
     "system-icons/symbolic/folder-download-symbolic";
-pub(crate) const SIDEBAR_FOLDER_MUSIC_ICON: &str = "system-icons/symbolic/folder-music-symbolic";
-pub(crate) const SIDEBAR_GALLERY_ICON: &str = "system-icons/symbolic/folder-pictures-symbolic";
-pub(crate) const SIDEBAR_FOLDER_VIDEOS_ICON: &str = "system-icons/symbolic/folder-videos-symbolic";
+pub const SIDEBAR_FOLDER_MUSIC_ICON: &str = "system-icons/symbolic/folder-music-symbolic";
+pub const SIDEBAR_GALLERY_ICON: &str = "system-icons/symbolic/folder-pictures-symbolic";
+pub const SIDEBAR_FOLDER_VIDEOS_ICON: &str = "system-icons/symbolic/folder-videos-symbolic";
 pub(crate) const SIDEBAR_FOLDER_ICON: &str = "system-icons/symbolic/folder-symbolic";
-pub(crate) const SIDEBAR_HARD_DRIVE_ICON: &str = "system-icons/symbolic/drive-harddisk-symbolic";
+pub const SIDEBAR_HARD_DRIVE_ICON: &str = "system-icons/symbolic/drive-harddisk-symbolic";
 pub(crate) const SIDEBAR_TRASH_ICON: &str = "system-icons/symbolic/user-trash-symbolic";
 pub(crate) const SIDEBAR_USB_DRIVE_ICON: &str =
     "system-icons/symbolic/drive-removable-media-symbolic";
@@ -524,15 +524,6 @@ pub fn install(cx: &mut gpui::App) {
     watch_icon_theme(cx);
 }
 
-pub fn icon_bytes(path: &str) -> Vec<u8> {
-    SystemIcons
-        .load(path)
-        .ok()
-        .flatten()
-        .map(Cow::into_owned)
-        .unwrap_or_else(|| FALLBACK_SVG.to_vec())
-}
-
 pub fn desktop_icon(path: &std::path::Path) -> Option<String> {
     let entry = freedesktop_desktop_entry::DesktopEntry::from_path(path, None::<&[&str]>).ok()?;
     entry.icon().map(str::to_owned)
@@ -549,7 +540,3 @@ pub fn icon_resource(icon: &str) -> Resource {
     }
 }
 
-pub fn desktop_exec(path: &std::path::Path) -> Option<Vec<String>> {
-    let entry = freedesktop_desktop_entry::DesktopEntry::from_path(path, None::<&[&str]>).ok()?;
-    entry.parse_exec().ok()
-}

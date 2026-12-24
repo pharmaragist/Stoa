@@ -124,6 +124,10 @@ fn default_show_folder_thumbnails() -> bool {
     false
 }
 
+fn default_search_skip_heavy_dirs() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SettingsSnapshot {
@@ -142,6 +146,9 @@ pub struct SettingsSnapshot {
     pub preview_width: f32,
     pub remember_paths: bool,
     pub reduced_motion: bool,
+    #[serde(default = "default_search_skip_heavy_dirs")]
+    pub search_skip_heavy_dirs: bool,
+    pub search_skip_hidden: bool,
 }
 
 impl Default for SettingsSnapshot {
@@ -160,6 +167,8 @@ impl Default for SettingsSnapshot {
             preview_width: DEFAULT_PREVIEW_WIDTH_STEPS,
             remember_paths: true,
             reduced_motion: false,
+            search_skip_heavy_dirs: true,
+            search_skip_hidden: false,
         }
     }
 }
@@ -299,18 +308,6 @@ impl SettingsStore {
             .join(SETTINGS_FILE)
     }
 
-    pub fn config_search_paths() -> Vec<PathBuf> {
-        let mut paths = vec![Self::default_path()];
-        if let Some(dir) = dirs::config_dir() {
-            let candidate = dir.join(APP_ID).join(SETTINGS_FILE);
-            if candidate.exists() {
-                paths.push(candidate);
-            }
-        }
-        paths.dedup();
-        paths
-    }
-
     fn from_values(path: PathBuf, values: SettingsSnapshot) -> Self {
         Self {
             path,
@@ -434,24 +431,6 @@ impl SettingsStore {
         Self::write_encoded(&self.path, &bytes)
     }
 
-    pub fn toggle_icons(&self) {
-        let mut next = self.snapshot();
-        next.show_icons = !next.show_icons;
-        self.update(next);
-    }
-
-    pub fn toggle_thumbnails(&self) {
-        let mut next = self.snapshot();
-        next.show_thumbnails = !next.show_thumbnails;
-        self.update(next);
-    }
-
-    pub fn set_icon_size_scale(&self, value: f32) {
-        let mut next = self.snapshot();
-        *next.active_scale_mut() = value;
-        self.update(next);
-    }
-
     pub fn step_icon_size_scale(&self, direction: i8) -> SettingsSnapshot {
         let mut next = self.snapshot();
         *next.active_scale_mut() += SCALE_STEP * direction as f32;
@@ -511,6 +490,7 @@ pub struct SettingsWindow {
     settings: SettingsStore,
     session: SettingsSession,
     category: SettingsCategory,
+    sidebar_pill: crate::chrome::SidebarPillState,
     scale_label: SharedString,
     sidebar_label: SharedString,
     preview_label: SharedString,
@@ -584,6 +564,7 @@ impl SettingsWindow {
             settings,
             session: SettingsSession::new(original),
             category: SettingsCategory::General,
+            sidebar_pill: crate::chrome::SidebarPillState::new(0),
             scale_label: scale,
             sidebar_label: sidebar,
             preview_label: preview,
@@ -937,6 +918,31 @@ impl SettingsWindow {
                             |next, checked| next.remember_paths = checked,
                         )
                         .into_any_element(),
+                    ))
+                    .child(section("Global Search"))
+                    .child(row(
+                        "Ignore build & cache folders",
+                        "Skip .git, node_modules, target, .cache, .npm, .cargo, .rustup, __pycache__.",
+                        settings_switch(
+                            "settings-search-skip-heavy",
+                            "Ignore build & cache folders",
+                            snapshot.search_skip_heavy_dirs,
+                            popup.clone(),
+                            |next, checked| next.search_skip_heavy_dirs = checked,
+                        )
+                        .into_any_element(),
+                    ))
+                    .child(row(
+                        "Ignore hidden folders",
+                        "Skip dotfiles and hidden directories during global search.",
+                        settings_switch(
+                            "settings-search-skip-hidden",
+                            "Ignore hidden folders",
+                            snapshot.search_skip_hidden,
+                            popup.clone(),
+                            |next, checked| next.search_skip_hidden = checked,
+                        )
+                        .into_any_element(),
                     ));
             }
             SettingsCategory::Appearance => {
@@ -1108,68 +1114,41 @@ impl SettingsWindow {
         tokens: &gpui_component::SemanticThemeTokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        use gpui::StatefulInteractiveElement as _;
-        let spacing = &tokens.spacing;
-        let hover = tokens.colors.muted.alpha(0.55);
-        div()
-            .id("settings-sidebar")
-            .w(px(200.))
-            .h_full()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .gap(spacing.xxs)
-            .p(spacing.sm)
-            .bg(tokens.colors.surface)
-            .border_r(spacing.hairline)
-            .border_color(tokens.colors.border)
-            .children(SettingsCategory::ALL.into_iter().map(|cat| {
-                let active = self.category == cat;
-                div()
-                    .id(cat.label())
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap(spacing.sm)
-                    .px(spacing.sm)
-                    .py(spacing.xs)
-                    .rounded(tokens.radius.md)
-                    .cursor_pointer()
-                    .text_size(tokens.typography.md.size)
-                    .text_color(if active {
-                        tokens.colors.foreground
-                    } else {
-                        tokens.colors.muted_foreground
-                    })
-                    .when(active, |el| el.bg(tokens.colors.selection))
-                    .when(!active, |el| el.hover(move |s| s.bg(hover)))
-                    .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
-                        if this.category != cat {
+        let items: Vec<crate::chrome::SidebarNavItem> = SettingsCategory::ALL
+            .into_iter()
+            .map(|cat| crate::chrome::SidebarNavItem {
+                id: SharedString::new_static(cat.label()),
+                label: cat.label(),
+                icon: cat.icon(),
+            })
+            .collect();
+        let weak = cx.entity().downgrade();
+        let reduced = self.session.snapshot().reduced_motion;
+        crate::chrome::render_sidebar_nav(
+            "settings-sidebar",
+            px(210.),
+            &items,
+            &self.sidebar_pill,
+            tokens,
+            reduced,
+            move |index, _, _, cx| {
+                if let Some(view) = weak.upgrade() {
+                    view.update(cx, |this, cx| {
+                        let cat = SettingsCategory::ALL[index];
+                        if this.sidebar_pill.select(index) {
                             this.category = cat;
                             cx.notify();
                         }
-                    }))
-                    .child(
-                        gpui_component::Icon::default()
-                            .path(cat.icon().path())
-                            .w(tokens.typography.lg.size)
-                            .h(tokens.typography.lg.size)
-                            .text_color(if active {
-                                tokens.colors.primary
-                            } else {
-                                tokens.colors.muted_foreground
-                            }),
-                    )
-                    .child(cat.label())
-            }))
-            .into_any_element()
+                    });
+                }
+            },
+        )
     }
 }
 
 impl Render for SettingsWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = crate::theme::semantic_tokens(cx);
-        let weak = cx.weak_entity();
         let sidebar = self.render_sidebar(&tokens, cx);
         let content = self.render_content(cx);
         div()
@@ -1178,21 +1157,6 @@ impl Render for SettingsWindow {
             .flex_col()
             .bg(tokens.colors.background)
             .text_color(tokens.colors.foreground)
-            .child(
-                TitleBar::new()
-                    .on_close_window(move |_, window, cx| {
-                        if let Some(this) = weak.upgrade() {
-                            this.update(cx, |this, cx| this.cancel(window, cx));
-                        }
-                    })
-                    .child(
-                        div()
-                            .px(tokens.spacing.md)
-                            .text_size(tokens.typography.sm.size)
-                            .text_color(tokens.colors.foreground)
-                            .child("Stoa Settings"),
-                    ),
-            )
             .child(
                 div()
                     .id("settings-window-content")

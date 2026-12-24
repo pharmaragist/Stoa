@@ -41,14 +41,19 @@ impl StatusSnapshot {
     }
 }
 
-fn selection_totals<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> (usize, u64) {
+fn selection_totals<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> (usize, u64, Vec<PathBuf>) {
     let mut count = 0usize;
     let mut bytes = 0u64;
+    let mut dirs = Vec::new();
     for entry in entries {
         count = count.saturating_add(1);
-        bytes = bytes.saturating_add(entry.size);
+        if entry.is_dir() {
+            dirs.push(entry.path.clone());
+        } else {
+            bytes = bytes.saturating_add(entry.size);
+        }
     }
-    (count, bytes)
+    (count, bytes, dirs)
 }
 
 fn error_message(error: &impl std::fmt::Display) -> String {
@@ -149,15 +154,48 @@ impl StatusView {
     }
 
     pub fn set_selection(&mut self, selected: &[Entry], cx: &mut Context<Self>) {
-        let (count, bytes) = selection_totals(selected.iter());
-        if self.snapshot.selected_count == count && self.snapshot.selected_bytes == bytes {
+        let (count, file_bytes, dirs) = selection_totals(selected.iter());
+        if dirs.is_empty()
+            && self.snapshot.selected_count == count
+            && self.snapshot.selected_bytes == file_bytes
+        {
             return;
         }
         self.selection_generation = self.selection_generation.wrapping_add(1);
+        let generation = self.selection_generation;
         self.snapshot.selected_count = count;
-        self.snapshot.selected_bytes = bytes;
+        self.snapshot.selected_bytes = file_bytes;
         self.refresh_texts();
         cx.notify();
+
+        if dirs.is_empty() {
+            return;
+        }
+        cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                let dir_bytes = cx
+                    .background_executor()
+                    .spawn(async move {
+                        dirs.iter().fold(0u64, |acc, dir| {
+                            acc.saturating_add(crate::file_info::dir_stats(dir).bytes)
+                        })
+                    })
+                    .await;
+                let _ = this.update(&mut cx, |this, cx| {
+                    if this.selection_generation != generation {
+                        return;
+                    }
+                    let total = file_bytes.saturating_add(dir_bytes);
+                    if this.snapshot.selected_bytes != total {
+                        this.snapshot.selected_bytes = total;
+                        this.refresh_texts();
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn set_directory(&mut self, path: &Path, cx: &mut Context<Self>) {

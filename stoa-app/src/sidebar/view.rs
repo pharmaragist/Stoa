@@ -16,7 +16,7 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::menu::{ContextMenuExt as _, PopupMenuItem};
-use gpui_component::{Icon, IconName, SemanticThemeTokens, Sizable as _, Size};
+use gpui_component::{ActiveTheme as _, Icon, IconName, SemanticThemeTokens, Sizable as _, Size};
 
 use crate::display::format_size;
 use crate::dnd::DndPayload;
@@ -476,14 +476,15 @@ impl SidebarView {
         self.pill = next;
     }
 
-    fn render_pills(&self, tokens: &SemanticThemeTokens) -> Vec<AnyElement> {
+    fn render_pills(&self, tokens: &SemanticThemeTokens, reduced: bool) -> Vec<AnyElement> {
         let margin = tokens.spacing.sm;
         let fill = tokens.colors.selection;
         let radius = tokens.radius.full;
         let generation = self.pill_generation;
-        let animating = self
-            .pill_anim_started
-            .is_some_and(|t| t.elapsed() < PILL_SPRING_DURATION);
+        let animating = !reduced
+            && self
+                .pill_anim_started
+                .is_some_and(|t| t.elapsed() < PILL_SPRING_DURATION);
         let id = |name: &'static str| ElementId::NamedInteger(name.into(), generation);
         let mut elements = Vec::new();
 
@@ -1276,7 +1277,10 @@ impl Render for SidebarView {
             .flex_col()
             .gap(LIST_GAP)
             .pb(tokens.spacing.sm)
-            .children(self.render_pills(&tokens));
+            .children(self.render_pills(
+                &tokens,
+                cx.theme().motion_tokens().duration_normal.is_zero(),
+            ));
 
         for item in self.items() {
             match item {

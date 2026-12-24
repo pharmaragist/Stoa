@@ -110,10 +110,6 @@ impl ThemeState {
         self.last_error.as_deref()
     }
 
-    pub fn take_error(&mut self) -> Option<SharedString> {
-        self.last_error.take()
-    }
-
     pub fn element_id(&self, name: &'static str) -> ElementId {
         theme_element_id(name)
     }
@@ -182,26 +178,6 @@ pub fn init_with_path(cx: &mut App, path: impl Into<PathBuf>) -> Result<(), Them
     install(cx, path.clone(), Loaded::bundled(), ThemeMode::Dark, None);
     schedule_load(cx, path.clone());
     watch::watch(path, cx)
-}
-
-pub fn set_mode(cx: &mut App, theme_mode: ThemeMode) {
-    let (sets, source, token_path, last_error) = {
-        let state = cx.global::<ThemeState>();
-        (
-            state.sets.clone(),
-            state.source.clone(),
-            state.token_path.clone(),
-            state.last_error.clone(),
-        )
-    };
-    install(
-        cx,
-        token_path,
-        Loaded { sets, source },
-        theme_mode,
-        last_error,
-    );
-    cx.refresh_windows();
 }
 
 /// Schedule a token read and parse off the foreground. The caller keeps the

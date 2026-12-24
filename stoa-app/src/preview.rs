@@ -25,7 +25,9 @@ use gpui_component::tab::{Tab, TabBar};
 use stoa_core::api::Entry;
 
 use crate::app_picker::AppPicker;
+use crate::archive_view::ArchiveView;
 use crate::chrome::defer_with_window;
+use crate::global_search::GlobalSearchView;
 use crate::dialogs::{open_alert_dialog, open_confirm_dialog, open_ownership_dialog};
 use crate::display::mime_essence;
 use crate::file_info::{self, FileInfo};
@@ -250,9 +252,9 @@ pub struct PreviewView {
     applying: bool,
     thumb_key: Option<ThumbnailKey>,
     text: Option<SharedString>,
-    archive_entries: Option<Result<Vec<SharedString>, SharedString>>,
-    extracting: bool,
     app_picker: Option<Entity<AppPicker>>,
+    archive_view: Option<Entity<ArchiveView>>,
+    search_view: Option<Entity<GlobalSearchView>>,
     generation: u64,
     thumbnails: Entity<ThumbnailCache>,
 }
@@ -278,9 +280,9 @@ impl PreviewView {
             applying: false,
             thumb_key: None,
             text: None,
-            archive_entries: None,
-            extracting: false,
             app_picker: None,
+            archive_view: None,
+            search_view: None,
             generation: 0,
             thumbnails,
         }
@@ -381,7 +383,55 @@ impl PreviewView {
                 on_close(cx);
             },
         );
+        self.archive_view = None;
+        self.search_view = None;
         self.app_picker = Some(picker);
+        cx.notify();
+    }
+
+    pub fn show_archive(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_close: impl Fn(&mut gpui::App) + 'static,
+    ) {
+        self.show(cx);
+        self.app_picker = None;
+        let weak = cx.entity().downgrade();
+        let view = ArchiveView::new(path, window, cx, move |_, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                this.archive_view = None;
+                cx.notify();
+            });
+            on_close(cx);
+        });
+        self.search_view = None;
+        self.archive_view = Some(view);
+        cx.notify();
+    }
+
+    pub fn show_global_search(
+        &mut self,
+        current_dir: PathBuf,
+        options: crate::global_search::SearchOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_open: impl Fn(PathBuf, &mut Window, &mut gpui::App) + 'static,
+        on_close: impl Fn(&mut gpui::App) + 'static,
+    ) {
+        self.show(cx);
+        self.app_picker = None;
+        self.archive_view = None;
+        let weak = cx.entity().downgrade();
+        let view = GlobalSearchView::new(current_dir, options, window, cx, on_open, move |_, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                this.search_view = None;
+                cx.notify();
+            });
+            on_close(cx);
+        });
+        self.search_view = Some(view);
         cx.notify();
     }
 
@@ -402,87 +452,16 @@ impl PreviewView {
         self.applying = false;
         self.thumb_key = None;
         self.text = None;
-        self.archive_entries = None;
-        self.extracting = false;
         self.app_picker = None;
+        self.archive_view = None;
         let Some(entry) = self.entry.clone() else {
             cx.notify();
             return;
         };
         let mime = mime_essence(&entry.path);
         self.spawn_load_info(&entry, cx);
-        if crate::archive::is_archive(&entry.path) {
-            self.spawn_load_archive(&entry, cx);
-        } else {
-            self.request_preview(&entry, SharedString::from(mime), cx);
-        }
+        self.request_preview(&entry, SharedString::from(mime), cx);
         cx.notify();
-    }
-
-    fn spawn_load_archive(&mut self, entry: &Entry, cx: &mut Context<Self>) {
-        let generation = self.generation;
-        let path = entry.path.clone();
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { crate::archive::list_entries(&path) })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.generation != generation {
-                    return;
-                }
-                this.archive_entries = Some(match result {
-                    Ok(items) => Ok(items.into_iter().take(100).map(SharedString::from).collect()),
-                    Err(err) => Err(SharedString::from(err)),
-                });
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn extract_archive(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if self.extracting {
-            return;
-        }
-        let Some(parent) = path.parent() else {
-            return;
-        };
-        let stem = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "extracted".to_owned());
-        let destination = parent.join(stem);
-        let generation = self.generation;
-        let handle = self.window;
-        self.extracting = true;
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { crate::archive::extract_to(&path, &destination) })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.generation != generation {
-                    return;
-                }
-                this.extracting = false;
-                cx.notify();
-                if let Err(message) = result {
-                    let weak = cx.entity().downgrade();
-                    defer_with_window(cx, handle, weak, move |_, window, cx| {
-                        open_alert_dialog(
-                            window,
-                            cx,
-                            SharedString::new_static("Extract failed"),
-                            SharedString::from(message),
-                            |_, _| {},
-                        );
-                    });
-                }
-            });
-        })
-        .detach();
     }
 
     fn spawn_load_info(&mut self, entry: &Entry, cx: &mut Context<Self>) {
@@ -911,11 +890,11 @@ impl PreviewView {
             .p(spacing.lg)
             .flex()
             .flex_col()
-            .gap(spacing.md)
+            .gap(spacing.lg)
     }
 
     fn section_group(tokens: &gpui_component::SemanticThemeTokens) -> gpui::Div {
-        div().flex().flex_col().gap(tokens.spacing.xs)
+        div().flex().flex_col().gap(tokens.spacing.sm)
     }
 
     fn section_title(
@@ -924,10 +903,10 @@ impl PreviewView {
     ) -> AnyElement {
         div()
             .pb(tokens.spacing.xxs)
-            .text_size(tokens.typography.sm.size)
-            .line_height(tokens.typography.sm.line_height)
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(tokens.colors.muted_foreground)
+            .text_size(tokens.typography.md.size)
+            .line_height(tokens.typography.md.line_height)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(tokens.colors.foreground)
             .child(label)
             .into_any_element()
     }
@@ -1048,27 +1027,44 @@ impl PreviewView {
         };
         let open_path = path.clone();
         let open_with_path = path.clone();
+        let archive_path = path.clone();
+        let is_archive = !entry.is_dir() && crate::archive::is_archive(&entry.path);
         let rename_path = path.clone();
         let copy_text = path.to_string_lossy().into_owned();
         div()
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(spacing.xs)
+            .gap(spacing.sm)
             .child(
                 Button::new("preview-action-open")
                     .label(open_label)
                     .ghost()
-                    .with_size(Size::Small)
+                    .with_size(Size::Medium)
                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                         cx.emit(PreviewEvent::Open(open_path.clone()));
                     })),
             )
+            .when(is_archive, |bar| {
+                bar.child(
+                    Button::new("preview-action-archive")
+                        .icon(
+                            gpui_component::Icon::default()
+                                .path(gpui_kit_assets::IconName::FolderPlus.path()),
+                        )
+                        .label("Extract…")
+                        .ghost()
+                        .with_size(Size::Medium)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.show_archive(archive_path.clone(), window, cx, |_| {});
+                        })),
+                )
+            })
             .child(
                 Button::new("preview-action-open-with")
                     .label("Open with…")
                     .ghost()
-                    .with_size(Size::Small)
+                    .with_size(Size::Medium)
                     .disabled(entry.is_dir())
                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                         cx.emit(PreviewEvent::OpenWith(open_with_path.clone()));
@@ -1078,7 +1074,7 @@ impl PreviewView {
                 Button::new("preview-action-rename")
                     .label("Rename")
                     .ghost()
-                    .with_size(Size::Small)
+                    .with_size(Size::Medium)
                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                         cx.emit(PreviewEvent::Rename(rename_path.clone()));
                     })),
@@ -1087,78 +1083,12 @@ impl PreviewView {
                 Button::new("preview-action-copy-path")
                     .label("Copy path")
                     .ghost()
-                    .with_size(Size::Small)
+                    .with_size(Size::Medium)
                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                         cx.stop_propagation();
                         cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
                     })),
             )
-            .into_any_element()
-    }
-
-    fn render_archive_section(
-        &self,
-        entry: &Entry,
-        tokens: &gpui_component::SemanticThemeTokens,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let spacing = &tokens.spacing;
-        let path = entry.path.clone();
-        let header = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(spacing.sm)
-            .child(Self::section_title("Archive", tokens))
-            .child(
-                Button::new("preview-extract-archive")
-                    .label(if self.extracting {
-                        "Extracting…"
-                    } else {
-                        "Extract here"
-                    })
-                    .ghost()
-                    .with_size(Size::Small)
-                    .disabled(self.extracting)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.extract_archive(path.clone(), cx);
-                    })),
-            );
-        let body: AnyElement = match &self.archive_entries {
-            None => Self::loading_label(tokens),
-            Some(Err(err)) => div()
-                .text_size(tokens.typography.sm.size)
-                .text_color(tokens.colors.destructive)
-                .child(err.clone())
-                .into_any_element(),
-            Some(Ok(items)) if items.is_empty() => div()
-                .text_size(tokens.typography.sm.size)
-                .text_color(tokens.colors.muted_foreground)
-                .child("Empty archive")
-                .into_any_element(),
-            Some(Ok(items)) => div()
-                .id("preview-archive-entries")
-                .w_full()
-                .max_h(px(180.))
-                .overflow_y_scrollbar()
-                .flex()
-                .flex_col()
-                .gap(spacing.xxs)
-                .children(items.iter().map(|name| {
-                    div()
-                        .truncate()
-                        .text_size(tokens.typography.mono_md.size)
-                        .line_height(tokens.typography.mono_md.line_height)
-                        .font_family(tokens.typography.mono.clone())
-                        .text_color(tokens.colors.foreground)
-                        .child(name.clone())
-                }))
-                .into_any_element(),
-        };
-        Self::section_group(tokens)
-            .child(header)
-            .child(body)
-            .child(Self::divider(tokens))
             .into_any_element()
     }
 
@@ -1173,9 +1103,6 @@ impl PreviewView {
         }
         if let Some(entry) = self.entry.as_ref() {
             column = column.child(self.render_actions(entry, tokens, cx));
-            if crate::archive::is_archive(&entry.path) {
-                column = column.child(self.render_archive_section(entry, tokens, cx));
-            }
         }
         if let Some(info) = self.info.as_ref() {
             column = column
@@ -1456,7 +1383,7 @@ impl PreviewView {
                             Button::new("preview-change-ownership")
                                 .label("Change ownership…")
                                 .ghost()
-                                .with_size(Size::Small)
+                                .with_size(Size::Medium)
                                 .disabled(self.applying || !editable)
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.open_ownership(window, cx);
@@ -1595,6 +1522,88 @@ impl Render for PreviewView {
         let tokens = crate::theme::semantic_tokens(cx);
         let spring_policy = cx.theme().motion_tokens().spring_move;
         let reduced = cx.theme().motion_tokens().duration_normal.is_zero();
+        if let Some(search) = self.search_view.clone() {
+            let content = if reduced {
+                div().size_full().min_h_0().flex().flex_col().child(search)
+            } else {
+                let offset = gpui_base::spring(
+                    "preview-search-slide",
+                    0.0_f32,
+                    spring_policy,
+                    window,
+                    cx,
+                );
+                let opacity = gpui_base::spring(
+                    "preview-search-fade",
+                    1.0_f32,
+                    spring_policy,
+                    window,
+                    cx,
+                )
+                .clamp(0.0, 1.0);
+                div()
+                    .size_full()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .opacity(opacity)
+                    .relative()
+                    .left(px(offset))
+                    .child(search)
+            };
+            return div()
+                .id("preview-panel")
+                .size_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .border_l(tokens.spacing.hairline)
+                .border_color(tokens.colors.border)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(content)
+                .into_any_element();
+        }
+        if let Some(archive) = self.archive_view.clone() {
+            let content = if reduced {
+                div().size_full().min_h_0().flex().flex_col().child(archive)
+            } else {
+                let offset = gpui_base::spring(
+                    "preview-archive-slide",
+                    0.0_f32,
+                    spring_policy,
+                    window,
+                    cx,
+                );
+                let opacity = gpui_base::spring(
+                    "preview-archive-fade",
+                    1.0_f32,
+                    spring_policy,
+                    window,
+                    cx,
+                )
+                .clamp(0.0, 1.0);
+                div()
+                    .size_full()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .opacity(opacity)
+                    .relative()
+                    .left(px(offset))
+                    .child(archive)
+            };
+            return div()
+                .id("preview-panel")
+                .size_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .border_l(tokens.spacing.hairline)
+                .border_color(tokens.colors.border)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(content)
+                .into_any_element();
+        }
         if let Some(picker) = self.app_picker.clone() {
             let content = if reduced {
                 div().size_full().min_h_0().flex().flex_col().child(picker)

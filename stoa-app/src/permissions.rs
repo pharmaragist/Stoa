@@ -6,7 +6,6 @@
 
 use std::ffi::{CStr, CString, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 pub const MODE_MASK: u32 = 0o7777;
@@ -353,12 +352,6 @@ pub fn lookup_group(gid: u32) -> String {
         }
     }
     gid.to_string()
-}
-
-/// Current permission bits, owner and group read from disk off the foreground.
-pub fn read_state(path: &Path) -> std::io::Result<(u32, u32, u32)> {
-    let meta = std::fs::symlink_metadata(path)?;
-    Ok((meta.permissions().mode() & MODE_MASK, meta.uid(), meta.gid()))
 }
 
 #[cfg(test)]

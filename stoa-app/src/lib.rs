@@ -1,6 +1,8 @@
 pub mod actions;
 pub mod app_picker;
 pub mod archive;
+pub mod archive_view;
+pub mod global_search;
 pub mod chrome;
 pub mod clipboard;
 pub mod dbus;

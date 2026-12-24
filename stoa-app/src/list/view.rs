@@ -1887,16 +1887,17 @@ impl FileList {
                 .map(|list| {
                     let list = list.read(cx);
                     let count = list.selection().len();
-                    let is_dir = count == 1
-                        && (list
-                            .focused_entry()
-                            .is_some_and(Entry::is_dir)
-                            || list
-                                .selected_entries()
-                                .first()
-                                .map(|e| Entry::is_dir(e))
-                                .unwrap_or(false));
-                    MenuTarget::for_selection(count, is_dir)
+                    let selected = (count == 1).then(|| {
+                        list.focused_entry()
+                            .cloned()
+                            .or_else(|| list.selected_entries().into_iter().next())
+                    });
+                    let primary = selected.flatten();
+                    let is_dir = primary.as_ref().is_some_and(Entry::is_dir);
+                    let is_archive = primary
+                        .as_ref()
+                        .is_some_and(|entry| !entry.is_dir() && crate::archive::is_archive(&entry.path));
+                    MenuTarget::for_selection(count, is_dir, is_archive)
                 })
                 .unwrap_or(MenuTarget::Background)
         })

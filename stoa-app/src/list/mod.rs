@@ -13,6 +13,7 @@ mod sort_memory;
 mod view;
 
 // Settings produce these options; the shell passes them into `FileList`.
+pub(crate) use display::icon_path;
 pub use display::{DisplayOptions, ViewMode};
 // Per-folder sort order is owned by the shell and handed to the list.
 pub use sort_memory::{SortMemory, SortPreference};

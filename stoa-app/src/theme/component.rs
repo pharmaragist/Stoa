@@ -119,14 +119,15 @@ pub fn apply_kde_font(cx: &mut App, font: Option<(String, f32)>) {
 /// font-only change never moves the grid.
 fn type_root(set: &TokenSet) -> Pixels {
     let scale = crate::kde::qt_scale_factor();
+    let base = ROOT_FONT_SIZE.as_f32() * scale;
     let Some((_, size)) = crate::kde::font() else {
-        return px(ROOT_FONT_SIZE.as_f32() * scale);
+        return px(base);
     };
     let medium = set.typography.body_medium.size.0;
     if medium > 0.0 {
-        px(size / medium)
+        px((size / medium).max(base))
     } else {
-        px(ROOT_FONT_SIZE.as_f32() * scale)
+        px(base)
     }
 }
 

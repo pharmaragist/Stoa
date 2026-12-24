@@ -105,6 +105,7 @@ pub struct NavBar {
     controller: NavController,
     location_input: Entity<InputState>,
     suggestions: Vec<Suggestion>,
+    suggestion_index: usize,
     suggest_task: Option<Task<()>>,
     home: Option<PathBuf>,
     list_focus: Option<FocusHandle>,
@@ -144,6 +145,7 @@ impl NavBar {
             controller: NavController::new(path),
             location_input,
             suggestions: Vec::new(),
+            suggestion_index: 0,
             suggest_task: None,
             home,
             list_focus: None,
@@ -287,6 +289,7 @@ impl NavBar {
 
     fn clear_suggestions(&mut self) {
         self.suggestions.clear();
+        self.suggestion_index = 0;
         self.suggest_task = None;
     }
 
@@ -520,7 +523,7 @@ impl NavBar {
             .bg(t.colors.muted.alpha(0.45))
             .border_2()
             .border_color(t.colors.accent);
-        bind!(
+        let bar = bind!(
             bar,
             cx,
             ConfirmLocation => NavCommand::ConfirmLocation,
@@ -558,7 +561,109 @@ impl NavBar {
                         .w_full(),
                 ),
         )
-        .child(close)
+        .child(close);
+        if self.suggestions.is_empty() {
+            return bar;
+        }
+        let selected = self.suggestion_index.min(self.suggestions.len().min(8).saturating_sub(1));
+        let rows = self
+            .suggestions
+            .iter()
+            .take(8)
+            .enumerate()
+            .map(|(index, item)| {
+                let target = item.completion_text().to_owned();
+                let label = SharedString::from(target.clone());
+                let is_selected = index == selected;
+                div()
+                    .id(("nav-suggestion", index))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(t.spacing.md)
+                    .px(t.spacing.md)
+                    .py(t.spacing.sm)
+                    .rounded(t.radius.md)
+                    .cursor_pointer()
+                    .text_size(t.typography.md.size)
+                    .line_height(t.typography.md.line_height)
+                    .text_color(t.colors.foreground)
+                    .when(is_selected, |el| el.bg(t.colors.selection))
+                    .when(!is_selected, |el| el.hover(|s| s.bg(t.colors.muted.alpha(0.65))))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.location_input.update(cx, |input, cx| {
+                            input.set_value(target.clone(), window, cx);
+                        });
+                        this.dispatch(NavCommand::ConfirmLocation, window, cx);
+                    }))
+                    .child(icon(IconName::Folder, Size::Medium, t.colors.accent).flex_shrink_0())
+                    .child(div().flex_1().min_w_0().truncate().child(label))
+            });
+        div()
+            .id("nav-location-wrap")
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                let len = this.suggestions.len().min(8);
+                if len == 0 {
+                    return;
+                }
+                match event.keystroke.key.as_str() {
+                    "down" => {
+                        cx.stop_propagation();
+                        this.suggestion_index = (this.suggestion_index + 1).min(len - 1);
+                        cx.notify();
+                    }
+                    "up" => {
+                        cx.stop_propagation();
+                        this.suggestion_index = this.suggestion_index.saturating_sub(1);
+                        cx.notify();
+                    }
+                    "enter" => {
+                        if let Some(item) = this.suggestions.get(this.suggestion_index.min(len - 1)) {
+                            let target = item.completion_text().to_owned();
+                            cx.stop_propagation();
+                            this.location_input.update(cx, |input, cx| {
+                                input.set_value(target, window, cx);
+                            });
+                            this.dispatch(NavCommand::ConfirmLocation, window, cx);
+                        }
+                    }
+                    "escape" => {
+                        cx.stop_propagation();
+                        this.clear_suggestions();
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            }))
+            .child(bar)
+            .child(
+                gpui::deferred(
+                    div()
+                        .id("nav-suggestions-popup")
+                        .absolute()
+                        .top(px(42.))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .flex_col()
+                        .gap(t.spacing.xxs)
+                        .p(t.spacing.xs)
+                        .rounded(t.radius.md)
+                        .bg(t.colors.surface)
+                        .border_1()
+                        .border_color(t.colors.border)
+                        .shadow_md()
+                        .children(rows),
+                )
+                .with_priority(1),
+            )
     }
 
     fn breadcrumbs(

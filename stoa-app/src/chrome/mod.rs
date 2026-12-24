@@ -20,6 +20,7 @@ pub fn defer_with_window<T: 'static>(
 mod context_menu;
 mod dialog;
 mod message;
+mod sidebar_nav;
 mod status;
 
 pub use context_menu::{
@@ -32,6 +33,10 @@ pub use dialog::{
     text as dialog_text, title as dialog_title,
 };
 pub use message::{MessageKind, ToastCenter, banner, display_text};
+pub use sidebar_nav::{
+    PILL_EXIT_DURATION, PILL_SPRING_DURATION, SidebarNavItem, SidebarPillState,
+    render_sidebar_nav, spring_ease,
+};
 pub use status::{FreeSpaceProvider, StatusView, SystemFreeSpace};
 
 /// Centered empty-state page shared by the right-sidebar panels: a large

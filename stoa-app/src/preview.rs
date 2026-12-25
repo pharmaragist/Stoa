@@ -34,10 +34,12 @@ use crate::chrome::{
     SidebarPillState, defer_with_window, render_pill_tabs, render_section_heading,
     render_usage_bar,
 };
+use crate::converter_view::ConverterView;
 use crate::disk_cleanup::{CleanupScope, DiskCleanupView};
 use crate::global_search::GlobalSearchView;
 use crate::keybindings_view::KeybindingsView;
 use crate::settings_view::SettingsView;
+use crate::tools_view::{ToolTab, ToolsView};
 use crate::dialogs::{open_alert_dialog, open_confirm_dialog, open_ownership_dialog};
 use crate::display::mime_essence;
 use crate::file_info::{self, FileInfo};
@@ -45,6 +47,7 @@ use crate::media_player::{MediaPlayer, PlayerSnapshot, format_timestamp};
 use crate::permissions::{
     self, ApplyError, ModeState, PermissionChange, PermissionChangeKind, mode_bits,
 };
+use crate::preview_tools::{FileChecksums, compute_checksums};
 use crate::settings::{PreviewMode, SettingsSnapshot, SettingsStore};
 use crate::thumbnail::{ThumbnailCache, ThumbnailInfo, ThumbnailKey, supports_mime};
 
@@ -77,6 +80,7 @@ enum PreviewSection {
     LocationAndSize,
     PermissionsAndOwner,
     Dates,
+    Checksums,
 }
 
 const PREVIEW_TAB_LABELS: &[&str] = &["General", "Permissions", "Details"];
@@ -308,12 +312,17 @@ pub struct PreviewView {
     media_poll_active: bool,
     media_error: Option<SharedString>,
     seek_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    checksums: Option<FileChecksums>,
+    checksums_loading: bool,
+    checksum_verify_status: Option<SharedString>,
     app_picker: Option<Entity<AppPicker>>,
     archive_view: Option<Entity<ArchiveView>>,
     search_view: Option<Entity<GlobalSearchView>>,
     cleanup_view: Option<Entity<DiskCleanupView>>,
     settings_view: Option<Entity<SettingsView>>,
     keybindings_view: Option<Entity<KeybindingsView>>,
+    converter_view: Option<Entity<ConverterView>>,
+    tools_view: Option<Entity<ToolsView>>,
     generation: u64,
     load_cancel: Arc<AtomicBool>,
     loaded_for_current: bool,
@@ -358,12 +367,17 @@ impl PreviewView {
             media_poll_active: false,
             media_error: None,
             seek_bounds: Rc::new(Cell::new(None)),
+            checksums: None,
+            checksums_loading: false,
+            checksum_verify_status: None,
             app_picker: None,
             archive_view: None,
             search_view: None,
             cleanup_view: None,
             settings_view: None,
             keybindings_view: None,
+            converter_view: None,
+            tools_view: None,
             generation: 0,
             load_cancel: Arc::new(AtomicBool::new(false)),
             loaded_for_current: false,
@@ -505,6 +519,8 @@ impl PreviewView {
         self.cleanup_view = None;
         self.settings_view = None;
         self.keybindings_view = None;
+        self.converter_view = None;
+        self.tools_view = None;
         self.app_picker = Some(picker);
         cx.notify();
     }
@@ -530,6 +546,8 @@ impl PreviewView {
         self.cleanup_view = None;
         self.settings_view = None;
         self.keybindings_view = None;
+        self.converter_view = None;
+        self.tools_view = None;
         self.archive_view = Some(view);
         cx.notify();
     }
@@ -549,6 +567,8 @@ impl PreviewView {
         self.cleanup_view = None;
         self.settings_view = None;
         self.keybindings_view = None;
+        self.converter_view = None;
+        self.tools_view = None;
         let weak = cx.entity().downgrade();
         let view = GlobalSearchView::new(current_dir, options, window, cx, on_open, move |_, cx| {
             let _ = weak.update(cx, |this, cx| {
@@ -576,6 +596,8 @@ impl PreviewView {
         self.search_view = None;
         self.settings_view = None;
         self.keybindings_view = None;
+        self.converter_view = None;
+        self.tools_view = None;
         let weak = cx.entity().downgrade();
         let view = DiskCleanupView::new(
             current_dir,
@@ -609,6 +631,8 @@ impl PreviewView {
         self.search_view = None;
         self.cleanup_view = None;
         self.keybindings_view = None;
+        self.converter_view = None;
+        self.tools_view = None;
         if let Some(existing) = self.settings_view.clone() {
             existing.update(cx, |view, cx| {
                 view.sync_external(window, cx);
@@ -650,6 +674,7 @@ impl PreviewView {
         self.search_view = None;
         self.cleanup_view = None;
         self.settings_view = None;
+        self.converter_view = None;
         if let Some(existing) = self.keybindings_view.clone() {
             existing.update(cx, |view, cx| view.focus_search(window, cx));
             cx.notify();
@@ -667,6 +692,69 @@ impl PreviewView {
         });
         view.update(cx, |kb_view, cx| kb_view.focus_search(window, cx));
         self.keybindings_view = Some(view);
+        cx.notify();
+    }
+
+    pub fn show_converter(
+        &mut self,
+        sources: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_done: impl Fn(&mut gpui::App) + 'static,
+        on_close: impl Fn(&mut gpui::App) + 'static,
+    ) {
+        self.show(cx);
+        self.app_picker = None;
+        self.archive_view = None;
+        self.search_view = None;
+        self.cleanup_view = None;
+        self.settings_view = None;
+        self.keybindings_view = None;
+        let weak = cx.entity().downgrade();
+        let view = cx.new(|cx| {
+            ConverterView::new(sources, window, cx, on_done, move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.converter_view = None;
+                    cx.notify();
+                });
+                on_close(cx);
+            })
+        });
+        view.update(cx, |conv_view, cx| conv_view.focus_panel(window, cx));
+        self.converter_view = Some(view);
+        cx.notify();
+    }
+
+    pub fn show_tools(
+        &mut self,
+        tab: ToolTab,
+        current_dir: PathBuf,
+        selected_paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_done: impl Fn(&mut gpui::App) + 'static,
+        on_close: impl Fn(&mut gpui::App) + 'static,
+    ) {
+        self.show(cx);
+        self.app_picker = None;
+        self.archive_view = None;
+        self.search_view = None;
+        self.cleanup_view = None;
+        self.settings_view = None;
+        self.keybindings_view = None;
+        self.converter_view = None;
+        let weak = cx.entity().downgrade();
+        let view = cx.new(|cx| {
+            ToolsView::new(tab, current_dir, selected_paths, window, cx, on_done, move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.tools_view = None;
+                    cx.notify();
+                });
+                on_close(cx);
+            })
+        });
+        view.update(cx, |tools_view, cx| tools_view.focus_panel(window, cx));
+        self.tools_view = Some(view);
         cx.notify();
     }
 
@@ -688,6 +776,9 @@ impl PreviewView {
         self.recursive = false;
         self.applying = false;
         self.thumb_key = None;
+        self.checksums = None;
+        self.checksums_loading = false;
+        self.checksum_verify_status = None;
         self.text = None;
         self.media_is_video = None;
         self.stop_media(cx);
@@ -888,6 +979,58 @@ impl PreviewView {
             });
         })
         .detach();
+    }
+
+    fn start_checksums(&mut self, cx: &mut Context<Self>) {
+        if self.checksums_loading {
+            return;
+        }
+        let Some(entry) = self.entry.clone() else {
+            return;
+        };
+        if entry.is_dir() {
+            return;
+        }
+        let generation = self.generation;
+        self.checksums_loading = true;
+        self.checksum_verify_status = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { compute_checksums(&entry.path) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                this.checksums_loading = false;
+                match result {
+                    Ok(cs) => this.checksums = Some(cs),
+                    Err(err) => this.checksum_verify_status = Some(SharedString::from(err)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn verify_clipboard_checksum(&mut self, cx: &mut Context<Self>) {
+        let Some(cs) = self.checksums.as_ref() else {
+            return;
+        };
+        let clip_text = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        if clip_text.trim().is_empty() {
+            self.checksum_verify_status = Some(SharedString::new_static("Clipboard is empty"));
+        } else if let Some(algo) = cs.verify(&clip_text) {
+            self.checksum_verify_status = Some(SharedString::from(format!("✓ Matches {algo}")));
+        } else {
+            self.checksum_verify_status = Some(SharedString::new_static("✗ Does not match"));
+        }
+        cx.notify();
     }
 
     fn needs_elevation(&self) -> bool {
@@ -2291,6 +2434,77 @@ impl PreviewView {
                     col.child(Self::row("Created", info.created.clone(), tokens))
                         .child(Self::row("Modified", info.modified.clone(), tokens))
                         .child(Self::row("Accessed", info.accessed.clone(), tokens))
+                })
+                .when(!info.is_dir, |col| {
+                    let cs_collapsed = self.collapsed.contains(&PreviewSection::Checksums);
+                    let weak = cx.entity().downgrade();
+                    let weak_verify = weak.clone();
+                    col.child(div().pt(tokens.spacing.lg).child(self.section_heading(
+                        "preview-heading-checksums",
+                        PreviewSection::Checksums,
+                        "Checksums",
+                        tokens,
+                        cx,
+                    )))
+                    .when(!cs_collapsed, |col| {
+                        let col = if let Some(cs) = self.checksums.as_ref() {
+                            let b3 = SharedString::from(cs.blake3.clone());
+                            let md5 = SharedString::from(cs.md5.clone());
+                            let sha = cs.sha256.clone().map(SharedString::from);
+                            col.child(Self::row("BLAKE3", b3, tokens))
+                                .child(Self::row("MD5", md5, tokens))
+                                .when_some(sha, |c, s| c.child(Self::row("SHA-256", s, tokens)))
+                                .child(
+                                    div()
+                                        .pt(tokens.spacing.xs)
+                                        .flex()
+                                        .items_center()
+                                        .gap(tokens.spacing.xs)
+                                        .child(
+                                            Button::new("cs-verify")
+                                                .ghost()
+                                                .with_size(Size::XSmall)
+                                                .label("Verify Clipboard")
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = weak_verify.update(cx, |this, cx| {
+                                                        this.verify_clipboard_checksum(cx);
+                                                    });
+                                                }),
+                                        )
+                                        .when_some(
+                                            self.checksum_verify_status.clone(),
+                                            |row, msg| {
+                                                row.child(
+                                                    div()
+                                                        .text_size(tokens.typography.xs.size)
+                                                        .text_color(tokens.colors.muted_foreground)
+                                                        .child(msg),
+                                                )
+                                            },
+                                        ),
+                                )
+                        } else {
+                            col.child(
+                                div().pt(tokens.spacing.xs).child(
+                                    Button::new("cs-compute")
+                                        .ghost()
+                                        .with_size(Size::XSmall)
+                                        .disabled(self.checksums_loading)
+                                        .label(if self.checksums_loading {
+                                            "Computing…"
+                                        } else {
+                                            "Compute BLAKE3 / MD5 / SHA-256"
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            let _ = weak.update(cx, |this, cx| {
+                                                this.start_checksums(cx);
+                                            });
+                                        }),
+                                ),
+                            )
+                        };
+                        col
+                    })
                 });
         } else {
             column = column.child(Self::loading_label(tokens));
@@ -2345,6 +2559,86 @@ impl Render for PreviewView {
         let tokens = crate::theme::semantic_tokens(cx);
         let spring_policy = cx.theme().motion_tokens().spring_move;
         let reduced = cx.theme().motion_tokens().duration_normal.is_zero();
+        if let Some(tools) = self.tools_view.clone() {
+            let content = if reduced {
+                div().size_full().min_h_0().flex().flex_col().child(tools)
+            } else {
+                let offset = gpui_base::spring(
+                    "preview-tools-slide",
+                    0.0_f32,
+                    spring_policy,
+                    window,
+                    cx,
+                );
+                let opacity = gpui_base::spring(
+                    "preview-tools-fade",
+                    1.0_f32,
+                    spring_policy,
+                    window,
+                    cx,
+                )
+                .clamp(0.0, 1.0);
+                div()
+                    .size_full()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .opacity(opacity)
+                    .relative()
+                    .left(px(offset))
+                    .child(tools)
+            };
+            return div()
+                .id("preview-panel")
+                .size_full()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .bg(cx.theme().background)
+                .text_color(cx.theme().foreground)
+                .child(content)
+                .into_any_element();
+        }
+        if let Some(converter) = self.converter_view.clone() {
+            let content = if reduced {
+                div().size_full().min_h_0().flex().flex_col().child(converter)
+            } else {
+                let offset = gpui_base::spring(
+                    "preview-converter-slide",
+                    0.0_f32,
+                    spring_policy,
+                    window,
+                    cx,
+                );
+                let opacity = gpui_base::spring(
+                    "preview-converter-fade",
+                    1.0_f32,
+                    spring_policy,
+                    window,
+                    cx,
+                )
+                .clamp(0.0, 1.0);
+                div()
+                    .size_full()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .opacity(opacity)
+                    .relative()
+                    .left(px(offset))
+                    .child(converter)
+            };
+            return div()
+                .id("preview-panel")
+                .size_full()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .bg(cx.theme().background)
+                .text_color(cx.theme().foreground)
+                .child(content)
+                .into_any_element();
+        }
         if let Some(keybindings) = self.keybindings_view.clone() {
             let content = if reduced {
                 div().size_full().min_h_0().flex().flex_col().child(keybindings)

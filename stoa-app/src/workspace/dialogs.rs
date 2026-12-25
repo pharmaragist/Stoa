@@ -318,6 +318,114 @@ impl Workspace {
         });
     }
 
+    pub(super) fn open_tools(
+        &mut self,
+        tab: stoa_app::tools_view::ToolTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dir = self.current_dir(cx);
+        let selected: Vec<PathBuf> = {
+            let list = self.list.read(cx);
+            let sel = list.selected_entries();
+            if !sel.is_empty() {
+                sel.into_iter().map(|e| e.path).collect()
+            } else {
+                list.entries().iter().map(|e| e.path.clone()).collect()
+            }
+        };
+        if self.operations_open {
+            self.operations_open = false;
+            cx.notify();
+        }
+        let handle = self.window;
+        let weak_done = cx.entity().downgrade();
+        let weak_close = weak_done.clone();
+        self.preview.update(cx, |preview, cx| {
+            preview.show_tools(
+                tab,
+                dir,
+                selected,
+                window,
+                cx,
+                move |app_cx| {
+                    defer_with_window(
+                        app_cx,
+                        handle,
+                        weak_done.clone(),
+                        |this, _, cx| {
+                            this.list.update(cx, |list, cx| list.refresh(cx));
+                            this.sync_entries(cx);
+                        },
+                    );
+                },
+                move |app_cx| {
+                    defer_with_window(
+                        app_cx,
+                        handle,
+                        weak_close.clone(),
+                        |this, window, cx| {
+                            this.focus_list(window, cx);
+                        },
+                    );
+                },
+            );
+        });
+    }
+
+    pub(super) fn compare_split_panes(&mut self, cx: &mut Context<Self>) {
+        if self.panes.len() < 2 {
+            self.report(
+                MessageKind::Info,
+                "Open split view (Ctrl+\\) to compare two folders",
+                cx,
+            );
+            return;
+        }
+        let other_idx = if self.active_pane == 0 { 1 } else { 0 };
+        let other_map: std::collections::HashMap<std::ffi::OsString, (u64, i64)> =
+            self.panes[other_idx]
+                .list
+                .read(cx)
+                .entries()
+                .iter()
+                .filter_map(|e| {
+                    let name = e.path.file_name()?.to_os_string();
+                    Some((name, (e.size, e.modified)))
+                })
+                .collect();
+
+        let mut unique = 0usize;
+        let mut different = 0usize;
+        let mut diff_paths = Vec::new();
+        for entry in self.list.read(cx).entries() {
+            let Some(name) = entry.path.file_name() else {
+                continue;
+            };
+            match other_map.get(name) {
+                None => {
+                    unique += 1;
+                    diff_paths.push(entry.path.clone());
+                }
+                Some(&(other_size, other_mod)) => {
+                    if entry.size != other_size || entry.modified > other_mod {
+                        different += 1;
+                        diff_paths.push(entry.path.clone());
+                    }
+                }
+            }
+        }
+        if diff_paths.is_empty() {
+            self.report(MessageKind::Info, "Both folders match", cx);
+        } else {
+            self.report(
+                MessageKind::Info,
+                format!("Diff: {unique} unique, {different} newer/different in active pane"),
+                cx,
+            );
+        }
+    }
+
     pub(super) fn open_keybindings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.operations_open {
             self.operations_open = false;
@@ -336,6 +444,184 @@ impl Workspace {
                     },
                 );
             });
+        });
+    }
+
+    pub(super) fn toggle_peek_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.peek_modal.is_some() {
+            self.peek_modal = None;
+            self.focus_list(window, cx);
+            cx.notify();
+            return;
+        }
+        let Some(entry) = self.primary_entry(cx) else {
+            return;
+        };
+        if entry.is_dir() {
+            return;
+        }
+        let handle = self.window;
+        let weak_mod = cx.entity().downgrade();
+        let weak_close = weak_mod.clone();
+        let modal = cx.new(|cx| {
+            stoa_app::peek_modal::PeekModal::new(
+                entry.path,
+                cx,
+                move |app_cx| {
+                    defer_with_window(app_cx, handle, weak_mod.clone(), |this, _, cx| {
+                        this.list.update(cx, |list, cx| list.refresh(cx));
+                        this.sync_entries(cx);
+                    });
+                },
+                move |app_cx| {
+                    defer_with_window(app_cx, handle, weak_close.clone(), |this, window, cx| {
+                        this.peek_modal = None;
+                        this.focus_list(window, cx);
+                        cx.notify();
+                    });
+                },
+            )
+        });
+        modal.update(cx, |m, cx| m.focus_modal(window, cx));
+        self.peek_modal = Some(modal);
+        cx.notify();
+    }
+
+    pub(super) fn quick_convert_selection(&mut self, target_id: &str, cx: &mut Context<Self>) {
+        let sources: Vec<PathBuf> = {
+            let list = self.list.read(cx);
+            let selected = list.selected_entries();
+            if !selected.is_empty() {
+                selected
+                    .into_iter()
+                    .filter(|entry| !entry.is_dir())
+                    .map(|entry| entry.path)
+                    .collect()
+            } else if let Some(focused) = list.focused_entry() {
+                if !focused.is_dir() {
+                    vec![focused.path.clone()]
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            }
+        };
+        if sources.is_empty() {
+            return;
+        }
+        let tools = stoa_app::converter::ToolAvailability::detect();
+        let targets = stoa_app::converter::common_targets(&sources, tools);
+        let Some(target) = targets.into_iter().find(|t| t.id == target_id) else {
+            self.report(
+                MessageKind::Warning,
+                format!("Cannot convert selection to {target_id}"),
+                cx,
+            );
+            return;
+        };
+        let options = stoa_app::converter::ConvertOptions::default();
+        let this = cx.entity().downgrade();
+        self.report(
+            MessageKind::Info,
+            format!("Converting to {}…", target.label),
+            cx,
+        );
+        cx.spawn(async move |_, cx| {
+            let (ok_count, err_msg) = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut ok = 0usize;
+                    let mut first_err: Option<String> = None;
+                    for src in sources {
+                        match stoa_app::converter::convert_file(&src, target, options, tools) {
+                            Ok(_) => ok += 1,
+                            Err(err) if first_err.is_none() => first_err = Some(err),
+                            Err(_) => {}
+                        }
+                    }
+                    (ok, first_err)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.list.update(cx, |list, cx| list.refresh(cx));
+                this.sync_entries(cx);
+                if let Some(err) = err_msg {
+                    this.report(MessageKind::Warning, err, cx);
+                } else {
+                    this.report(
+                        MessageKind::Info,
+                        if ok_count == 1 {
+                            format!("Converted to {}", target.label)
+                        } else {
+                            format!("Converted {ok_count} files to {}", target.label)
+                        },
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn open_converter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let sources: Vec<PathBuf> = {
+            let list = self.list.read(cx);
+            let selected = list.selected_entries();
+            if !selected.is_empty() {
+                selected
+                    .into_iter()
+                    .filter(|entry| !entry.is_dir())
+                    .map(|entry| entry.path)
+                    .collect()
+            } else if let Some(focused) = list.focused_entry() {
+                if !focused.is_dir() {
+                    vec![focused.path.clone()]
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            }
+        };
+        if sources.is_empty() {
+            self.report(MessageKind::Warning, "Select one or more files to convert", cx);
+            return;
+        }
+        if self.operations_open {
+            self.operations_open = false;
+            cx.notify();
+        }
+        let handle = self.window;
+        let weak_done = cx.entity().downgrade();
+        let weak_close = weak_done.clone();
+        self.preview.update(cx, |preview, cx| {
+            preview.show_converter(
+                sources,
+                window,
+                cx,
+                move |app_cx| {
+                    defer_with_window(
+                        app_cx,
+                        handle,
+                        weak_done.clone(),
+                        |this, _, cx| {
+                            this.list.update(cx, |list, cx| list.refresh(cx));
+                            this.sync_entries(cx);
+                        },
+                    );
+                },
+                move |app_cx| {
+                    defer_with_window(
+                        app_cx,
+                        handle,
+                        weak_close.clone(),
+                        |this, window, cx| {
+                            this.focus_list(window, cx);
+                        },
+                    );
+                },
+            );
         });
     }
 

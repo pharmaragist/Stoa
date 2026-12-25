@@ -409,6 +409,7 @@ impl Workspace {
             }
         }
         let opened_from = self.list.read(cx).path().to_path_buf();
+        let picker_mode = self.picker;
         let this = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             let target = resolved.clone();
@@ -424,7 +425,7 @@ impl Workspace {
                         }
                     }
                     let is_dir = target.is_dir();
-                    if is_dir || !allow_file_open {
+                    if is_dir || !allow_file_open || picker_mode.is_some() {
                         return (is_dir, None);
                     }
                     let mut result = open_path(&target);
@@ -449,6 +450,13 @@ impl Workspace {
                     this.navigate_path(&resolved, cx);
                 } else if !allow_file_open {
                     this.report(MessageKind::Warning, "Sidebar path is not a directory", cx);
+                } else if let Some(mode) = picker_mode {
+                    match mode {
+                        PickMode::Any => this.finish_pick(&resolved, cx),
+                        PickMode::Directory => {
+                            this.report(MessageKind::Warning, "Choose a folder", cx);
+                        }
+                    }
                 } else if let Some(Err(error)) = opened {
                     this.report_error(&error, cx);
                 }

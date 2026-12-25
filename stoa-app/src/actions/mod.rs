@@ -70,8 +70,11 @@ define_unit_actions!(
     Cancel,
     Copy,
     CopyLocation,
+    CopyShellPath,
     CopyFileNames,
     Duplicate,
+    CompressSelection,
+    CreateSymlink,
     Cut,
     Paste,
     PasteIntoFolder,
@@ -101,6 +104,7 @@ define_unit_actions!(
     ToggleReducedMotion,
     ToggleOperations,
     TogglePreview,
+    TogglePeekModal,
     ToggleSidebar,
     ZoomIn,
     ZoomOut,
@@ -128,6 +132,11 @@ define_unit_actions!(
     OpenProperties,
     OpenTerminal,
     OpenDiskCleanup,
+    OpenConverter,
+    OpenBatchRename,
+    OpenDuplicateFinder,
+    OpenAutoOrganize,
+    CompareSplitPanes,
     Refresh,
     PinCurrentFolder,
     PinFolder,
@@ -161,4 +170,10 @@ pub struct OpenWith {
 pub struct ExtensionAction {
     pub plugin: String,
     pub command: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = stoa, no_json)]
+pub struct ConvertTo {
+    pub target_id: String,
 }

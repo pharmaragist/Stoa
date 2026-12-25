@@ -10,6 +10,7 @@ use gpui_component::menu::{ContextMenu, ContextMenuExt, PopupMenu, PopupMenuItem
 use gpui_component::h_flex;
 
 use crate::actions;
+use crate::converter::TargetFormat;
 use crate::extensions::ExtensionMenu;
 use crate::keymap::{Keymap, KeymapContext};
 use crate::open_with::App as OpenWithApp;
@@ -25,6 +26,8 @@ pub enum ChromeAction {
     Copy,
     CopyLocation,
     Duplicate,
+    CompressSelection,
+    CreateSymlink,
     Paste,
     PasteIntoFolder,
     Refresh,
@@ -54,6 +57,7 @@ pub enum ChromeAction {
 pub enum MenuNode {
     Action(ChromeAction),
     OpenWith,
+    ConvertTo,
     Extensions,
     Templates,
     Submenu {
@@ -120,11 +124,14 @@ pub const BACKGROUND_MENU: &[MenuNode] = &[
 pub const FILE_MENU: &[MenuNode] = &[
     MenuNode::Action(ChromeAction::Open),
     MenuNode::OpenWith,
+    MenuNode::ConvertTo,
     MenuNode::Separator,
     MenuNode::Action(ChromeAction::Cut),
     MenuNode::Action(ChromeAction::Copy),
     MenuNode::Action(ChromeAction::CopyLocation),
     MenuNode::Action(ChromeAction::Duplicate),
+    MenuNode::Action(ChromeAction::CompressSelection),
+    MenuNode::Action(ChromeAction::CreateSymlink),
     MenuNode::Separator,
     MenuNode::Action(ChromeAction::Rename),
     MenuNode::Action(ChromeAction::Trash),
@@ -145,6 +152,8 @@ pub const ARCHIVE_MENU: &[MenuNode] = &[
     MenuNode::Action(ChromeAction::Copy),
     MenuNode::Action(ChromeAction::CopyLocation),
     MenuNode::Action(ChromeAction::Duplicate),
+    MenuNode::Action(ChromeAction::CompressSelection),
+    MenuNode::Action(ChromeAction::CreateSymlink),
     MenuNode::Separator,
     MenuNode::Action(ChromeAction::Rename),
     MenuNode::Action(ChromeAction::Trash),
@@ -182,11 +191,14 @@ pub const FOLDER_MENU: &[MenuNode] = &[
 pub const MULTI_MENU: &[MenuNode] = &[
     MenuNode::Action(ChromeAction::Open),
     MenuNode::OpenWith,
+    MenuNode::ConvertTo,
     MenuNode::Separator,
     MenuNode::Action(ChromeAction::Cut),
     MenuNode::Action(ChromeAction::Copy),
     MenuNode::Action(ChromeAction::CopyLocation),
     MenuNode::Action(ChromeAction::Duplicate),
+    MenuNode::Action(ChromeAction::CompressSelection),
+    MenuNode::Action(ChromeAction::CreateSymlink),
     MenuNode::Separator,
     MenuNode::Action(ChromeAction::Rename),
     MenuNode::Action(ChromeAction::Trash),
@@ -266,6 +278,8 @@ impl ChromeAction {
             Self::Copy => "Copy",
             Self::CopyLocation => "Copy Location",
             Self::Duplicate => "Duplicate Here",
+            Self::CompressSelection => "Compress to ZIP",
+            Self::CreateSymlink => "Create Symlink",
             Self::Paste => "Paste",
             Self::PasteIntoFolder => "Paste Into Folder",
             Self::Refresh => "Refresh",
@@ -301,6 +315,8 @@ impl ChromeAction {
             Self::Copy => "stoa::Copy",
             Self::CopyLocation => "stoa::CopyLocation",
             Self::Duplicate => "stoa::Duplicate",
+            Self::CompressSelection => "stoa::CompressSelection",
+            Self::CreateSymlink => "stoa::CreateSymlink",
             Self::Paste => "stoa::Paste",
             Self::PasteIntoFolder => "stoa::PasteIntoFolder",
             Self::Refresh => "stoa::Refresh",
@@ -387,6 +403,11 @@ pub enum MenuEntry {
     },
     ChangeDefault,
     OtherApplication,
+    ConvertTo {
+        label: SharedString,
+        target_id: String,
+    },
+    MoreConvertOptions,
     Submenu {
         label: SharedString,
         entries: Vec<MenuEntry>,
@@ -395,12 +416,14 @@ pub enum MenuEntry {
 }
 
 pub type OpenWithProvider = Rc<dyn Fn(&App) -> Vec<OpenWithApp>>;
+pub type ConvertTargetProvider = Rc<dyn Fn(&App) -> Vec<TargetFormat>>;
 pub type ExtensionMenuProvider = Rc<dyn Fn(&App) -> Vec<ExtensionMenu>>;
 
 #[derive(Clone)]
 pub struct ContextMenuBindings {
     shortcuts: Rc<dyn ShortcutProvider>,
     open_with: Option<OpenWithProvider>,
+    convert_targets: Option<ConvertTargetProvider>,
     extensions: Option<ExtensionMenuProvider>,
 }
 
@@ -409,12 +432,18 @@ impl ContextMenuBindings {
         Self {
             shortcuts,
             open_with: None,
+            convert_targets: None,
             extensions: None,
         }
     }
 
     pub fn with_open_with(mut self, provider: OpenWithProvider) -> Self {
         self.open_with = Some(provider);
+        self
+    }
+
+    pub fn with_convert_targets(mut self, provider: ConvertTargetProvider) -> Self {
+        self.convert_targets = Some(provider);
         self
     }
 
@@ -444,6 +473,17 @@ pub fn menu_entries_for(
     open_with: &[OpenWithApp],
     extensions: &[ExtensionMenu],
 ) -> Vec<MenuEntry> {
+    menu_entries_for_with_convert(target, shortcuts, templates, open_with, &[], extensions)
+}
+
+pub fn menu_entries_for_with_convert(
+    target: MenuTarget,
+    shortcuts: &dyn ShortcutProvider,
+    templates: &[PathBuf],
+    open_with: &[OpenWithApp],
+    convert_targets: &[TargetFormat],
+    extensions: &[ExtensionMenu],
+) -> Vec<MenuEntry> {
     let layout = match target {
         MenuTarget::Background => BACKGROUND_MENU,
         MenuTarget::File => FILE_MENU,
@@ -451,7 +491,14 @@ pub fn menu_entries_for(
         MenuTarget::Folder => FOLDER_MENU,
         MenuTarget::Multiple => MULTI_MENU,
     };
-    build_entries(layout, shortcuts, templates, open_with, extensions)
+    build_entries(
+        layout,
+        shortcuts,
+        templates,
+        open_with,
+        convert_targets,
+        extensions,
+    )
 }
 
 fn build_entries(
@@ -459,6 +506,7 @@ fn build_entries(
     shortcuts: &dyn ShortcutProvider,
     templates: &[PathBuf],
     open_with: &[OpenWithApp],
+    convert_targets: &[TargetFormat],
     extensions: &[ExtensionMenu],
 ) -> Vec<MenuEntry> {
     let mut entries = Vec::new();
@@ -487,6 +535,23 @@ fn build_entries(
                     label: SharedString::new_static("Open With"),
                     entries: items,
                 });
+            }
+            MenuNode::ConvertTo => {
+                if !convert_targets.is_empty() {
+                    let mut items: Vec<MenuEntry> = convert_targets
+                        .iter()
+                        .map(|fmt| MenuEntry::ConvertTo {
+                            label: SharedString::from(format!("{} (.{})", fmt.label, fmt.extension)),
+                            target_id: fmt.id.to_string(),
+                        })
+                        .collect();
+                    items.push(MenuEntry::Separator);
+                    items.push(MenuEntry::MoreConvertOptions);
+                    entries.push(MenuEntry::Submenu {
+                        label: SharedString::new_static("Convert To"),
+                        entries: items,
+                    });
+                }
             }
             MenuNode::Extensions => {
                 for menu in extensions {
@@ -518,7 +583,14 @@ fn build_entries(
                 }));
             }
             MenuNode::Submenu { label, items } => {
-                let sub_entries = build_entries(items, shortcuts, templates, open_with, extensions);
+                let sub_entries = build_entries(
+                    items,
+                    shortcuts,
+                    templates,
+                    open_with,
+                    convert_targets,
+                    extensions,
+                );
                 if !sub_entries.is_empty() {
                     entries.push(MenuEntry::Submenu {
                         label: SharedString::new_static(label),
@@ -577,17 +649,22 @@ where
             .open_with
             .as_ref()
             .map_or_else(Vec::new, |provider| provider(cx));
+        let convert_targets = bindings
+            .convert_targets
+            .as_ref()
+            .map_or_else(Vec::new, |provider| provider(cx));
         let extensions = bindings
             .extensions
             .as_ref()
             .map_or_else(Vec::new, |provider| provider(cx));
         render_menu(
             menu,
-            menu_entries_for(
+            menu_entries_for_with_convert(
                 target(cx),
                 bindings.shortcuts.as_ref(),
                 &templates,
                 &open_with,
+                &convert_targets,
                 &extensions,
             ),
             window,
@@ -656,6 +733,16 @@ fn render_menu(
                 None,
                 None,
                 Box::new(actions::ChangeDefaultApp),
+            )),
+            MenuEntry::ConvertTo { label, target_id } => {
+                let action = actions::ConvertTo { target_id };
+                menu.item(menu_item(label, None, None, Box::new(action)))
+            }
+            MenuEntry::MoreConvertOptions => menu.item(menu_item(
+                SharedString::new_static("More Options…"),
+                None,
+                None,
+                Box::new(actions::OpenConverter),
             )),
             MenuEntry::OtherApplication => menu.item(menu_item(
                 SharedString::new_static("Other Application…"),

@@ -122,6 +122,7 @@ pub struct Workspace {
     preview: Entity<PreviewView>,
     command_palette: Entity<stoa_app::command_palette::CommandPalette>,
     command_palette_open: bool,
+    peek_modal: Option<Entity<stoa_app::peek_modal::PeekModal>>,
     operations_view: Entity<OperationsView>,
     operations_open: bool,
     right_resize: Option<RightResizeGesture>,
@@ -264,6 +265,7 @@ impl Workspace {
             preview,
             command_palette,
             command_palette_open: false,
+            peek_modal: None,
             operations_view,
             operations_open: has_unfinished,
             right_resize: None,
@@ -469,10 +471,42 @@ impl Workspace {
             let focus = list.focused_entry().cloned();
             open_with::apps_for_entries(&list.selected_entries(), focus.as_ref())
         });
+        let workspace_conv = cx.entity().downgrade();
+        let convert_targets = std::rc::Rc::new(move |cx: &App| {
+            let Some(workspace) = workspace_conv.upgrade() else {
+                return Vec::new();
+            };
+            let workspace = workspace.read(cx);
+            let list = workspace.list.read(cx);
+            let selected = list.selected_entries();
+            let paths: Vec<PathBuf> = if !selected.is_empty() {
+                selected
+                    .into_iter()
+                    .filter(|e| !e.is_dir())
+                    .map(|e| e.path)
+                    .collect()
+            } else if let Some(focused) = list.focused_entry() {
+                if !focused.is_dir() {
+                    vec![focused.path.clone()]
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            if paths.is_empty() {
+                return Vec::new();
+            }
+            stoa_app::converter::common_targets(
+                &paths,
+                stoa_app::converter::ToolAvailability::detect(),
+            )
+        });
         let extensions = self.extensions.clone();
         let extension_menus = std::rc::Rc::new(move |_: &App| extensions.menus());
         let bindings = ContextMenuBindings::from_keymap(&keymap)
             .with_open_with(open_with)
+            .with_convert_targets(convert_targets)
             .with_extensions(extension_menus);
         for pane in &self.panes {
             pane.list
@@ -633,6 +667,13 @@ impl Workspace {
         window.focus(&handle, cx);
     }
 
+    pub(super) fn finish_pick(&self, path: &Path, cx: &mut Context<Self>) {
+        use std::io::Write as _;
+        println!("{}", path.display());
+        let _ = std::io::stdout().flush();
+        cx.quit();
+    }
+
     /// Completes picker mode: the focused entry (or the open folder) is the
     /// answer, written to stdout for the process that launched Stoa.
     pub(super) fn pick_current(&mut self, cx: &mut Context<Self>) {
@@ -649,10 +690,7 @@ impl Workspace {
                 .map(|entry| entry.path)
                 .unwrap_or_else(|| self.current_dir(cx)),
         };
-        use std::io::Write as _;
-        println!("{}", path.display());
-        let _ = std::io::stdout().flush();
-        cx.quit();
+        self.finish_pick(&path, cx);
     }
 }
 

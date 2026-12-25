@@ -1158,6 +1158,56 @@ impl Render for Workspace {
                 }),
             )
             .on_action(
+                cx.listener(|this: &mut Self, _: &actions::TogglePeekModal, window, cx| {
+                    this.toggle_peek_modal(window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::OpenConverter, window, cx| {
+                    this.open_converter(window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, action: &actions::ConvertTo, _, cx| {
+                    this.quick_convert_selection(&action.target_id, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::OpenBatchRename, window, cx| {
+                    this.open_tools(stoa_app::tools_view::ToolTab::BatchRename, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::OpenDuplicateFinder, window, cx| {
+                    this.open_tools(stoa_app::tools_view::ToolTab::Duplicates, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::OpenAutoOrganize, window, cx| {
+                    this.open_tools(stoa_app::tools_view::ToolTab::AutoOrganize, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::CompareSplitPanes, _, cx| {
+                    this.compare_split_panes(cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::CopyShellPath, _, cx| {
+                    this.copy_shell_path(cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::CompressSelection, _, cx| {
+                    this.compress_selection(cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::CreateSymlink, _, cx| {
+                    this.create_symlink_for_selection(cx);
+                }),
+            )
+            .on_action(
                 cx.listener(|this: &mut Self, _: &actions::OpenProperties, _, cx| {
                     if this.operations_open {
                         this.operations_open = false;
@@ -1443,7 +1493,8 @@ impl Render for Workspace {
             .child(self.toasts.clone())
             .when(self.command_palette_open, |root| {
                 root.child(self.command_palette.clone())
-            });
+            })
+            .when_some(self.peek_modal.clone(), |root, modal| root.child(modal));
 
         root
     }

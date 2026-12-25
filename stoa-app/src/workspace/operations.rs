@@ -80,8 +80,181 @@ impl Workspace {
                             }
                         });
                     }
-                    Err(error) => this.report_error(&error, cx),
+                    Err(error) => {
+                        let dest_clone = destination.clone();
+                        let text_fallback = cx
+                            .read_from_clipboard()
+                            .and_then(|item| item.text());
+                        let this_paste = cx.entity().downgrade();
+                        cx.spawn(async move |_, cx| {
+                            let saved = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    paste_clipboard_as_file(&dest_clone, text_fallback)
+                                })
+                                .await;
+                            let _ = this_paste.update(cx, |this, cx| match saved {
+                                Ok(Some(name)) => {
+                                    this.list.update(cx, |list, cx| list.refresh(cx));
+                                    this.sync_entries(cx);
+                                    this.report(
+                                        MessageKind::Info,
+                                        format!("Pasted {name}"),
+                                        cx,
+                                    );
+                                }
+                                Ok(None) => this.report_error(&error, cx),
+                                Err(msg) => this.report(MessageKind::Warning, msg, cx),
+                            });
+                        })
+                        .detach();
+                    }
                 }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn copy_shell_path(&mut self, cx: &mut Context<Self>) {
+        let paths = self.absolute_paths(self.selected_paths(cx), cx);
+        if paths.is_empty() {
+            self.report(MessageKind::Warning, "Select items to copy shell path", cx);
+            return;
+        }
+        let escaped: Vec<String> = paths
+            .iter()
+            .map(|p| {
+                let raw = p.to_string_lossy();
+                format!("'{}'", raw.replace('\'', "'\\''"))
+            })
+            .collect();
+        let joined = escaped.join(" ");
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(joined));
+        self.report(
+            MessageKind::Info,
+            if paths.len() == 1 {
+                "Copied shell-escaped path"
+            } else {
+                "Copied shell-escaped paths"
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn create_symlink_for_selection(&mut self, cx: &mut Context<Self>) {
+        let paths = self.absolute_paths(self.selected_paths(cx), cx);
+        if paths.is_empty() {
+            self.report(MessageKind::Warning, "Select an item to symlink", cx);
+            return;
+        }
+        let dir = self.current_dir(cx);
+        let this = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut created = 0usize;
+                    for target in paths {
+                        let Some(name) = target.file_name().and_then(|n| n.to_str()) else {
+                            continue;
+                        };
+                        let mut link_path = dir.join(format!("{name} (link)"));
+                        let mut n = 2u32;
+                        while link_path.exists() || link_path.symlink_metadata().is_ok() {
+                            link_path = dir.join(format!("{name} (link {n})"));
+                            n += 1;
+                        }
+                        std::os::unix::fs::symlink(&target, &link_path)
+                            .map_err(|e| format!("Symlink failed: {e}"))?;
+                        created += 1;
+                    }
+                    Ok::<usize, String>(created)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(n) => {
+                    this.list.update(cx, |list, cx| list.refresh(cx));
+                    this.sync_entries(cx);
+                    this.report(
+                        MessageKind::Info,
+                        if n == 1 {
+                            "Created symlink".to_string()
+                        } else {
+                            format!("Created {n} symlinks")
+                        },
+                        cx,
+                    );
+                }
+                Err(err) => this.report(MessageKind::Warning, err, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn compress_selection(&mut self, cx: &mut Context<Self>) {
+        let paths = self.absolute_paths(self.selected_paths(cx), cx);
+        if paths.is_empty() {
+            self.report(MessageKind::Warning, "Select items to compress", cx);
+            return;
+        }
+        let dir = self.current_dir(cx);
+        let base_name = if paths.len() == 1 {
+            paths[0]
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("archive")
+                .to_string()
+        } else {
+            dir.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("archive")
+                .to_string()
+        };
+        let this = cx.entity().downgrade();
+        self.report(MessageKind::Info, "Compressing selection…", cx);
+        cx.spawn(async move |_, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut out_path = dir.join(format!("{base_name}.zip"));
+                    let mut n = 1u32;
+                    while out_path.exists() {
+                        out_path = dir.join(format!("{base_name} ({n}).zip"));
+                        n += 1;
+                    }
+                    let rel_names: Vec<String> = paths
+                        .iter()
+                        .filter_map(|p| p.file_name().and_then(|s| s.to_str()).map(String::from))
+                        .collect();
+                    if rel_names.is_empty() {
+                        return Err("No valid items to compress".to_string());
+                    }
+                    let mut cmd = std::process::Command::new("zip");
+                    cmd.current_dir(&dir).arg("-r").arg(&out_path);
+                    for name in &rel_names {
+                        cmd.arg(name);
+                    }
+                    let output = cmd
+                        .output()
+                        .map_err(|e| format!("Failed to launch zip: {e}"))?;
+                    if !output.status.success() {
+                        let err = String::from_utf8_lossy(&output.stderr);
+                        return Err(format!("zip failed: {}", err.trim()));
+                    }
+                    let fname = out_path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "archive.zip".to_string());
+                    Ok(fname)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(name) => {
+                    this.list.update(cx, |list, cx| list.refresh(cx));
+                    this.sync_entries(cx);
+                    this.report(MessageKind::Info, format!("Created {name}"), cx);
+                }
+                Err(err) => this.report(MessageKind::Warning, err, cx),
             });
         })
         .detach();
@@ -907,4 +1080,57 @@ fn unique_copy_path(source: &Path) -> Option<PathBuf> {
         }
         index += 1;
     }
+}
+
+/// Attempts to save clipboard image (via `wl-paste --type image/png`) or text
+/// as a timestamped file in `destination` when no file URIs are on the clipboard.
+fn paste_clipboard_as_file(
+    destination: &Path,
+    text_fallback: Option<String>,
+) -> Result<Option<String>, String> {
+    let stamp = time::OffsetDateTime::now_utc();
+    let ts = format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}",
+        stamp.year(),
+        stamp.month() as u8,
+        stamp.day(),
+        stamp.hour(),
+        stamp.minute(),
+        stamp.second(),
+    );
+
+    if let Ok(out) = std::process::Command::new("wl-paste")
+        .args(["--no-newline", "--type", "image/png"])
+        .output()
+    {
+        if out.status.success() && !out.stdout.is_empty() {
+            let name = unique_stamped_name(destination, &format!("screenshot-{ts}"), "png");
+            std::fs::write(destination.join(&name), &out.stdout)
+                .map_err(|e| format!("Failed to save clipboard image: {e}"))?;
+            return Ok(Some(name));
+        }
+    }
+
+    if let Some(text) = text_fallback.filter(|s| !s.is_empty()) {
+        let name = unique_stamped_name(destination, &format!("clip-{ts}"), "txt");
+        std::fs::write(destination.join(&name), text)
+            .map_err(|e| format!("Failed to save clipboard text: {e}"))?;
+        return Ok(Some(name));
+    }
+
+    Ok(None)
+}
+
+fn unique_stamped_name(dir: &Path, stem: &str, ext: &str) -> String {
+    let base = format!("{stem}.{ext}");
+    if !dir.join(&base).exists() {
+        return base;
+    }
+    for n in 1u32..1000 {
+        let candidate = format!("{stem}-{n}.{ext}");
+        if !dir.join(&candidate).exists() {
+            return candidate;
+        }
+    }
+    format!("{stem}-copy.{ext}")
 }

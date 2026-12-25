@@ -533,6 +533,7 @@ fn build_entries() -> Vec<PaletteEntry> {
             let icon_path = match action_name {
                 "stoa::OpenDiskCleanup" => Some(gpui_kit_assets::IconName::Broom.path()),
                 "stoa::ShowKeybindings" => Some(gpui_kit_assets::IconName::Keyboard.path()),
+                "stoa::OpenConverter" => Some(gpui_kit_assets::IconName::Repeat.path()),
                 _ => None,
             };
             let search_key = format!(

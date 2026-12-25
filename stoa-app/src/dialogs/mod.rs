@@ -24,14 +24,17 @@ pub use crate::actions::{
     Rename, RenameConflict, SkipConflict,
 };
 pub use cancel::{CancelOperation, CancelRegistry, NoopCancel, OperationId};
-pub use operations::{ApplyOutcome, OperationRunner, progress_sink, progress_sink_with};
+pub use operations::{
+    ApplyOutcome, OperationRunner, progress_sink, progress_sink_with, split_removal_at,
+};
 pub use state::{
     ConflictAction, ConflictDecision, DeleteRequest, InlineRenameState, OperationFailure,
     ProgressState, delete_request, operation_label, operation_path,
 };
 pub use views::{
-    NameDialog, NameDialogToken, ProgressPanel, open_alert_dialog, open_confirm_dialog,
-    open_conflict_dialog, open_delete_confirmation, open_error_dialog, open_ownership_dialog,
+    ItemErrorChoice, NameDialog, NameDialogToken, ProgressPanel, open_alert_dialog,
+    open_confirm_dialog, open_conflict_dialog, open_delete_confirmation, open_error_dialog,
+    open_item_error_dialog, open_ownership_dialog,
 };
 
 pub const DIALOG_CONTEXT: &str = "dialog";

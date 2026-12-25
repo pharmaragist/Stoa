@@ -35,7 +35,8 @@ pub use dialog::{
 pub use message::{MessageKind, ToastCenter, banner, display_text};
 pub use sidebar_nav::{
     PILL_EXIT_DURATION, PILL_SPRING_DURATION, SidebarNavItem, SidebarPillState,
-    render_sidebar_nav, spring_ease,
+    render_panel_header, render_panel_search_field, render_pill_tabs, render_section_heading,
+    render_sidebar_nav, render_usage_bar, spring_ease,
 };
 pub use status::{FreeSpaceProvider, StatusView, SystemFreeSpace};
 

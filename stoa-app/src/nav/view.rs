@@ -482,6 +482,7 @@ impl NavBar {
     }
 
     fn location_bar(&self, t: &SemanticThemeTokens, cx: &mut Context<Self>) -> Stateful<Div> {
+        let roles = crate::theme::color_roles(cx);
         let typed = self.location_text.clone();
         let ghost = self.location_suffix.clone();
         let muted = t.colors.muted_foreground;
@@ -501,8 +502,8 @@ impl NavBar {
             .icon(IconName::Close)
             .ghost()
             .with_size(Size::Small)
-            .w(px(26.))
-            .h(px(26.))
+            .w(px(28.))
+            .h(px(28.))
             .rounded_full()
             .tooltip("Cancel")
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -514,15 +515,13 @@ impl NavBar {
             .flex_1()
             .min_w_0()
             .h(px(38.))
-            .pl(px(12.))
-            .pr(px(5.))
+            .pl(t.spacing.lg)
+            .pr(t.spacing.xs)
             .flex()
             .items_center()
-            .gap(px(8.))
+            .gap(t.spacing.sm)
             .rounded_full()
-            .bg(t.colors.muted.alpha(0.45))
-            .border_2()
-            .border_color(t.colors.accent);
+            .bg(roles.surface_container_high());
         let bar = bind!(
             bar,
             cx,
@@ -541,7 +540,7 @@ impl NavBar {
                 this.complete(true, window, cx)
             }),
         )
-        .child(icon(IconName::Folder, Size::Medium, t.colors.accent).flex_shrink_0())
+        .child(icon(IconName::Folder, Size::Medium, roles.on_surface_variant()).flex_shrink_0())
         .child(
             div()
                 .relative()
@@ -566,6 +565,7 @@ impl NavBar {
             return bar;
         }
         let selected = self.suggestion_index.min(self.suggestions.len().min(8).saturating_sub(1));
+        let hover_bg = roles.surface_container_highest().alpha(0.55);
         let rows = self
             .suggestions
             .iter()
@@ -575,21 +575,31 @@ impl NavBar {
                 let target = item.completion_text().to_owned();
                 let label = SharedString::from(target.clone());
                 let is_selected = index == selected;
+                let row_icon_color = if is_selected {
+                    roles.primary()
+                } else {
+                    roles.on_surface_variant()
+                };
                 div()
                     .id(("nav-suggestion", index))
                     .w_full()
+                    .h(px(44.))
                     .flex()
                     .items_center()
                     .gap(t.spacing.md)
-                    .px(t.spacing.md)
-                    .py(t.spacing.sm)
-                    .rounded(t.radius.md)
+                    .px(t.spacing.lg)
+                    .rounded_full()
                     .cursor_pointer()
                     .text_size(t.typography.md.size)
                     .line_height(t.typography.md.line_height)
+                    .font_weight(if is_selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        t.typography.md.weight
+                    })
                     .text_color(t.colors.foreground)
                     .when(is_selected, |el| el.bg(t.colors.selection))
-                    .when(!is_selected, |el| el.hover(|s| s.bg(t.colors.muted.alpha(0.65))))
+                    .when(!is_selected, |el| el.hover(move |s| s.bg(hover_bg)))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         cx.stop_propagation();
@@ -598,7 +608,7 @@ impl NavBar {
                         });
                         this.dispatch(NavCommand::ConfirmLocation, window, cx);
                     }))
-                    .child(icon(IconName::Folder, Size::Medium, t.colors.accent).flex_shrink_0())
+                    .child(icon(IconName::Folder, Size::Medium, row_icon_color).flex_shrink_0())
                     .child(div().flex_1().min_w_0().truncate().child(label))
             });
         div()
@@ -648,18 +658,18 @@ impl NavBar {
                     div()
                         .id("nav-suggestions-popup")
                         .absolute()
-                        .top(px(42.))
+                        .top(px(46.))
                         .left_0()
                         .right_0()
                         .flex()
                         .flex_col()
-                        .gap(t.spacing.xxs)
-                        .p(t.spacing.xs)
-                        .rounded(t.radius.md)
-                        .bg(t.colors.surface)
+                        .gap(t.spacing.xs)
+                        .p(t.spacing.sm)
+                        .rounded(t.radius.xl)
+                        .bg(roles.surface_container_high())
                         .border_1()
-                        .border_color(t.colors.border)
-                        .shadow_md()
+                        .border_color(roles.outline_variant().alpha(0.35))
+                        .shadow_lg()
                         .children(rows),
                 )
                 .with_priority(1),

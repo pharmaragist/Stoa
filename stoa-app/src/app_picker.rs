@@ -2,16 +2,16 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext as _, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight,
+    App, AppContext as _, ClickEvent, Context, Entity, FocusHandle, Focusable,
     ImageSource, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
     ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     div, img, px,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::{IconName, Sizable as _, Size, h_flex};
+use gpui_component::input::{InputEvent, InputState};
+use gpui_component::{IconName, h_flex};
 
 use crate::actions::{Cancel as CancelDialogAction, Confirm as ConfirmDialogAction};
+use crate::chrome::{render_panel_header, render_panel_search_field};
 use crate::open_with::App as OpenWithApp;
 use crate::system_icons;
 
@@ -143,70 +143,54 @@ impl Render for AppPicker {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = crate::theme::semantic_tokens(cx);
         let spacing = &tokens.spacing;
-        let hover = tokens.colors.muted.alpha(0.65);
+        let hover = tokens.colors.muted.alpha(0.5);
         let active_bg = tokens.colors.selection;
         let empty = self.visible.is_empty();
-        let count = self.visible.len();
         let selected = self.selected;
 
         let rows = self.visible.iter().enumerate().map(|(index, app)| {
             let choice = app.clone();
             let right_click_choice = app.clone();
             let icon = app.icon.as_deref().map(system_icons::icon_resource);
-            let show_sep = index + 1 < count;
             let is_selected = index == selected;
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .child(
-                    h_flex()
-                        .id(("app-picker-row", index))
-                        .w_full()
-                        .items_center()
-                        .gap(spacing.md)
-                        .px(spacing.md)
-                        .py(spacing.md)
-                        .rounded(tokens.radius.lg)
-                        .cursor_pointer()
-                        .when(is_selected, |this| this.bg(active_bg))
-                        .when(!is_selected, |this| this.hover(move |s| s.bg(hover)))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            this.choose(&choice, window, cx);
-                        }))
-                        .on_aux_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                            if event.is_secondary() {
-                                this.choose(&right_click_choice, window, cx);
-                            }
-                        }))
-                        .when_some(icon, |this, icon| {
-                            this.child(
-                                img(ImageSource::Resource(icon))
-                                    .w(px(40.))
-                                    .h(px(40.))
-                                    .flex_none(),
-                            )
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(tokens.typography.lg.size)
-                                .line_height(tokens.typography.lg.line_height)
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(app.name.clone()),
-                        ),
-                )
-                .when(show_sep, |this| {
+            h_flex()
+                .id(("app-picker-row", index))
+                .mx(spacing.md)
+                .px(spacing.lg)
+                .py(spacing.sm)
+                .items_center()
+                .gap(spacing.md)
+                .rounded(tokens.radius.full)
+                .cursor_pointer()
+                .when(is_selected, |this| this.bg(active_bg))
+                .when(!is_selected, |this| this.hover(move |s| s.bg(hover)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.choose(&choice, window, cx);
+                }))
+                .on_aux_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    if event.is_secondary() {
+                        this.choose(&right_click_choice, window, cx);
+                    }
+                }))
+                .when_some(icon, |this, icon| {
                     this.child(
-                        div()
-                            .h(spacing.hairline)
-                            .ml(px(40.) + spacing.md + spacing.sm)
-                            .mr(spacing.sm)
-                            .bg(tokens.colors.border.opacity(0.65)),
+                        img(ImageSource::Resource(icon))
+                            .w(px(36.))
+                            .h(px(36.))
+                            .flex_none(),
                     )
                 })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(tokens.typography.lg.size)
+                        .line_height(tokens.typography.lg.line_height)
+                        .font_weight(tokens.typography.md.weight)
+                        .text_color(tokens.colors.foreground)
+                        .child(app.name.clone()),
+                )
         });
 
         div()
@@ -214,10 +198,11 @@ impl Render for AppPicker {
             .size_full()
             .min_h_0()
             .min_w_0()
-            .p(spacing.lg)
+            .pt(spacing.md)
             .flex()
             .flex_col()
             .gap(spacing.md)
+            .bg(tokens.colors.surface)
             .text_color(tokens.colors.foreground)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &CancelDialogAction, window, cx| {
@@ -247,71 +232,31 @@ impl Render for AppPicker {
                     _ => {}
                 }
             }))
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap(spacing.sm)
-                    .child(
-                        Button::new("app-picker-back")
-                            .icon(IconName::ArrowLeft)
-                            .ghost()
-                            .with_size(Size::Medium)
-                            .rounded_full()
-                            .tooltip("Back")
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.close(window, cx);
-                            })),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(tokens.typography.xl.size)
-                                    .line_height(tokens.typography.xl.line_height)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(self.title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(tokens.typography.md.size)
-                                    .line_height(tokens.typography.md.line_height)
-                                    .text_color(tokens.colors.muted_foreground)
-                                    .child(self.subtitle.clone()),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .pb(spacing.xs)
-                    .border_b(spacing.hairline)
-                    .border_color(tokens.colors.border)
-                    .child(
-                        Input::new(&self.input)
-                            .appearance(false)
-                            .bordered(false)
-                            .focus_bordered(false)
-                            .with_size(Size::Large)
-                            .px_0()
-                            .w_full(),
-                    ),
-            )
+            .child(render_panel_header(
+                "app-picker-back",
+                self.title.clone(),
+                Some(self.subtitle.clone()),
+                &tokens,
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.close(window, cx);
+                }),
+            ))
+            .child(render_panel_search_field(
+                &self.input,
+                Some(IconName::Search),
+                &tokens,
+            ))
             .child(
                 div()
                     .id("app-picker-list")
                     .flex_1()
                     .min_h_0()
+                    .pb(spacing.xl)
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll_handle)
                     .flex()
                     .flex_col()
+                    .gap(spacing.xs)
                     .when(empty, |list| {
                         list.child(crate::chrome::placeholder(
                             &tokens,

@@ -4,6 +4,136 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{Icon, Selectable as _, Sizable as _, Size};
 
 impl Workspace {
+    fn mutate_setting(&mut self, cx: &mut Context<Self>, apply: impl FnOnce(&mut SettingsSnapshot)) {
+        let mut next = self.settings.snapshot();
+        apply(&mut next);
+        self.settings.update(next);
+        self.settings.queue_write(cx.background_executor());
+        self.apply_visual_settings(self.settings.snapshot(), cx);
+    }
+
+    fn navigate_opt_dir(&mut self, dir: Option<PathBuf>, label: &str, cx: &mut Context<Self>) {
+        if let Some(path) = dir {
+            self.navigate_path(&path, cx);
+        } else {
+            self.report(MessageKind::Warning, format!("{label} folder unavailable"), cx);
+        }
+    }
+
+    pub(super) fn open_disk_cleanup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dir = self.current_dir(cx);
+        self.open_disk_cleanup_for(
+            dir,
+            stoa_app::disk_cleanup::CleanupScope::SafeCaches,
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn open_disk_cleanup_for(
+        &mut self,
+        dir: PathBuf,
+        initial_scope: stoa_app::disk_cleanup::CleanupScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.operations_open {
+            self.operations_open = false;
+            cx.notify();
+        }
+        let weak_open = cx.entity().downgrade();
+        let weak_close = weak_open.clone();
+        let handle = self.window;
+        self.preview.update(cx, |preview, cx| {
+            preview.show_disk_cleanup(
+                dir,
+                initial_scope,
+                window,
+                cx,
+                move |path, _, app_cx| {
+                    let target_dir = if path.is_dir() {
+                        path
+                    } else {
+                        path.parent().map(Path::to_path_buf).unwrap_or(path)
+                    };
+                    defer_with_window(
+                        app_cx,
+                        handle,
+                        weak_open.clone(),
+                        move |this, window, cx| {
+                            this.open_path_deferred(target_dir, true, cx);
+                            this.focus_list(window, cx);
+                        },
+                    );
+                },
+                move |app_cx| {
+                    defer_with_window(
+                        app_cx,
+                        handle,
+                        weak_close.clone(),
+                        |this, window, cx| {
+                            this.focus_list(window, cx);
+                        },
+                    );
+                },
+            );
+        });
+    }
+
+    fn sync_sidebar_auto_collapse(
+        &mut self,
+        window: &Window,
+        tokens: &gpui_component::SemanticThemeTokens,
+        right_width_steps: Option<f32>,
+    ) {
+        let snapshot = self.settings.snapshot();
+        if !snapshot.auto_collapse_sidebar {
+            return;
+        }
+        let viewport_w = window.viewport_size().width;
+        if viewport_w <= px(0.) {
+            return;
+        }
+        let step_px = tokens.spacing.xxl;
+        let sidebar_w = step_px * snapshot.sidebar_width;
+        let right_w = right_width_steps.map_or(px(0.), |steps| step_px * steps);
+        let actions_w = px(50.);
+        let main_if_open = viewport_w - actions_w - right_w - sidebar_w;
+
+        let active_tab = self.tabs.active();
+        let horizontal_split = active_tab.split()
+            && !active_tab.zoomed()
+            && matches!(
+                active_tab.layout(),
+                stoa_app::tabs::LayoutNode::Split {
+                    axis: stoa_app::tabs::SplitAxis::Horizontal,
+                    ..
+                }
+            );
+        let (collapse_at, expand_at) = if horizontal_split {
+            (px(680.), px(740.))
+        } else {
+            (px(480.), px(540.))
+        };
+        let is_narrow = if self.sidebar_open {
+            main_if_open < collapse_at
+        } else {
+            main_if_open < expand_at
+        };
+
+        // Edge-triggered so a manual toggle while narrow is never immediately overridden.
+        if is_narrow && !self.sidebar_narrow {
+            if self.sidebar_open {
+                self.sidebar_open = false;
+                self.sidebar_auto_collapsed = true;
+            }
+        } else if !is_narrow && self.sidebar_narrow && !self.sidebar_open && self.sidebar_auto_collapsed {
+            self.sidebar_open = true;
+            self.sidebar_auto_collapsed = false;
+        }
+        self.sidebar_narrow = is_narrow;
+    }
+
     fn render_actions_strip(
         &self,
         tokens: &gpui_component::SemanticThemeTokens,
@@ -25,7 +155,7 @@ impl Workspace {
         let current = self.current_dir(cx);
         let (quick_places, quick_drives): (
             Vec<(&'static str, &'static str, PathBuf)>,
-            Vec<(&'static str, &'static str, PathBuf)>,
+            Vec<(SharedString, SharedString, PathBuf)>,
         ) = if self.sidebar_open {
             (Vec::new(), Vec::new())
         } else {
@@ -67,14 +197,19 @@ impl Workspace {
                     p,
                 ));
             }
-            let drives = vec![(
-                "File System",
-                stoa_app::system_icons::SIDEBAR_HARD_DRIVE_ICON,
-                PathBuf::from("/"),
-            )];
+            let drives = self.sidebar.read(cx).quick_drives();
+            let drives = if drives.is_empty() {
+                vec![(
+                    SharedString::new_static("File System"),
+                    SharedString::new_static(stoa_app::system_icons::SIDEBAR_HARD_DRIVE_ICON),
+                    PathBuf::from("/"),
+                )]
+            } else {
+                drives
+            };
             (places, drives)
         };
-        let path_icon = |path: &'static str, active: bool| {
+        let path_icon = |path: SharedString, active: bool| {
             Icon::default()
                 .path(path)
                 .w(px(18.))
@@ -95,6 +230,10 @@ impl Workspace {
             .bg(tokens.colors.surface)
             .child(
                 div()
+                    .id("actions-quick-nav")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
                     .flex()
                     .flex_col()
                     .items_center()
@@ -115,7 +254,7 @@ impl Workspace {
                                 cx.stop_propagation();
                                 this.open_path_deferred(path.clone(), false, cx);
                             }))
-                            .child(path_icon(icon_path, active))
+                            .child(path_icon(SharedString::new_static(icon_path), active))
                     }))
                     .when(has_quick_nav, |col| {
                         col.child(
@@ -188,6 +327,20 @@ impl Workspace {
                                 .border_color(tokens.colors.surface),
                         )
                     }),
+            )
+            .child(
+                Button::new("actions-disk-cleanup")
+                    .ghost()
+                    .with_size(Size::Small)
+                    .w(px(36.))
+                    .h(px(36.))
+                    .rounded_full()
+                    .tooltip("Disk cleanup")
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.open_disk_cleanup(window, cx);
+                    }))
+                    .child(icon(gpui_kit_assets::IconName::Broom, false)),
             )
             .child(
                 Button::new("actions-new-folder")
@@ -317,12 +470,15 @@ impl Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = std::rc::Rc::new(stoa_app::theme::semantic_tokens(cx));
         let preview_visible = self.preview.read(cx).visible();
-        let right_width = tokens.spacing.xxl * self.preview.read(cx).width_steps();
+        let right_steps = self.preview.read(cx).width_steps();
+        let right_open = self.operations_open || preview_visible;
+        self.sync_sidebar_auto_collapse(window, &tokens, right_open.then_some(right_steps));
+        let right_width = tokens.spacing.xxl * right_steps;
         let grid = self.settings.snapshot().view_mode == ViewMode::Grid;
-        let right_panel = if self.operations_open || preview_visible {
+        let right_panel = if right_open {
             let panel: AnyElement = if self.operations_open {
                 self.operations_view.clone().into_any_element()
             } else {
@@ -450,6 +606,17 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this: &mut Self, _: &actions::StartFilter, window, cx| {
                     this.begin_filter(window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::OpenDiskCleanup, window, cx| {
+                    this.open_disk_cleanup(window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::Refresh, _, cx| {
+                    this.list.update(cx, |list, cx| list.refresh(cx));
+                    this.sync_entries(cx);
                 }),
             )
             .on_action(
@@ -696,6 +863,115 @@ impl Render for Workspace {
                 }),
             )
             .on_action(
+                cx.listener(|this: &mut Self, _: &actions::ToggleIcons, _, cx| {
+                    this.mutate_setting(cx, |s| s.show_icons = !s.show_icons);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::ToggleThumbnails, _, cx| {
+                    this.mutate_setting(cx, |s| s.show_thumbnails = !s.show_thumbnails);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::ToggleFolderThumbnails, _, cx| {
+                    this.mutate_setting(cx, |s| {
+                        s.show_folder_thumbnails = !s.show_folder_thumbnails
+                    });
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::ToggleStatusBar, _, cx| {
+                    this.mutate_setting(cx, |s| s.show_status_bar = !s.show_status_bar);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::ToggleBreadcrumbs, _, cx| {
+                    this.mutate_setting(cx, |s| {
+                        s.always_show_breadcrumbs = !s.always_show_breadcrumbs
+                    });
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::ToggleReducedMotion, _, cx| {
+                    this.mutate_setting(cx, |s| s.reduced_motion = !s.reduced_motion);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::ToggleOperations, _, cx| {
+                    this.toggle_operations(cx);
+                }),
+            )
+            .on_action(cx.listener(|this: &mut Self, _: &actions::ZoomIn, _, cx| {
+                this.mutate_setting(cx, |s| *s.active_scale_mut() += 0.1);
+            }))
+            .on_action(cx.listener(|this: &mut Self, _: &actions::ZoomOut, _, cx| {
+                this.mutate_setting(cx, |s| *s.active_scale_mut() -= 0.1);
+            }))
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::ResetZoom, _, cx| {
+                    this.mutate_setting(cx, |s| *s.active_scale_mut() = 1.0);
+                }),
+            )
+            .on_action(cx.listener(|this: &mut Self, _: &actions::GoHome, _, cx| {
+                this.navigate_opt_dir(dirs::home_dir(), "Home", cx);
+            }))
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::GoDesktop, _, cx| {
+                    this.navigate_opt_dir(dirs::desktop_dir(), "Desktop", cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::GoDocuments, _, cx| {
+                    this.navigate_opt_dir(dirs::document_dir(), "Documents", cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::GoDownloads, _, cx| {
+                    this.navigate_opt_dir(dirs::download_dir(), "Downloads", cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::GoPictures, _, cx| {
+                    this.navigate_opt_dir(dirs::picture_dir(), "Pictures", cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::GoVideos, _, cx| {
+                    this.navigate_opt_dir(dirs::video_dir(), "Videos", cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::GoMusic, _, cx| {
+                    this.navigate_opt_dir(dirs::audio_dir(), "Music", cx);
+                }),
+            )
+            .on_action(cx.listener(|this: &mut Self, _: &actions::GoTrash, _, cx| {
+                let trash = dirs::data_local_dir().map(|d| d.join("Trash/files"));
+                this.navigate_opt_dir(trash, "Trash", cx);
+            }))
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::ClearSelection, _, cx| {
+                    this.list.update(cx, |list, cx| list.clear_selection(cx));
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::CopyFileNames, _, cx| {
+                    let names: Vec<String> = this
+                        .list
+                        .read(cx)
+                        .selected_entries()
+                        .into_iter()
+                        .map(|entry| entry.name.to_string_lossy().into_owned())
+                        .collect();
+                    if names.is_empty() {
+                        this.report(MessageKind::Warning, "Select items to copy names", cx);
+                        return;
+                    }
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(names.join("\n")));
+                    this.report(MessageKind::Success, "Copied file names", cx);
+                }),
+            )
+            .on_action(
                 cx.listener(|this: &mut Self, _: &actions::TogglePreview, _, cx| {
                     if this.operations_open {
                         this.operations_open = false;
@@ -751,8 +1027,134 @@ impl Render for Workspace {
                 }),
             )
             .on_action(
+                cx.listener(|this: &mut Self, _: &actions::SplitHorizontal, _, cx| {
+                    this.split_pane(stoa_app::tabs::SplitAxis::Horizontal, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::SplitVertical, _, cx| {
+                    this.split_pane(stoa_app::tabs::SplitAxis::Vertical, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::ClosePane, _, cx| {
+                    this.close_active_pane(cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::FocusPaneLeft, _, cx| {
+                    this.focus_pane_direction(stoa_app::tabs::PaneDirection::Left, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::FocusPaneRight, _, cx| {
+                    this.focus_pane_direction(stoa_app::tabs::PaneDirection::Right, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::FocusPaneUp, _, cx| {
+                    this.focus_pane_direction(stoa_app::tabs::PaneDirection::Up, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::FocusPaneDown, _, cx| {
+                    this.focus_pane_direction(stoa_app::tabs::PaneDirection::Down, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::ResizePaneLeft, _, cx| {
+                    this.resize_active_pane(stoa_app::tabs::PaneDirection::Left, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::ResizePaneRight, _, cx| {
+                    this.resize_active_pane(stoa_app::tabs::PaneDirection::Right, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::ResizePaneUp, _, cx| {
+                    this.resize_active_pane(stoa_app::tabs::PaneDirection::Up, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::ResizePaneDown, _, cx| {
+                    this.resize_active_pane(stoa_app::tabs::PaneDirection::Down, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::ToggleZoomPane, _, cx| {
+                    this.toggle_zoom_pane(cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::ToggleCommandPalette, window, cx| {
+                    this.command_palette_open = !this.command_palette_open;
+                    if this.command_palette_open {
+                        let shortcuts: Vec<(&'static str, String)> = {
+                            let keymap = this.keymap_service.read(cx);
+                            stoa_app::actions::ACTION_NAMES
+                                .iter()
+                                .copied()
+                                .filter_map(|name| {
+                                    keymap
+                                        .shortcut_label(
+                                            name,
+                                            stoa_app::keymap::KeymapContext::Global,
+                                        )
+                                        .map(|label| (name, label.to_string()))
+                                })
+                                .collect()
+                        };
+                        this.command_palette.update(cx, |palette, cx| {
+                            palette.refresh_shortcuts(|name| {
+                                shortcuts
+                                    .iter()
+                                    .find(|(n, _)| *n == name)
+                                    .map(|(_, s)| s.clone())
+                            });
+                            palette.focus_input(window, cx);
+                        });
+                        let task_ctx = stoa_app::tasks::TaskContext {
+                            dir: this.current_dir(cx),
+                            selected: this.absolute_paths(this.selected_paths(cx), cx),
+                        };
+                        let palette_weak = this.command_palette.downgrade();
+                        let ws_weak = cx.entity().downgrade();
+                        cx.spawn(async move |_, cx| {
+                            let result = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    stoa_app::tasks::load_tasks_for_context(&task_ctx)
+                                })
+                                .await;
+                            match result {
+                                Ok(tasks) => {
+                                    let _ = palette_weak.update(cx, |palette, cx| {
+                                        palette.set_tasks(tasks, cx);
+                                    });
+                                }
+                                Err(error) => {
+                                    let _ = ws_weak.update(cx, |this, cx| {
+                                        this.report(MessageKind::Warning, error, cx);
+                                    });
+                                }
+                            }
+                        })
+                        .detach();
+                    } else {
+                        this.focus_list(window, cx);
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_action(
                 cx.listener(|this: &mut Self, _: &actions::ShowSettings, window, cx| {
                     this.open_settings(window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this: &mut Self, _: &actions::ShowKeybindings, window, cx| {
+                    this.open_keybindings(window, cx);
                 }),
             )
             .on_action(
@@ -885,90 +1287,163 @@ impl Render for Workspace {
                                         ),
                                 )
                             })
-                            .child({
-                                let split = self.tabs.active().split();
-                                let mut content = div()
-                                    .id("stoa-content-stack")
+                            .child(
+                                div()
+                                    .relative()
                                     .flex_1()
                                     .min_h_0()
-                                    .flex();
-                                let pane_count = if split { 2 } else { 1 };
-                                for pane in 0..pane_count {
-                                    let pane_list = self.panes[pane].list.clone();
-                                    let pane_filter = self.panes[pane].filter.clone();
-                                    let area_id: gpui::ElementId = if pane == 0 {
-                                        gpui::ElementId::Name(SharedString::new_static("stoa-list-area"))
-                                    } else {
-                                        gpui::ElementId::Name(SharedString::from(format!("stoa-list-area-{pane}")))
-                                    };
-                                    let slot_id: gpui::ElementId = if pane == 0 {
-                                        gpui::ElementId::Name(SharedString::new_static("stoa-list-slot"))
-                                    } else {
-                                        gpui::ElementId::Name(SharedString::from(format!("stoa-list-slot-{pane}")))
-                                    };
-                                    let filter_id: gpui::ElementId = if pane == 0 {
-                                        gpui::ElementId::Name(SharedString::new_static("stoa-filter"))
-                                    } else {
-                                        gpui::ElementId::Name(SharedString::from(format!("stoa-filter-{pane}")))
-                                    };
-                                    let mut pane_area = div()
-                                        .id(area_id)
-                                        .relative()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .flex_col()
-                                        .when(grid, |area| area.p(tokens.spacing.md));
-                                    if pane == 1 {
-                                        pane_area = pane_area
-                                            .border_l(tokens.spacing.hairline)
-                                            .border_color(tokens.colors.border);
-                                    }
-                                    let width_list = pane_list.clone();
-                                    let width_tokens = tokens.clone();
-                                    pane_area = pane_area
-                                        .child(
-                                            div()
-                                                .id(slot_id)
+                                    .flex()
+                                    .flex_col()
+                                    .child({
+                                        let active_tab = self.tabs.active();
+                                        let split = active_tab.split() && !active_tab.zoomed();
+                                        let (axis, ratio_bp) = match active_tab.layout() {
+                                            stoa_app::tabs::LayoutNode::Split {
+                                                axis,
+                                                ratio_bp,
+                                                ..
+                                            } => (*axis, *ratio_bp),
+                                            stoa_app::tabs::LayoutNode::Leaf(_) => {
+                                                (stoa_app::tabs::SplitAxis::Horizontal, 5000)
+                                            }
+                                        };
+                                        let vertical =
+                                            split && axis == stoa_app::tabs::SplitAxis::Vertical;
+                                        let mut content = div()
+                                            .id("stoa-content-stack")
+                                            .flex_1()
+                                            .min_h_0()
+                                            .flex()
+                                            .when(vertical, |el| el.flex_col());
+                                        let pane_indices: [usize; 2] = if active_tab.zoomed() {
+                                            [self.active_pane, self.active_pane]
+                                        } else {
+                                            [0, 1]
+                                        };
+                                        let pane_count = if split { 2 } else { 1 };
+                                        for slot in 0..pane_count {
+                                            let pane = pane_indices[slot];
+                                            let pane_list = self.panes[pane].list.clone();
+                                            let pane_filter = self.panes[pane].filter.clone();
+                                            let area_id: gpui::ElementId = if pane == 0 {
+                                                gpui::ElementId::Name(SharedString::new_static(
+                                                    "stoa-list-area",
+                                                ))
+                                            } else {
+                                                gpui::ElementId::Name(SharedString::from(format!(
+                                                    "stoa-list-area-{pane}"
+                                                )))
+                                            };
+                                            let slot_id: gpui::ElementId = if pane == 0 {
+                                                gpui::ElementId::Name(SharedString::new_static(
+                                                    "stoa-list-slot",
+                                                ))
+                                            } else {
+                                                gpui::ElementId::Name(SharedString::from(format!(
+                                                    "stoa-list-slot-{pane}"
+                                                )))
+                                            };
+                                            let filter_id: gpui::ElementId = if pane == 0 {
+                                                gpui::ElementId::Name(SharedString::new_static(
+                                                    "stoa-filter",
+                                                ))
+                                            } else {
+                                                gpui::ElementId::Name(SharedString::from(format!(
+                                                    "stoa-filter-{pane}"
+                                                )))
+                                            };
+                                            let flex_weight = if split {
+                                                if slot == 0 {
+                                                    ratio_bp as f32 / 100.0
+                                                } else {
+                                                    (10_000 - ratio_bp) as f32 / 100.0
+                                                }
+                                            } else {
+                                                1.0
+                                            };
+                                            let mut pane_area = div()
+                                                .id(area_id)
                                                 .relative()
-                                                .flex_1()
+                                                .flex_grow(flex_weight)
+                                                .flex_basis(px(0.))
+                                                .min_w_0()
                                                 .min_h_0()
+                                                .flex()
+                                                .flex_col()
+                                                .when(grid, |area| area.p(tokens.spacing.md));
+                                            if slot == 1 {
+                                                pane_area = if vertical {
+                                                    pane_area
+                                                        .border_t(tokens.spacing.hairline)
+                                                        .border_color(tokens.colors.border)
+                                                } else {
+                                                    pane_area
+                                                        .border_l(tokens.spacing.hairline)
+                                                        .border_color(tokens.colors.border)
+                                                };
+                                            }
+                                            let width_list = pane_list.clone();
+                                            let width_tokens = tokens.clone();
+                                            pane_area = pane_area
                                                 .child(
-                                                    // Measured before the list child paints so
-                                                    // Grid column sync uses this frame's width.
-                                                    gpui::canvas(
-                                                        move |bounds, _, cx| {
-                                                            width_list.update(cx, |list, _| {
-                                                                list.set_content_width(
-                                                                    bounds.size.width,
-                                                                    &width_tokens,
-                                                                );
-                                                            });
-                                                        },
-                                                        |_, _, _, _| {},
-                                                    )
-                                                    .absolute()
-                                                    .inset_0(),
+                                                    div()
+                                                        .id(slot_id)
+                                                        .relative()
+                                                        .flex_1()
+                                                        .min_h_0()
+                                                        .child(
+                                                            // Measured before the list child paints so
+                                                            // Grid column sync uses this frame's width.
+                                                            gpui::canvas(
+                                                                move |bounds, _, cx| {
+                                                                    width_list.update(
+                                                                        cx,
+                                                                        |list, _| {
+                                                                            list.set_content_width(
+                                                                                bounds.size.width,
+                                                                                &width_tokens,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                },
+                                                                |_, _, _, _| {},
+                                                            )
+                                                            .absolute()
+                                                            .inset_0(),
+                                                        )
+                                                        .child(pane_list),
                                                 )
-                                                .child(pane_list),
-                                        )
-                                        .child(
+                                                .child(
+                                                    div()
+                                                        .id(filter_id)
+                                                        .absolute()
+                                                        .top(tokens.spacing.xs)
+                                                        .right(tokens.spacing.md)
+                                                        .w(px(320.))
+                                                        .child(pane_filter),
+                                                );
+                                            content = content.child(pane_area);
+                                        }
+                                        content
+                                    })
+                                    .when(self.settings.snapshot().show_status_bar, |stack| {
+                                        stack.child(
                                             div()
-                                                .id(filter_id)
+                                                .id("stoa-status")
                                                 .absolute()
-                                                .top(tokens.spacing.xs)
-                                                .right(tokens.spacing.md)
-                                                .w(px(320.))
-                                                .child(pane_filter),
-                                        );
-                                    content = content.child(pane_area);
-                                }
-                                content.when_some(right_panel, |stack, panel| stack.child(panel))
-                            })
-                            .child(div().id("stoa-status").child(self.status.clone())),
-                    ),
+                                                .bottom(tokens.spacing.md)
+                                                .left(tokens.spacing.md)
+                                                .child(self.status.clone()),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .when_some(right_panel, |row, panel| row.child(panel)),
             )
-            .child(self.toasts.clone());
+            .child(self.toasts.clone())
+            .when(self.command_palette_open, |root| {
+                root.child(self.command_palette.clone())
+            });
 
         root
     }

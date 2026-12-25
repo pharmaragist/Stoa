@@ -68,6 +68,22 @@ pub(crate) const SIDEBAR_NETWORK_DRIVE_ICON: &str = "system-icons/symbolic/folde
 pub(crate) const SIDEBAR_EJECT_ICON: &str = "system-icons/symbolic/media-eject-symbolic";
 pub(crate) const SIDEBAR_KDE_DEVICE_ICON: &str = "system-icons/symbolic/smartphone-symbolic";
 
+const MAX_ICON_CACHE_ENTRIES: usize = 512;
+const MAX_HAS_ICON_ENTRIES: usize = 1024;
+const MAX_VERSIONED_PATH_ENTRIES: usize = 512;
+
+fn insert_bounded<K: Eq + std::hash::Hash, V>(
+    map: &mut HashMap<K, V>,
+    max_entries: usize,
+    key: K,
+    value: V,
+) {
+    if map.len() >= max_entries && !map.contains_key(&key) {
+        map.clear();
+    }
+    map.insert(key, value);
+}
+
 static CACHE: OnceLock<RwLock<HashMap<String, Option<Vec<u8>>>>> = OnceLock::new();
 static HAS_ICON: OnceLock<RwLock<HashMap<String, bool>>> = OnceLock::new();
 static PALETTE: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
@@ -187,6 +203,45 @@ fn apply_icon_theme(cx: &mut App, theme: Option<String>) {
     invalidate_icons(cx);
 }
 
+/// Apply an app-level icon theme override (`None` falls back to KDE's theme).
+pub fn set_icon_theme_override(cx: &mut App, theme: Option<String>) {
+    let resolved = theme.or_else(kde_icon_theme);
+    apply_icon_theme(cx, resolved);
+}
+
+/// Return the currently active icon theme name.
+pub fn current_icon_theme() -> Option<String> {
+    stored_theme()
+}
+
+/// Scan standard XDG icon directories for installed themes containing `index.theme`.
+pub fn installed_icon_themes() -> Vec<String> {
+    let mut roots = vec![std::path::PathBuf::from("/usr/share/icons")];
+    if let Some(data) = dirs::data_local_dir() {
+        roots.push(data.join("icons"));
+    }
+    if let Some(home) = dirs::home_dir() {
+        roots.push(home.join(".icons"));
+    }
+    let mut themes = std::collections::BTreeSet::new();
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && path.join("index.theme").is_file() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if !name.starts_with('.') && name != "default" {
+                        themes.insert(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    themes.into_iter().collect()
+}
+
 /// Watch the directory that holds `kdeglobals`. KDE rewrites the file in place
 /// or through a rename, so the parent directory is watched and events are
 /// filtered by file name. A changed `[Icons] Theme=` drops the icon caches and
@@ -233,13 +288,12 @@ fn watch_icon_theme(cx: &mut App) {
                 .timer(std::time::Duration::from_millis(120))
                 .await;
             while rx.try_recv().is_ok() {}
-            let (theme, font) = cx
+            let theme = cx
                 .background_executor()
-                .spawn(async { (kde_icon_theme(), crate::kde::font()) })
+                .spawn(async { kde_icon_theme() })
                 .await;
             cx.update(|cx| {
                 apply_icon_theme(cx, theme);
-                crate::theme::apply_kde_font(cx, font);
             });
         }
     })
@@ -459,10 +513,12 @@ impl AssetSource for SystemIcons {
             }
         });
 
-        cache
-            .write()
-            .unwrap()
-            .insert(spec.to_owned(), bytes.clone());
+        insert_bounded(
+            &mut cache.write().unwrap(),
+            MAX_ICON_CACHE_ENTRIES,
+            spec.to_owned(),
+            bytes.clone(),
+        );
 
         Ok(Some(match bytes {
             Some(b) if !b.is_empty() => Cow::Owned(b),
@@ -487,7 +543,7 @@ fn versioned_icon(path: &str) -> SharedString {
     }
     let versioned: SharedString =
         format!("{path}?v={}", ICON_GENERATION.load(Ordering::Relaxed)).into();
-    cache.insert(path.into(), versioned.clone());
+    insert_bounded(&mut cache, MAX_VERSIONED_PATH_ENTRIES, path.into(), versioned.clone());
     versioned
 }
 
@@ -512,7 +568,7 @@ pub fn has_icon(name: &str) -> bool {
             .find()
             .is_some()
     });
-    cache.write().unwrap().insert(name.to_owned(), found);
+    insert_bounded(&mut cache.write().unwrap(), MAX_HAS_ICON_ENTRIES, name.to_owned(), found);
     found
 }
 

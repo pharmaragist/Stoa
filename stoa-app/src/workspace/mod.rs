@@ -32,10 +32,13 @@ use crate::chrome::{
 };
 use crate::clipboard::{Clipboard, Operation as ClipboardOperation};
 use crate::dialogs::{
-    ApplyOutcome, CancelRegistry, ConflictDecision, NameDialog, NameDialogToken, OperationFailure,
-    OperationId, OperationRunner, ProgressState, progress_sink_with,
+    ApplyOutcome, CancelRegistry, ConflictDecision, ItemErrorChoice, NameDialog, NameDialogToken,
+    OperationFailure, OperationId, OperationRunner, ProgressState, progress_sink_with,
+    split_removal_at,
 };
-use crate::dialogs::{open_conflict_dialog, open_delete_confirmation, open_error_dialog};
+use crate::dialogs::{
+    open_conflict_dialog, open_delete_confirmation, open_error_dialog, open_item_error_dialog,
+};
 use crate::dnd::{DndController, DndEvent};
 use crate::extensions::ExtensionRegistry;
 use crate::filter::{BackendFilter, FilterBar, FilterEvent, SelectionSnapshot};
@@ -45,9 +48,7 @@ use crate::nav::{HistoryState, NavBar, NavCommand, NavEvent, NavSnapshot};
 use crate::open_with;
 use crate::path_memory::PathMemory;
 use crate::preview::{PreviewEvent, PreviewView};
-use crate::settings::{
-    OpenSettingsWindow, SettingsEvent, SettingsSnapshot, SettingsStore, open_settings_window,
-};
+use crate::settings::{SettingsSnapshot, SettingsStore};
 use crate::sidebar::{SidebarEvent, SidebarView};
 use crate::tabs::Tabs;
 use stoa_core::api::{
@@ -113,11 +114,14 @@ pub struct Workspace {
     toasts: Entity<ToastCenter>,
     keymap_service: Entity<KeymapService>,
     settings: SettingsStore,
-    settings_window: Option<OpenSettingsWindow>,
     extensions: Arc<ExtensionRegistry>,
     sidebar: Entity<SidebarView>,
     sidebar_open: bool,
+    sidebar_auto_collapsed: bool,
+    sidebar_narrow: bool,
     preview: Entity<PreviewView>,
+    command_palette: Entity<stoa_app::command_palette::CommandPalette>,
+    command_palette_open: bool,
     operations_view: Entity<OperationsView>,
     operations_open: bool,
     right_resize: Option<RightResizeGesture>,
@@ -132,11 +136,19 @@ pub struct Workspace {
     runner: OperationRunner,
     canceller: Arc<CancelRegistry>,
     active_operation: Option<OperationId>,
+    active_op: Option<Operation>,
     undo_tokens: Vec<UndoToken>,
     operation_waiters: Vec<tokio::sync::oneshot::Sender<()>>,
     dnd: Entity<DndController>,
     clipboard: Clipboard,
     pending: VecDeque<Operation>,
+    pending_journal_ids: VecDeque<(Option<u64>, bool)>,
+    active_journal_id: Option<u64>,
+    active_resumed: bool,
+    operations_journal: stoa_app::operations_journal::OperationsJournal,
+    unfinished_operations: Vec<stoa_app::operations_journal::SavedOperation>,
+    skip_removal_errors: bool,
+    skipped_removal_count: usize,
     watch_tx: tokio::sync::mpsc::UnboundedSender<(u64, PathBuf)>,
     watch_generation: u64,
     watch_ids: [u64; 2],
@@ -178,7 +190,51 @@ impl Workspace {
         let sidebar = cx.new(|cx| SidebarView::new(window, sidebar_registry, cx));
         sidebar.update(cx, |sidebar, _cx| sidebar.set_settings(settings.clone()));
         let preview = cx.new(|cx| PreviewView::new(thumbnails.clone(), window, cx));
-        let operations_view = cx.new(|_| OperationsView::new());
+        let workspace_entity = cx.entity().downgrade();
+        let command_palette = cx.new(|cx| {
+            let mut palette = stoa_app::command_palette::CommandPalette::new(window, cx);
+            let close_entity = workspace_entity.clone();
+            palette.set_on_close(move |window, cx| {
+                let _ = close_entity.update(cx, |this, cx| {
+                    this.command_palette_open = false;
+                    this.focus_list(window, cx);
+                    cx.notify();
+                });
+            });
+            let task_entity = workspace_entity.clone();
+            palette.set_on_run_task(move |task, _, cx| {
+                let _ = task_entity.update(cx, |_this, cx| {
+                    let weak = cx.entity().downgrade();
+                    cx.spawn(async move |_, cx| {
+                        let result = cx
+                            .background_executor()
+                            .spawn(async move { stoa_app::tasks::run_task(&task) })
+                            .await;
+                        let _ = weak.update(cx, |this, cx| match result {
+                            Ok(Some(message)) => {
+                                this.report(MessageKind::Info, message, cx);
+                                this.list.update(cx, |list, cx| list.refresh(cx));
+                                this.sync_entries(cx);
+                            }
+                            Ok(None) => {}
+                            Err(error) => this.report_error(&error, cx),
+                        });
+                    })
+                    .detach();
+                });
+            });
+            palette
+        });
+        let (operations_journal, unfinished_operations) =
+            stoa_app::operations_journal::OperationsJournal::load_default();
+        let has_unfinished = !unfinished_operations.is_empty();
+        let operations_view = cx.new(|cx| {
+            let mut view = OperationsView::new();
+            if !unfinished_operations.is_empty() {
+                view.set_unfinished(&unfinished_operations, cx);
+            }
+            view
+        });
         let status_backend = backend.clone();
         let status = cx.new(|_| StatusView::new(status_backend, Arc::new(SystemFreeSpace)));
         let toasts = cx.new(|_| ToastCenter::new());
@@ -200,13 +256,16 @@ impl Workspace {
             toasts,
             keymap_service,
             settings,
-            settings_window: None,
             extensions,
             sidebar,
             sidebar_open: true,
+            sidebar_auto_collapsed: false,
+            sidebar_narrow: false,
             preview,
+            command_palette,
+            command_palette_open: false,
             operations_view,
-            operations_open: false,
+            operations_open: has_unfinished,
             right_resize: None,
             path_memory: PathMemory::new(PathMemory::default_path()),
             navigation_epoch: 0,
@@ -219,11 +278,19 @@ impl Workspace {
             runner,
             canceller,
             active_operation: None,
+            active_op: None,
             undo_tokens: Vec::new(),
             operation_waiters: Vec::new(),
             dnd,
             clipboard: Clipboard::new(),
             pending: VecDeque::new(),
+            pending_journal_ids: VecDeque::new(),
+            active_journal_id: None,
+            active_resumed: false,
+            operations_journal,
+            unfinished_operations,
+            skip_removal_errors: false,
+            skipped_removal_count: 0,
             watch_tx,
             watch_generation: 0,
             watch_ids: [0; 2],
@@ -365,11 +432,25 @@ impl Workspace {
         self.subscriptions.push(cx.subscribe(
             &self.operations_view,
             |this: &mut Self, _, event: &OperationsEvent, cx| match event {
+                OperationsEvent::Pause => {
+                    if let Some(id) = this.active_operation {
+                        this.pause_operation(id, true, cx);
+                    }
+                }
+                OperationsEvent::Resume => {
+                    if let Some(id) = this.active_operation {
+                        this.pause_operation(id, false, cx);
+                    }
+                }
                 OperationsEvent::Cancel => {
                     if let Some(id) = this.active_operation {
                         this.cancel_operation(id, cx);
                     }
                 }
+                OperationsEvent::ResumeSaved(id) => this.resume_saved_operation(*id, cx),
+                OperationsEvent::DiscardSaved(id) => this.discard_saved_operation(*id, cx),
+                OperationsEvent::ResumeAllSaved => this.resume_all_saved(cx),
+                OperationsEvent::DiscardAllSaved => this.discard_all_saved(cx),
             },
         ));
     }

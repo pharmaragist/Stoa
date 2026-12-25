@@ -845,8 +845,21 @@ impl ProgressState {
             OperationState::Queued => {}
             OperationState::Running => {
                 self.state = OperationState::Running;
+                if progress.total > 0 {
+                    self.total = progress.total;
+                }
                 self.done = progress.done.min(self.total);
                 self.path = progress.path;
+            }
+            OperationState::Paused => {
+                self.state = OperationState::Paused;
+                if progress.total > 0 {
+                    self.total = progress.total;
+                }
+                self.done = progress.done.min(self.total);
+                if progress.path.is_some() {
+                    self.path = progress.path;
+                }
             }
             OperationState::Cancelled => {
                 self.state = OperationState::Cancelled;
@@ -865,6 +878,26 @@ impl ProgressState {
             }
         }
         *self != previous
+    }
+
+    pub fn set_paused(&mut self, paused: bool) -> bool {
+        if self.is_terminal() {
+            return false;
+        }
+        let target = if paused {
+            OperationState::Paused
+        } else {
+            OperationState::Running
+        };
+        if self.state == target {
+            return false;
+        }
+        self.state = target;
+        true
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.state == OperationState::Paused
     }
 
     pub fn cancel(&mut self) -> bool {
@@ -910,6 +943,7 @@ impl ProgressState {
         match self.state {
             OperationState::Queued => "Queued",
             OperationState::Running => "Running",
+            OperationState::Paused => "Paused",
             OperationState::Cancelled => "Cancelled",
             OperationState::Failed => "Failed",
             OperationState::Done => "Done",

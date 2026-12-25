@@ -22,6 +22,20 @@ const COPY_SUFFIX: &str = " (copy)";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApplyOutcome {
     Done(Vec<UndoToken>),
+    /// An elevated retry succeeded on the failing item; `remaining` still
+    /// needs to run unprivileged.
+    DoneWithRemaining {
+        tokens: Vec<UndoToken>,
+        remaining: Operation,
+    },
+    /// A trash/delete stopped on a failing item. `remaining` holds untouched
+    /// items from the same batch; `retry_elevated` holds the single failing
+    /// item when retrying as administrator is possible.
+    ItemFailed {
+        failure: OperationFailure,
+        retry_elevated: Option<Operation>,
+        remaining: Option<Operation>,
+    },
     Cancelled,
 }
 
@@ -87,6 +101,17 @@ impl OperationRunner {
         })
     }
 
+    /// Retry a denied operation once with pkexec. No undo token is produced:
+    /// the privileged step is not reversible by the unprivileged backend.
+    pub fn apply_elevated(
+        &self,
+        operation: &Operation,
+        resolution: ConflictResolution,
+        sink: &ProgressSink,
+    ) -> Result<ApplyOutcome, OperationFailure> {
+        self.elevated_apply(operation, resolution, sink)
+    }
+
     /// A denial is retried once with pkexec. No undo token is produced: the
     /// privileged step is not reversible by the unprivileged backend.
     fn elevated_apply(
@@ -116,7 +141,7 @@ impl OperationRunner {
                 Err(OperationFailure::new(
                     operation_label(operation),
                     path,
-                    format!("Elevation failed: {error}"),
+                    error,
                 ))
             }
         }
@@ -198,18 +223,31 @@ impl OperationRunner {
             report_cancelled(&sink, total, 0, operation_path(&resolved.operation));
             return Ok(ApplyOutcome::Cancelled);
         }
+        let pause = self.canceller.pause_handle(id);
         let options = ApplyOptions {
             resolution: plan_resolution(&decisions),
             cancel: cancel.clone(),
+            pause,
         };
         let path = operation_path(&resolved.operation);
         let last_done = Arc::new(AtomicU64::new(0));
+        let last_path = Arc::new(Mutex::new(None::<PathBuf>));
         let sink_path = path.clone();
         let sink_last_done = last_done.clone();
+        let sink_last_path = last_path.clone();
         let step_sink = sink.clone();
         let wrapped: ProgressSink = Arc::new(move |update| {
-            let done = update.done.min(total);
+            let (done, reported_total) = if update.total > 0 {
+                (update.done.min(update.total), update.total)
+            } else {
+                (update.done.min(total), total)
+            };
             sink_last_done.store(done, Ordering::Relaxed);
+            if let Some(p) = &update.path {
+                *sink_last_path
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(p.clone());
+            }
             let state = match update.state {
                 OperationState::Done => OperationState::Running,
                 other => other,
@@ -217,7 +255,7 @@ impl OperationRunner {
             step_sink(Progress {
                 state,
                 done,
-                total,
+                total: reported_total,
                 path: update.path.or_else(|| sink_path.clone()),
             });
         });
@@ -240,18 +278,56 @@ impl OperationRunner {
                 });
                 Ok(ApplyOutcome::Cancelled)
             }
-            Err(CoreError::PermissionDenied(_)) if !is_cancelled(&cancel) => {
-                self.elevated_apply(&resolved.operation, plan_resolution(&decisions), &sink)
+            Err(CoreError::PermissionDenied(denied_path)) if !is_cancelled(&cancel) => {
+                let resolution = plan_resolution(&decisions);
+                if let Some((current, remaining)) =
+                    split_removal_at(&resolved.operation, last_done.load(Ordering::Relaxed), Some(&denied_path))
+                {
+                    match self.elevated_apply(&current, resolution, &sink) {
+                        Ok(ApplyOutcome::Done(tokens)) => match remaining {
+                            Some(remaining) => {
+                                Ok(ApplyOutcome::DoneWithRemaining { tokens, remaining })
+                            }
+                            None => Ok(ApplyOutcome::Done(tokens)),
+                        },
+                        Ok(other) => Ok(other),
+                        Err(failure) => Ok(ApplyOutcome::ItemFailed {
+                            failure,
+                            retry_elevated: Some(current),
+                            remaining,
+                        }),
+                    }
+                } else {
+                    self.elevated_apply(&resolved.operation, resolution, &sink)
+                }
             }
             Err(error) => {
-                let failure = OperationFailure::from_core(&resolved.operation, &error);
+                let done = last_done.load(Ordering::Relaxed);
+                let failed_path = last_path
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                let mut failure = OperationFailure::from_core(&resolved.operation, &error);
+                if let Some(p) = failed_path.as_ref() {
+                    failure.path = Some(p.clone());
+                }
                 sink(Progress {
                     state: OperationState::Failed,
-                    done: last_done.load(Ordering::Relaxed),
+                    done,
                     total,
-                    path,
+                    path: failed_path.clone().or(path),
                 });
-                Err(failure)
+                if let Some((_current, Some(remaining))) =
+                    split_removal_at(&resolved.operation, done, failed_path.as_deref())
+                {
+                    Ok(ApplyOutcome::ItemFailed {
+                        failure,
+                        retry_elevated: None,
+                        remaining: Some(remaining),
+                    })
+                } else {
+                    Err(failure)
+                }
             }
         }
     }
@@ -526,6 +602,34 @@ fn plan_resolution(decisions: &[ConflictDecision]) -> ConflictResolution {
         .find(|decision| decision.action == ConflictAction::Overwrite)
         .map(|decision| decision.action.resolution())
         .unwrap_or_default()
+}
+
+pub fn split_removal_at(
+    operation: &Operation,
+    done: u64,
+    failed_path: Option<&Path>,
+) -> Option<(Operation, Option<Operation>)> {
+    let (paths, is_trash) = match operation {
+        Operation::Trash { paths } => (paths, true),
+        Operation::Delete { paths } => (paths, false),
+        _ => return None,
+    };
+    if paths.is_empty() {
+        return None;
+    }
+    let index = failed_path
+        .and_then(|target| paths.iter().position(|p| p == target))
+        .unwrap_or_else(|| (done as usize).min(paths.len() - 1));
+    let wrap = |slice: Vec<PathBuf>| {
+        if is_trash {
+            Operation::Trash { paths: slice }
+        } else {
+            Operation::Delete { paths: slice }
+        }
+    };
+    let current = wrap(vec![paths[index].clone()]);
+    let remaining = (index + 1 < paths.len()).then(|| wrap(paths[index + 1..].to_vec()));
+    Some((current, remaining))
 }
 
 fn operation_paths(operation: &Operation) -> Vec<PathBuf> {
@@ -902,5 +1006,30 @@ mod tests {
             path: None,
         });
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn split_removal_at_matches_failed_path_or_done_index() {
+        let a = PathBuf::from("/dir/a");
+        let b = PathBuf::from("/dir/b");
+        let c = PathBuf::from("/dir/c");
+        let op = Operation::Delete {
+            paths: vec![a.clone(), b.clone(), c.clone()],
+        };
+        let (current, remaining) = split_removal_at(&op, 1, Some(&b)).expect("split");
+        assert_eq!(current, Operation::Delete { paths: vec![b] });
+        assert_eq!(remaining, Some(Operation::Delete { paths: vec![c.clone()] }));
+
+        let (current, remaining) = split_removal_at(&op, 2, None).expect("split last");
+        assert_eq!(current, Operation::Delete { paths: vec![c] });
+        assert_eq!(remaining, None);
+
+        let trash = Operation::Trash { paths: vec![a.clone()] };
+        let (current, remaining) = split_removal_at(&trash, 0, Some(&a)).expect("split single");
+        assert_eq!(current, trash);
+        assert_eq!(remaining, None);
+
+        let copy = Operation::Copy { from: a.clone(), to: a };
+        assert!(split_removal_at(&copy, 0, None).is_none());
     }
 }

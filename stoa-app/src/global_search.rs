@@ -1,5 +1,6 @@
 //! Lightweight global search panel (Ctrl+Shift+F) embedded in the right sidebar:
-//! search file names across Home, Home & Root, or search inside files (IDE-style).
+//! search by file/folder name or inside file contents, scoped to the current
+//! folder or Home (Global). Root (`/`) is never searched.
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
@@ -14,16 +15,18 @@ use gpui::{
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
     px,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::tab::{Tab, TabBar};
-use gpui_component::{Icon, IconName, Sizable as _, Size, h_flex};
+use gpui_component::checkbox::Checkbox;
+use gpui_component::input::{InputEvent, InputState};
+use gpui_component::{ActiveTheme as _, IconName, h_flex};
+
+use crate::chrome::{
+    SidebarPillState, render_panel_header, render_panel_search_field, render_pill_tabs,
+};
 
 const MAX_RESULTS: usize = 80;
 const MAX_FILE_BYTES: u64 = 512 * 1024;
 const MAX_LINES_PER_FILE: usize = 2000;
 const DEBOUNCE: Duration = Duration::from_millis(150);
-const SKIP_ROOT_DIRS: &[&str] = &["proc", "sys", "dev", "run", "tmp"];
 const SKIP_HEAVY_DIRS: &[&str] = &[
     ".git",
     "node_modules",
@@ -38,28 +41,21 @@ const SKIP_HEAVY_DIRS: &[&str] = &[
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SearchScope {
     #[default]
-    Home,
-    HomeAndRoot,
+    ByName,
     InsideFiles,
 }
 
-impl SearchScope {
-    const ALL: [Self; 3] = [Self::Home, Self::HomeAndRoot, Self::InsideFiles];
+const SCOPE_LABELS: &[&str] = &["By Name", "Inside Files"];
 
-    fn label(self) -> &'static str {
-        match self {
-            Self::Home => "Home",
-            Self::HomeAndRoot => "Home & Root",
-            Self::InsideFiles => "Inside Files",
-        }
-    }
+impl SearchScope {
+    const ALL: [Self; 2] = [Self::ByName, Self::InsideFiles];
 }
 
 #[derive(Clone, Debug)]
 struct SearchHit {
     path: PathBuf,
     display_path: SharedString,
-    line_no: Option<usize>,
+    line_label: Option<SharedString>,
     before: SharedString,
     matched: SharedString,
     after: SharedString,
@@ -76,6 +72,8 @@ pub struct SearchOptions {
 
 pub struct GlobalSearchView {
     scope: SearchScope,
+    scope_pill: SidebarPillState,
+    global: bool,
     options: SearchOptions,
     input: Entity<InputState>,
     focus_handle: FocusHandle,
@@ -113,7 +111,9 @@ impl GlobalSearchView {
                 }
             });
             Self {
-                scope: SearchScope::Home,
+                scope: SearchScope::ByName,
+                scope_pill: SidebarPillState::new(0),
+                global: false,
                 options,
                 input,
                 focus_handle: cx.focus_handle(),
@@ -141,6 +141,13 @@ impl GlobalSearchView {
         }
     }
 
+    fn set_global(&mut self, global: bool, cx: &mut Context<Self>) {
+        if self.global != global {
+            self.global = global;
+            self.schedule_search(true, cx);
+        }
+    }
+
     fn schedule_search(&mut self, immediate: bool, cx: &mut Context<Self>) {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
@@ -153,6 +160,7 @@ impl GlobalSearchView {
             return;
         }
         let scope = self.scope;
+        let global = self.global;
         let options = self.options;
         let current_dir = self.current_dir.clone();
         self.searching = true;
@@ -163,7 +171,7 @@ impl GlobalSearchView {
             }
             let hits = cx
                 .background_executor()
-                .spawn(async move { run_search(scope, options, &current_dir, &query) })
+                .spawn(async move { run_search(scope, global, options, &current_dir, &query) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.generation != generation {
@@ -218,28 +226,61 @@ impl Render for GlobalSearchView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = crate::theme::semantic_tokens(cx);
         let spacing = &tokens.spacing;
-        let scope_index = SearchScope::ALL
-            .iter()
-            .position(|s| *s == self.scope)
-            .unwrap_or(0);
+        let reduced = cx.theme().motion_tokens().duration_normal.is_zero();
         let weak = cx.entity().downgrade();
-        let hover = tokens.colors.muted.alpha(0.55);
+        let hover = tokens.colors.muted.alpha(0.5);
 
-        let scope_bar = TabBar::new("global-search-scope")
-            .underline()
-            .w_full()
-            .selected_index(scope_index)
-            .on_click(move |idx, _, cx| {
+        let scope_bar = render_pill_tabs(
+            "global-search-scope",
+            SCOPE_LABELS,
+            &self.scope_pill,
+            &tokens,
+            reduced,
+            move |idx, _, _, cx| {
                 if let Some(view) = weak.upgrade() {
                     view.update(cx, |this, cx| {
-                        this.set_scope(SearchScope::ALL[*idx], cx);
+                        this.scope_pill.select(idx);
+                        this.set_scope(SearchScope::ALL[idx], cx);
                     });
                 }
-            })
-            .children(
-                SearchScope::ALL
-                    .iter()
-                    .map(|s| Tab::new().label(s.label()).flex_1()),
+            },
+        );
+
+        let global = self.global;
+        let scope_caption: SharedString = if global || self.current_dir == Path::new("/") {
+            SharedString::new_static("Home")
+        } else {
+            self.current_dir
+                .file_name()
+                .map(|n| SharedString::from(n.to_string_lossy().into_owned()))
+                .unwrap_or_else(|| SharedString::new_static("Current folder"))
+        };
+        let weak_global = cx.entity().downgrade();
+        let options_row = h_flex()
+            .mx(spacing.md)
+            .px(spacing.md)
+            .items_center()
+            .justify_between()
+            .gap(spacing.sm)
+            .child(
+                Checkbox::new("global-search-global")
+                    .checked(global)
+                    .label("Global")
+                    .on_click(move |checked, _, cx| {
+                        if let Some(view) = weak_global.upgrade() {
+                            let checked = *checked;
+                            view.update(cx, |this, cx| {
+                                this.set_global(checked, cx);
+                            });
+                        }
+                    }),
+            )
+            .child(
+                div()
+                    .truncate()
+                    .text_size(tokens.typography.xs.size)
+                    .text_color(tokens.colors.muted_foreground)
+                    .child(scope_caption),
             );
 
         let body: gpui::AnyElement = if self.searching {
@@ -262,119 +303,105 @@ impl Render for GlobalSearchView {
             )
             .into_any_element()
         } else {
-            let count = self.results.len();
             let selected = self.selected;
             let active_bg = tokens.colors.selection;
             div()
                 .id("global-search-results")
                 .flex_1()
                 .min_h_0()
+                .pb(spacing.xl)
                 .overflow_y_scroll()
                 .track_scroll(&self.scroll_handle)
                 .flex()
                 .flex_col()
+                .gap(spacing.xs)
                 .children(self.results.iter().enumerate().map(|(i, hit)| {
                     let path = hit.path.clone();
-                    let show_sep = i + 1 < count;
                     let is_selected = i == selected;
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
+                    let has_snippet = !hit.matched.is_empty();
+                    h_flex()
+                        .id(("gs-hit", i))
+                        .mx(spacing.md)
+                        .px(spacing.lg)
+                        .py(spacing.md)
+                        .items_center()
+                        .gap(spacing.md)
+                        .rounded(if has_snippet {
+                            tokens.radius.lg
+                        } else {
+                            tokens.radius.full
+                        })
+                        .cursor_pointer()
+                        .when(is_selected, |el| el.bg(active_bg))
+                        .when(!is_selected, |el| el.hover(move |s| s.bg(hover)))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.open_hit(path.clone(), window, cx);
+                        }))
                         .child(
-                            h_flex()
-                                .id(("gs-hit", i))
-                                .w_full()
-                                .items_center()
-                                .gap(spacing.sm)
-                                .px(spacing.sm)
-                                .py(spacing.sm)
-                                .rounded(tokens.radius.sm)
-                                .cursor_pointer()
-                                .when(is_selected, |el| el.bg(active_bg))
-                                .when(!is_selected, |el| el.hover(move |s| s.bg(hover)))
-                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                    this.open_hit(path.clone(), window, cx);
-                                }))
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(spacing.xxs)
                                 .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(spacing.xxs)
+                                    h_flex()
+                                        .w_full()
+                                        .gap(spacing.xs)
+                                        .items_center()
                                         .child(
-                                            h_flex()
-                                                .w_full()
-                                                .gap(spacing.xs)
-                                                .items_center()
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .truncate()
-                                                        .text_size(tokens.typography.md.size)
-                                                        .line_height(tokens.typography.md.line_height)
-                                                        .text_color(tokens.colors.foreground)
-                                                        .child(hit.display_path.clone()),
-                                                )
-                                                .when_some(hit.line_no, |el, line| {
-                                                    el.child(
-                                                        div()
-                                                            .flex_none()
-                                                            .text_size(tokens.typography.sm.size)
-                                                            .line_height(tokens.typography.sm.line_height)
-                                                            .text_color(
-                                                                tokens.colors.muted_foreground,
-                                                            )
-                                                            .child(format!(":{line}")),
-                                                    )
-                                                }),
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(tokens.typography.md.size)
+                                                .line_height(tokens.typography.md.line_height)
+                                                .font_weight(tokens.typography.md.weight)
+                                                .text_color(tokens.colors.foreground)
+                                                .child(hit.display_path.clone()),
                                         )
-                                        .when(!hit.matched.is_empty(), |col| {
-                                            col.child(
-                                                h_flex()
-                                                    .w_full()
-                                                    .overflow_hidden()
-                                                    .whitespace_nowrap()
+                                        .when_some(hit.line_label.clone(), |el, line| {
+                                            el.child(
+                                                div()
+                                                    .flex_none()
                                                     .text_size(tokens.typography.sm.size)
                                                     .line_height(tokens.typography.sm.line_height)
-                                                    .font_family(tokens.typography.mono.clone())
-                                                    .child(
-                                                        div()
-                                                            .text_color(
-                                                                tokens.colors.muted_foreground,
-                                                            )
-                                                            .child(hit.before.clone()),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .px(px(2.))
-                                                            .rounded(tokens.radius.sm)
-                                                            .bg(tokens.colors.primary.alpha(0.25))
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(tokens.colors.foreground)
-                                                            .child(hit.matched.clone()),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_color(
-                                                                tokens.colors.muted_foreground,
-                                                            )
-                                                            .child(hit.after.clone()),
-                                                    ),
+                                                    .text_color(tokens.colors.muted_foreground)
+                                                    .child(line),
                                             )
                                         }),
-                                ),
+                                )
+                                .when(has_snippet, |col| {
+                                    col.child(
+                                        h_flex()
+                                            .w_full()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_size(tokens.typography.sm.size)
+                                            .line_height(tokens.typography.sm.line_height)
+                                            .font_family(tokens.typography.mono.clone())
+                                            .child(
+                                                div()
+                                                    .text_color(tokens.colors.muted_foreground)
+                                                    .child(hit.before.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(2.))
+                                                    .rounded(tokens.radius.sm)
+                                                    .bg(tokens.colors.primary.alpha(0.25))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(tokens.colors.foreground)
+                                                    .child(hit.matched.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(tokens.colors.muted_foreground)
+                                                    .child(hit.after.clone()),
+                                            ),
+                                    )
+                                }),
                         )
-                        .when(show_sep, |el| {
-                            el.child(
-                                div()
-                                    .h(spacing.hairline)
-                                    .mx(spacing.xs)
-                                    .bg(tokens.colors.border.opacity(0.45)),
-                            )
-                        })
                 }))
                 .into_any_element()
         };
@@ -384,10 +411,11 @@ impl Render for GlobalSearchView {
             .size_full()
             .min_h_0()
             .min_w_0()
-            .p(spacing.lg)
+            .pt(spacing.md)
             .flex()
             .flex_col()
             .gap(spacing.md)
+            .bg(tokens.colors.surface)
             .text_color(tokens.colors.foreground)
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -411,60 +439,22 @@ impl Render for GlobalSearchView {
                     _ => {}
                 }
             }))
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap(spacing.sm)
-                    .child(
-                        Button::new("gs-back")
-                            .icon(IconName::ArrowLeft)
-                            .ghost()
-                            .with_size(Size::Medium)
-                            .rounded_full()
-                            .tooltip("Back")
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.close(window, cx);
-                            })),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(tokens.typography.xl.size)
-                            .line_height(tokens.typography.xl.line_height)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Search"),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap(spacing.xs)
-                    .pb(spacing.xs)
-                    .border_b(spacing.hairline)
-                    .border_color(tokens.colors.border)
-                    .child(
-                        Icon::new(IconName::Search)
-                            .with_size(Size::Large)
-                            .flex_none()
-                            .text_color(tokens.colors.primary),
-                    )
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.input)
-                                .appearance(false)
-                                .bordered(false)
-                                .focus_bordered(false)
-                                .with_size(Size::Large)
-                                .px_0()
-                                .w_full(),
-                        ),
-                    ),
-            )
+            .child(render_panel_header(
+                "gs-back",
+                SharedString::new_static("Search"),
+                None,
+                &tokens,
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.close(window, cx);
+                }),
+            ))
+            .child(render_panel_search_field(
+                &self.input,
+                Some(IconName::Search),
+                &tokens,
+            ))
             .child(scope_bar)
+            .child(options_row)
             .child(body)
     }
 }
@@ -507,20 +497,27 @@ fn is_probably_binary(file: &mut File) -> bool {
     buf[..n].contains(&0)
 }
 
+fn search_root(global: bool, current_dir: &Path) -> Option<PathBuf> {
+    if global || current_dir == Path::new("/") {
+        dirs::home_dir()
+    } else {
+        Some(current_dir.to_path_buf())
+    }
+}
+
 fn run_search(
     scope: SearchScope,
+    global: bool,
     options: SearchOptions,
     current_dir: &Path,
     query: &str,
 ) -> Vec<SearchHit> {
+    let Some(root) = search_root(global, current_dir) else {
+        return Vec::new();
+    };
     let needle = query.to_lowercase();
     let mut hits = Vec::new();
-    let roots: Vec<PathBuf> = match scope {
-        SearchScope::Home => dirs::home_dir().into_iter().collect(),
-        SearchScope::HomeAndRoot => vec![PathBuf::from("/")],
-        SearchScope::InsideFiles => vec![current_dir.to_path_buf()],
-    };
-    let mut stack = roots;
+    let mut stack = vec![root.clone()];
     while let Some(dir) = stack.pop() {
         if hits.len() >= MAX_RESULTS {
             break;
@@ -544,22 +541,21 @@ fn run_search(
                 if options.skip_hidden && name.starts_with('.') {
                     continue;
                 }
-                if scope == SearchScope::HomeAndRoot
-                    && dir == Path::new("/")
-                    && SKIP_ROOT_DIRS.contains(&name.as_str())
-                {
-                    continue;
-                }
                 if options.skip_heavy_dirs && SKIP_HEAVY_DIRS.contains(&name.as_str()) {
                     continue;
                 }
-                if scope != SearchScope::InsideFiles
+                if scope == SearchScope::ByName
                     && let Some((b, m, a)) = split_highlight(&name, &needle)
                 {
+                    let display = path
+                        .strip_prefix(&root)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .into_owned();
                     hits.push(SearchHit {
-                        display_path: SharedString::from(path.to_string_lossy().into_owned()),
+                        display_path: SharedString::from(display),
                         path: path.clone(),
-                        line_no: None,
+                        line_label: None,
                         before: SharedString::from(b),
                         matched: SharedString::from(m),
                         after: SharedString::from(a),
@@ -568,12 +564,17 @@ fn run_search(
                 stack.push(path);
                 continue;
             }
-            if scope != SearchScope::InsideFiles {
+            if scope == SearchScope::ByName {
                 if let Some((b, m, a)) = split_highlight(&name, &needle) {
+                    let display = path
+                        .strip_prefix(&root)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .into_owned();
                     hits.push(SearchHit {
-                        display_path: SharedString::from(path.to_string_lossy().into_owned()),
+                        display_path: SharedString::from(display),
                         path,
-                        line_no: None,
+                        line_label: None,
                         before: SharedString::from(b),
                         matched: SharedString::from(m),
                         after: SharedString::from(a),
@@ -594,6 +595,11 @@ fn run_search(
             if file.seek(std::io::SeekFrom::Start(0)).is_err() {
                 continue;
             }
+            let display = path
+                .strip_prefix(&root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .into_owned();
             let reader = BufReader::new(file);
             for (idx, line) in reader.lines().take(MAX_LINES_PER_FILE).enumerate() {
                 let Ok(line) = line else {
@@ -601,9 +607,9 @@ fn run_search(
                 };
                 if let Some((b, m, a)) = split_highlight(line.trim(), &needle) {
                     hits.push(SearchHit {
-                        display_path: SharedString::from(path.to_string_lossy().into_owned()),
+                        display_path: SharedString::from(display.clone()),
                         path: path.clone(),
-                        line_no: Some(idx + 1),
+                        line_label: Some(SharedString::from(format!(":{}", idx + 1))),
                         before: SharedString::from(b),
                         matched: SharedString::from(m),
                         after: SharedString::from(a),

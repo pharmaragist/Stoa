@@ -57,6 +57,7 @@ pub enum SidebarEvent {
     GoToParent,
     Resized,
     Eject(PathBuf),
+    DiskCleanup(PathBuf),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

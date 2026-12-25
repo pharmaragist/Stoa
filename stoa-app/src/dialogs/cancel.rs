@@ -11,6 +11,9 @@ pub struct OperationId(pub u64);
 
 pub trait CancelOperation: Send + Sync {
     fn cancel_handle(&self, id: OperationId) -> CancelHandle;
+    fn pause_handle(&self, _id: OperationId) -> CancelHandle {
+        Arc::new(AtomicBool::new(false))
+    }
 }
 
 pub fn request_cancel(handle: &CancelHandle) {
@@ -40,6 +43,7 @@ enum Stage {
 #[derive(Debug)]
 struct Registration {
     handle: CancelHandle,
+    pause: CancelHandle,
     stage: Stage,
 }
 
@@ -64,14 +68,63 @@ impl CancelRegistry {
             return registration.handle.clone();
         }
         let handle = Arc::new(AtomicBool::new(false));
+        let pause = Arc::new(AtomicBool::new(false));
         registrations.insert(
             id,
             Registration {
                 handle: handle.clone(),
+                pause,
                 stage: Stage::Claimed,
             },
         );
         handle
+    }
+
+    pub fn pause_handle(&self, id: OperationId) -> CancelHandle {
+        let mut registrations = self.lock_registrations();
+        if let Some(registration) = registrations.get(&id) {
+            return registration.pause.clone();
+        }
+        let handle = Arc::new(AtomicBool::new(false));
+        let pause = Arc::new(AtomicBool::new(false));
+        registrations.insert(
+            id,
+            Registration {
+                handle,
+                pause: pause.clone(),
+                stage: Stage::Claimed,
+            },
+        );
+        pause
+    }
+
+    pub fn set_paused(&self, id: OperationId, paused: bool) -> bool {
+        let mut registrations = self.lock_registrations();
+        match registrations.get_mut(&id) {
+            Some(registration) if registration.stage == Stage::Finished => false,
+            Some(registration) => {
+                registration.pause.store(paused, Ordering::SeqCst);
+                true
+            }
+            None => {
+                registrations.insert(
+                    id,
+                    Registration {
+                        handle: Arc::new(AtomicBool::new(false)),
+                        pause: Arc::new(AtomicBool::new(paused)),
+                        stage: Stage::Claimed,
+                    },
+                );
+                true
+            }
+        }
+    }
+
+    pub fn is_paused(&self, id: OperationId) -> bool {
+        let registrations = self.lock_registrations();
+        registrations.get(&id).is_some_and(|registration| {
+            registration.stage != Stage::Finished && registration.pause.load(Ordering::SeqCst)
+        })
     }
 
     pub fn request(&self, id: OperationId) -> bool {
@@ -86,6 +139,8 @@ impl CancelRegistry {
                 if !is_cancelled(&registration.handle) {
                     request_cancel(&registration.handle);
                 }
+                // Unblock a paused worker so cancellation completes promptly.
+                registration.pause.store(false, Ordering::SeqCst);
                 true
             }
             None => {
@@ -94,6 +149,7 @@ impl CancelRegistry {
                     id,
                     Registration {
                         handle: Arc::new(AtomicBool::new(true)),
+                        pause: Arc::new(AtomicBool::new(false)),
                         stage: Stage::Requested,
                     },
                 );
@@ -118,6 +174,7 @@ impl CancelRegistry {
             return false;
         }
         registration.stage = Stage::Finished;
+        registration.pause.store(false, Ordering::SeqCst);
         true
     }
 
@@ -139,6 +196,10 @@ impl CancelRegistry {
 impl CancelOperation for CancelRegistry {
     fn cancel_handle(&self, id: OperationId) -> CancelHandle {
         self.handle(id)
+    }
+
+    fn pause_handle(&self, id: OperationId) -> CancelHandle {
+        self.pause_handle(id)
     }
 }
 

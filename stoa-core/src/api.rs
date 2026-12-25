@@ -224,6 +224,7 @@ pub enum ConflictResolution {
 pub struct ApplyOptions {
     pub resolution: ConflictResolution,
     pub cancel: CancelHandle,
+    pub pause: CancelHandle,
 }
 
 impl Default for ApplyOptions {
@@ -231,6 +232,7 @@ impl Default for ApplyOptions {
         Self {
             resolution: ConflictResolution::Skip,
             cancel: Arc::new(AtomicBool::new(false)),
+            pause: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -239,6 +241,7 @@ impl Default for ApplyOptions {
 pub enum OperationState {
     Queued,
     Running,
+    Paused,
     Cancelled,
     Failed,
     Done,
@@ -480,6 +483,7 @@ mod tests {
         let options = ApplyOptions {
             resolution: ConflictResolution::Overwrite,
             cancel: cancel.clone(),
+            pause: Arc::new(AtomicBool::new(false)),
         };
         let plan = Plan {
             operation: Operation::CreateFolder {

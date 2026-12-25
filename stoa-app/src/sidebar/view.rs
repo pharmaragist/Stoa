@@ -12,7 +12,8 @@ use gpui::{
     Div, DragMoveEvent, ElementId, Empty, EventEmitter, ExternalPaths, FocusHandle, Focusable,
     FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     ParentElement as _, Pixels, Render, SharedString, Stateful, StatefulInteractiveElement as _,
-    Styled as _, WeakEntity, Window, div, px, relative, svg, transparent_black,
+    Styled as _, WeakEntity, Window, div, linear_color_stop, linear_gradient, px, relative, svg,
+    transparent_black,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::menu::{ContextMenuExt as _, PopupMenuItem};
@@ -30,17 +31,16 @@ use super::model::{
     unpin_event,
 };
 
-const HEADING_HEIGHT: Pixels = px(36.);
+const HEADING_HEIGHT: Pixels = px(40.);
 const ROW_HEIGHT: Pixels = px(44.);
 const DRIVE_ROW_HEIGHT: Pixels = px(64.);
-const PLACEHOLDER_HEIGHT: Pixels = px(56.);
 const TAIL_HEIGHT: Pixels = px(40.);
 const UNPIN_ZONE_HEIGHT: Pixels = px(48.);
 const LIST_GAP: Pixels = px(2.);
 const BUTTON_SIZE: Pixels = px(28.);
 const PILL_SPRING_DURATION: Duration = Duration::from_millis(380);
 const PILL_EXIT_DURATION: Duration = Duration::from_millis(220);
-const DRIVE_POLL: Duration = Duration::from_secs(5);
+const DRIVE_POLL: Duration = Duration::from_secs(15);
 const ANCESTOR_MIN_DEPTH: usize = 4;
 const DEFAULT_WIDTH_UNITS: f32 = 6.;
 const NETWORK_FS: [&str; 6] = ["nfs", "cifs", "smb", "sshfs", "fuse.sshfs", "davfs"];
@@ -104,7 +104,6 @@ struct ExtensionSectionDisplay {
 enum Item {
     Heading(Section),
     Row(Section, usize),
-    Placeholder,
     Tail,
 }
 
@@ -283,12 +282,16 @@ impl SidebarView {
                     .spawn(async { read_drives() })
                     .await;
                 let alive = this.update(cx, |this, cx| {
+                    let mounts_changed = this.drive_info.len() != info.len()
+                        || this.drive_info.keys().any(|k| !info.contains_key(k));
                     if this.drive_info != info {
                         this.drive_info = info;
                         this.sync_pill();
                         cx.notify();
                     }
-                    this.reload(cx);
+                    if mounts_changed {
+                        this.reload(cx);
+                    }
                 });
                 if alive.is_err() {
                     break;
@@ -354,6 +357,28 @@ impl SidebarView {
             .flatten()
     }
 
+    /// Cached drives and devices for the collapsed actions strip, reusing the
+    /// sidebar's background-polled drive list instead of polling in `render`.
+    pub fn quick_drives(&self) -> Vec<(SharedString, SharedString, PathBuf)> {
+        self.drives
+            .iter()
+            .filter_map(|row| {
+                let path = row.path()?.to_path_buf();
+                let info = self.drive_info.get(&path);
+                let icon_path = match info {
+                    Some(i) if i.network => {
+                        SharedString::new_static(system_icons::SIDEBAR_NETWORK_DRIVE_ICON)
+                    }
+                    Some(i) if i.removable => {
+                        SharedString::new_static(system_icons::SIDEBAR_USB_DRIVE_ICON)
+                    }
+                    _ => row.icon_path.clone(),
+                };
+                Some((row.label.clone(), icon_path, path))
+            })
+            .collect()
+    }
+
     fn item_height(&self, item: Item) -> Pixels {
         match item {
             Item::Heading(_) => HEADING_HEIGHT,
@@ -367,7 +392,6 @@ impl SidebarView {
                     ROW_HEIGHT
                 }
             }
-            Item::Placeholder => PLACEHOLDER_HEIGHT,
             Item::Tail => TAIL_HEIGHT,
         }
     }
@@ -376,7 +400,7 @@ impl SidebarView {
         let mut items = Vec::new();
         for section in self.sections() {
             let rows = self.rows(section);
-            if section != Section::Pinned && rows.is_empty() {
+            if rows.is_empty() {
                 continue;
             }
             items.push(Item::Heading(section));
@@ -385,11 +409,7 @@ impl SidebarView {
             }
             items.extend((0..rows.len()).map(|i| Item::Row(section, i)));
             if section == Section::Pinned {
-                items.push(if rows.is_empty() {
-                    Item::Placeholder
-                } else {
-                    Item::Tail
-                });
+                items.push(Item::Tail);
             }
         }
         items
@@ -779,7 +799,25 @@ impl SidebarView {
         tokens: &SemanticThemeTokens,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let fill = tokens.colors.primary.alpha(0.12);
+        Self::accept_pin_drops_styled(element, tokens, false, cx)
+    }
+
+    fn accept_pin_drops_styled(
+        element: Stateful<Div>,
+        tokens: &SemanticThemeTokens,
+        sidebar_gradient: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let accent = tokens.colors.primary;
+        let fill = if sidebar_gradient {
+            linear_gradient(
+                0.0,
+                linear_color_stop(accent.alpha(0.24), 0.0),
+                linear_color_stop(accent.alpha(0.0), 0.35),
+            )
+        } else {
+            accent.alpha(0.10).into()
+        };
         element
             // Highlight only for payloads that can actually be pinned: a
             // directory drag. Internal file drags get no highlight and emit
@@ -848,8 +886,9 @@ impl SidebarView {
             .rounded(tokens.radius.full)
             .flex()
             .items_center()
-            .gap(tokens.spacing.xs)
-            .text_size(tokens.typography.xs.size)
+            .gap(tokens.spacing.sm)
+            .text_size(tokens.typography.sm.size)
+            .line_height(tokens.typography.sm.line_height)
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(tokens.colors.muted_foreground)
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -865,7 +904,7 @@ impl SidebarView {
                 } else {
                     IconName::ChevronDown
                 })
-                .with_size(Size::XSmall)
+                .with_size(Size::Small)
                 .text_color(tokens.colors.muted_foreground),
             )
             .child(self.section_title(section));
@@ -875,26 +914,6 @@ impl SidebarView {
         } else {
             element
         }
-    }
-
-    fn placeholder(tokens: &SemanticThemeTokens, cx: &mut Context<Self>) -> Stateful<Div> {
-        let element = div()
-            .id(Self::static_id("sidebar-pin-placeholder"))
-            .h(PLACEHOLDER_HEIGHT)
-            .flex_shrink_0()
-            .mx(tokens.spacing.sm)
-            .px(tokens.spacing.lg)
-            .rounded(tokens.radius.full)
-            .border_1()
-            .border_dashed()
-            .border_color(tokens.colors.muted_foreground.alpha(0.35))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(tokens.typography.xs.size)
-            .text_color(tokens.colors.muted_foreground)
-            .child("Drag folders here to pin");
-        Self::accept_pin_drops(element, tokens, cx)
     }
 
     fn tail(tokens: &SemanticThemeTokens, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -1210,6 +1229,7 @@ impl SidebarView {
 
         let weak = cx.entity().downgrade();
         let path = display.path().map(Path::to_path_buf);
+        let is_drive = section == Section::Drives;
         container.context_menu(move |menu, _window, _cx| {
             let open_weak = weak.clone();
             let open_source = Arc::clone(&source);
@@ -1223,6 +1243,16 @@ impl SidebarView {
                         path.to_string_lossy().into_owned(),
                     ));
                 }));
+            }
+
+            if is_drive && let Some(path) = path.clone() {
+                let cleanup_weak = weak.clone();
+                menu = menu.separator().item(
+                    PopupMenuItem::new("Disk Cleanup").on_click(move |_, _, cx| {
+                        let _ = cleanup_weak
+                            .update(cx, |_, cx| cx.emit(SidebarEvent::DiskCleanup(path.clone())));
+                    }),
+                );
             }
 
             if let Some(path) = eject_path.clone() {
@@ -1288,10 +1318,19 @@ impl Render for SidebarView {
                 Item::Row(section, index) => {
                     list = list.child(self.row(section, index, &tokens, cx))
                 }
-                Item::Placeholder => list = list.child(Self::placeholder(&tokens, cx)),
                 Item::Tail => list = list.child(Self::tail(&tokens, cx)),
             }
         }
+
+        let drop_layer = Self::accept_pin_drops_styled(
+            div()
+                .id(Self::static_id("sidebar-drop-layer"))
+                .absolute()
+                .inset_0(),
+            &tokens,
+            true,
+            cx,
+        );
 
         div()
             .id(Self::static_id("sidebar"))
@@ -1306,6 +1345,7 @@ impl Render for SidebarView {
             .bg(tokens.colors.surface)
             .text_color(tokens.colors.foreground)
             .text_size(tokens.typography.sm.size)
+            .child(drop_layer)
             .child(list)
             .when(self.pin_drag_active, |el| {
                 el.child(Self::unpin_zone(&tokens, cx))

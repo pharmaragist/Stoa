@@ -240,7 +240,17 @@ impl Workspace {
                 cx,
             )
         });
+        self.status
+            .update(cx, |status, cx| status.set_enabled(snapshot.show_status_bar, cx));
         stoa_app::theme::set_reduced_motion(cx, snapshot.reduced_motion);
+        if !snapshot.auto_collapse_sidebar {
+            self.sidebar_narrow = false;
+            if self.sidebar_auto_collapsed {
+                self.sidebar_open = true;
+                self.sidebar_auto_collapsed = false;
+                cx.notify();
+            }
+        }
     }
 
     pub(super) fn apply_settings(&mut self, snapshot: SettingsSnapshot, cx: &mut Context<Self>) {
@@ -262,54 +272,71 @@ impl Workspace {
         self.settings.update(snapshot);
         self.settings.queue_write(cx.background_executor());
         self.apply_visual_settings(snapshot, cx);
-        if let Some(settings_window) = self.settings_window.as_ref() {
-            settings_window
-                .view
-                .update(cx, |window, cx| window.sync_external_view_mode(view_mode, cx));
-        }
+        let handle = self.window;
+        let weak = cx.entity().downgrade();
+        defer_with_window(cx, handle, weak, |this, window, cx| {
+            this.preview
+                .update(cx, |preview, cx| preview.sync_settings(window, cx));
+        });
     }
 
-    pub(super) fn open_settings(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(settings_window) = self.settings_window.as_ref() {
-            let _ = settings_window
-                .window
-                .update(cx, |_, window, _| window.activate_window());
-            return;
+    pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.operations_open {
+            self.operations_open = false;
+            cx.notify();
         }
-        let opened = match open_settings_window(self.settings.clone(), cx) {
-            Ok(opened) => opened,
-            Err(error) => {
-                self.report_error(&error, cx);
-                return;
-            }
-        };
-        let settings_window_id = opened.window.window_id();
-        let weak = opened.view.downgrade();
-        self.subscriptions.push(cx.on_window_closed(move |app, closed_id| {
-            if closed_id != settings_window_id {
-                return;
-            }
-            if let Some(view) = weak.upgrade() {
-                let _ = view.update(app, |this, cx| this.handle_external_close(cx));
-            }
-        }));
-        self.subscriptions.push(cx.subscribe(
-            &opened.view,
-            |this: &mut Self, _, event: &SettingsEvent, cx| match event {
-                SettingsEvent::Changed(snapshot) => this.apply_settings(*snapshot, cx),
-                SettingsEvent::Closed => {
-                    this.settings_window = None;
-                    let window = this.window;
-                    let this = cx.entity().downgrade();
-                    defer_with_window(cx, window, this, |this, window, cx| {
-                        window.activate_window();
+        let settings = self.settings.clone();
+        let handle = self.window;
+        let weak_change = cx.entity().downgrade();
+        let weak_close = weak_change.clone();
+        self.preview.update(cx, |preview, cx| {
+            preview.show_settings(
+                settings,
+                window,
+                cx,
+                move |snapshot, app_cx| {
+                    defer_with_window(
+                        app_cx,
+                        handle,
+                        weak_change.clone(),
+                        move |this, _, cx| {
+                            this.apply_settings(snapshot, cx);
+                        },
+                    );
+                },
+                move |app_cx| {
+                    defer_with_window(
+                        app_cx,
+                        handle,
+                        weak_close.clone(),
+                        |this, window, cx| {
+                            this.focus_list(window, cx);
+                        },
+                    );
+                },
+            );
+        });
+    }
+
+    pub(super) fn open_keybindings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.operations_open {
+            self.operations_open = false;
+            cx.notify();
+        }
+        let handle = self.window;
+        let weak_close = cx.entity().downgrade();
+        self.preview.update(cx, |preview, cx| {
+            preview.show_keybindings(window, cx, move |app_cx| {
+                defer_with_window(
+                    app_cx,
+                    handle,
+                    weak_close.clone(),
+                    |this, window, cx| {
                         this.focus_list(window, cx);
-                    });
-                }
-            },
-        ));
-        self.settings_window = Some(opened);
-        cx.notify();
+                    },
+                );
+            });
+        });
     }
 
 
@@ -425,6 +452,7 @@ impl Workspace {
 
     pub(super) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_open = !self.sidebar_open;
+        self.sidebar_auto_collapsed = false;
         cx.notify();
     }
 

@@ -13,8 +13,14 @@ version = 1
 "ctrl-1" = "stoa::ViewAsList"
 "ctrl-2" = "stoa::ViewAsGrid"
 "ctrl-," = "stoa::ShowSettings"
+"ctrl-shift-k" = "stoa::ShowKeybindings"
 "ctrl-b" = "stoa::ToggleSidebar"
 'ctrl-\' = "stoa::ToggleSplit"
+'alt-\' = "stoa::SplitHorizontal"
+"alt--" = "stoa::SplitVertical"
+"ctrl-shift-w" = "stoa::ClosePane"
+"ctrl-shift-z" = "stoa::ToggleZoomPane"
+"ctrl-shift-p" = "stoa::ToggleCommandPalette"
 "ctrl-t" = "stoa::NewTab"
 "ctrl-w" = "stoa::CloseTab"
 "ctrl-shift-t" = "stoa::ReopenTab"
@@ -24,6 +30,7 @@ version = 1
 "alt-left" = "stoa::GoBack"
 "alt-right" = "stoa::GoForward"
 "alt-shift-d" = "stoa::PinCurrentFolder"
+"f5" = "stoa::Refresh"
 
 [list]
 "ctrl-c" = "stoa::Copy"

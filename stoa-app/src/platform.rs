@@ -36,23 +36,7 @@ pub fn open_terminal(dir: &Path) -> Result<()> {
     } else {
         dir.parent().unwrap_or(dir)
     };
-    let mut candidates = Vec::new();
-    if let Ok(term) = std::env::var("TERMINAL") {
-        let trimmed = term.trim();
-        if !trimmed.is_empty() {
-            candidates.push(trimmed.to_owned());
-        }
-    }
-    if let Some(term) = stoa_app::kde::value("General", "TerminalApplication") {
-        let trimmed = term.trim();
-        if !trimmed.is_empty() {
-            candidates.push(trimmed.to_owned());
-        }
-    }
-    for fallback in ["konsole", "kitty", "foot", "alacritty", "ghostty", "wezterm"] {
-        candidates.push(fallback.to_owned());
-    }
-    for program in candidates {
+    for program in stoa_app::tasks::terminal_candidates() {
         let mut command = std::process::Command::new(&program);
         command.current_dir(dir);
         match command.spawn() {

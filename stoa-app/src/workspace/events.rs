@@ -133,6 +133,20 @@ impl Workspace {
                     });
                 });
             }
+            PreviewEvent::DiskCleanup(target) => {
+                let target = target.clone();
+                let window_handle = self.window;
+                let this = cx.entity().downgrade();
+                defer_with_window(cx, window_handle, this, move |this, window, cx| match target {
+                    Some(dir) => this.open_disk_cleanup_for(
+                        dir,
+                        stoa_app::disk_cleanup::CleanupScope::LargeItems,
+                        window,
+                        cx,
+                    ),
+                    None => this.open_disk_cleanup(window, cx),
+                });
+            }
         }
     }
 
@@ -168,6 +182,19 @@ impl Workspace {
             }
             SidebarEvent::Resized => cx.notify(),
             SidebarEvent::Eject(path) => self.eject_drive(path.clone(), cx),
+            SidebarEvent::DiskCleanup(path) => {
+                let path = path.clone();
+                let window_handle = self.window;
+                let this = cx.entity().downgrade();
+                defer_with_window(cx, window_handle, this, move |this, window, cx| {
+                    this.open_disk_cleanup_for(
+                        path,
+                        stoa_app::disk_cleanup::CleanupScope::LargeItems,
+                        window,
+                        cx,
+                    );
+                });
+            }
         }
         if clear_drag {
             self.dnd.update(cx, |controller, cx| controller.cancel(cx));
@@ -358,30 +385,68 @@ impl Workspace {
         allow_file_open: bool,
         cx: &mut Context<Self>,
     ) {
+        let mut resolved = path;
+        let mut wait_for_target = false;
+        let queued = self.active_op.iter().chain(self.pending.iter());
+        for op in queued {
+            match op {
+                Operation::Rename { from, to } if *from == resolved => {
+                    resolved = to.clone();
+                    wait_for_target = true;
+                }
+                Operation::Rename { to, .. }
+                | Operation::Copy { to, .. }
+                | Operation::Move { to, .. }
+                | Operation::RestoreFromTrash { to, .. }
+                    if *to == resolved =>
+                {
+                    wait_for_target = true;
+                }
+                Operation::CreateFolder { path: target } if *target == resolved => {
+                    wait_for_target = true;
+                }
+                _ => {}
+            }
+        }
         let opened_from = self.list.read(cx).path().to_path_buf();
         let this = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            let is_dir_path = path.clone();
-            let is_dir = cx
+            let target = resolved.clone();
+            let (is_dir, opened) = cx
                 .background_executor()
-                .spawn(async move { is_dir_path.is_dir() })
+                .spawn(async move {
+                    if wait_for_target {
+                        for _ in 0..50 {
+                            if std::fs::symlink_metadata(&target).is_ok() {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(40));
+                        }
+                    }
+                    let is_dir = target.is_dir();
+                    if is_dir || !allow_file_open {
+                        return (is_dir, None);
+                    }
+                    let mut result = open_path(&target);
+                    if let Err(ref err) = result
+                        && err
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                    {
+                        // Editors doing atomic write-temp+rename briefly unlink
+                        // the target; retry once before reporting NotFound.
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                        result = open_path(&target);
+                    }
+                    (is_dir, Some(result))
+                })
                 .await;
-            let target = path.clone();
-            let opened = if is_dir || !allow_file_open {
-                None
-            } else {
-                Some(
-                    cx.background_executor()
-                        .spawn(async move { open_path(&target) })
-                        .await,
-                )
-            };
             let _ = this.update(cx, |this, cx| {
                 if this.list.read(cx).path() != opened_from {
                     return;
                 }
                 if is_dir {
-                    this.navigate_path(&path, cx);
+                    this.navigate_path(&resolved, cx);
                 } else if !allow_file_open {
                     this.report(MessageKind::Warning, "Sidebar path is not a directory", cx);
                 } else if let Some(Err(error)) = opened {

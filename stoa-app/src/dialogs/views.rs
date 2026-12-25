@@ -562,6 +562,192 @@ pub fn open_delete_confirmation(
     });
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemErrorChoice {
+    Stop,
+    Skip,
+    SkipAll,
+    RetryElevated,
+}
+
+pub fn open_item_error_dialog(
+    window: &mut Window,
+    cx: &mut App,
+    failure: OperationFailure,
+    remaining_count: usize,
+    can_elevate: bool,
+    on_choice: impl Fn(ItemErrorChoice, &mut Window, &mut App) + 'static,
+) {
+    let headline = gpui::SharedString::from(format!(
+        "{} could not be completed.",
+        failure.operation
+    ));
+    let reason = gpui::SharedString::from(failure.reason);
+    let path = failure
+        .path
+        .map(|path| gpui::SharedString::from(path.to_string_lossy().into_owned()));
+    let remaining_label = (remaining_count > 0).then(|| {
+        let noun = if remaining_count == 1 { "item" } else { "items" };
+        gpui::SharedString::from(format!("{remaining_count} {noun} remaining"))
+    });
+    let scope_focus = cx.focus_handle();
+    let initial_focus = Cell::new(true);
+    let callback = Rc::new(on_choice);
+    let guard = Rc::new(Cell::new(false));
+    let make_handler = |choice: ItemErrorChoice| {
+        let callback = callback.clone();
+        idempotent_handler(
+            guard.clone(),
+            Rc::new(move |window: &mut Window, cx: &mut App| -> bool {
+                callback(choice, window, cx);
+                true
+            }),
+        )
+    };
+    let stop = make_handler(ItemErrorChoice::Stop);
+    let skip = make_handler(ItemErrorChoice::Skip);
+    let skip_all = make_handler(ItemErrorChoice::SkipAll);
+    let retry = make_handler(ItemErrorChoice::RetryElevated);
+
+    let on_dismiss = {
+        let stop = stop.clone();
+        Rc::new(
+            move |_: &CancelDialogAction, window: &mut Window, cx: &mut App| {
+                if stop(window, cx) {
+                    window.close_dialog(cx);
+                }
+            },
+        )
+    };
+    let on_confirm = {
+        let primary = if can_elevate {
+            retry.clone()
+        } else if remaining_count > 0 {
+            skip.clone()
+        } else {
+            stop.clone()
+        };
+        Rc::new(
+            move |_: &ConfirmDialogAction, window: &mut Window, cx: &mut App| {
+                if primary(window, cx) {
+                    window.close_dialog(cx);
+                }
+            },
+        )
+    };
+
+    let stop_click = close_click(stop);
+    let skip_click = close_click(skip);
+    let skip_all_click = close_click(skip_all);
+    let retry_click = close_click(retry);
+    let title = if can_elevate {
+        "Permission denied"
+    } else {
+        "Operation failed"
+    };
+
+    window.open_dialog(cx, move |dialog, window, cx| {
+        if initial_focus.replace(false) {
+            scope_focus.focus(window, cx);
+        }
+        let tokens = crate::theme::semantic_tokens(cx);
+        let headline = headline.clone();
+        let reason = reason.clone();
+        let path = path.clone();
+        let remaining_label = remaining_label.clone();
+        let stop_click = stop_click.clone();
+        let skip_click = skip_click.clone();
+        let skip_all_click = skip_all_click.clone();
+        let retry_click = retry_click.clone();
+        dialog_surface(
+            dialog
+                .keyboard(false)
+                .overlay_closable(false)
+                .title(dialog_title(title, cx))
+                .child(
+                    div()
+                        .id("item-error-dialog-content")
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(tokens.spacing.md)
+                        .track_focus(&scope_focus)
+                        .key_context(DIALOG_CONTEXT)
+                        .on_action(action_listener(on_confirm.clone()))
+                        .on_action(action_listener(on_dismiss.clone()))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_size(tokens.typography.md.size)
+                                .child(headline),
+                        )
+                        .child(banner("item-error-reason", MessageKind::Error, reason, cx))
+                        .when_some(path, |body, path| {
+                            body.child(dialog_path_box(path, cx))
+                        })
+                        .when_some(remaining_label, |body, label| {
+                            body.child(
+                                div()
+                                    .text_size(tokens.typography.sm.size)
+                                    .text_color(tokens.colors.muted_foreground)
+                                    .child(label),
+                            )
+                        }),
+                )
+                .footer(
+                    div()
+                        .id("item-error-dialog-footer")
+                        .key_context(DIALOG_CONTEXT)
+                        .on_action(action_listener(on_confirm.clone()))
+                        .on_action(action_listener(on_dismiss.clone()))
+                        .child(
+                            DialogFooter::new()
+                                .flex_wrap()
+                                .child(
+                                    dialog_text(
+                                        "item-error-stop",
+                                        if remaining_count > 0 { "Stop" } else { "Close" },
+                                        cx,
+                                    )
+                                    .on_click(click_listener(stop_click)),
+                                )
+                                .when(remaining_count > 0, |footer| {
+                                    footer.child(
+                                        dialog_text("item-error-skip-all", "Skip all", cx)
+                                            .on_click(click_listener(skip_all_click)),
+                                    )
+                                })
+                                .when(remaining_count > 0 && can_elevate, |footer| {
+                                    footer.child(
+                                        dialog_text("item-error-skip", "Skip", cx)
+                                            .on_click(click_listener(skip_click.clone())),
+                                    )
+                                })
+                                .when(remaining_count > 0 && !can_elevate, |footer| {
+                                    footer.child(
+                                        filled_button("item-error-skip", "Skip", cx)
+                                            .on_click(click_listener(skip_click)),
+                                    )
+                                })
+                                .when(can_elevate, |footer| {
+                                    footer.child(
+                                        filled_button(
+                                            "item-error-retry-elevated",
+                                            "Retry as admin",
+                                            cx,
+                                        )
+                                        .on_click(click_listener(retry_click)),
+                                    )
+                                }),
+                        ),
+                ),
+            cx,
+        )
+    });
+}
+
 pub fn open_error_dialog(window: &mut Window, cx: &mut App, failure: OperationFailure) {
     let headline = gpui::SharedString::from(format!(
         "{} could not be completed.",

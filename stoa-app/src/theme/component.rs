@@ -30,60 +30,18 @@ pub fn mode(cx: &App) -> ThemeMode {
     }
 }
 
-/// The desktop's configured families: KDE's `[General] font` for UI text and
-/// `[General] fixed` for monospace. Stoa deliberately keeps no candidate
-/// list of its own, so the file manager always reads like the rest of the
-/// session.
-fn kde_fonts() -> Option<(SharedString, SharedString, Pixels)> {
-    let (family, size) = crate::kde::font()?;
-    let mono = crate::kde::fixed_font().unwrap_or_else(|| family.clone());
-    Some((SharedString::from(family), SharedString::from(mono), px(size)))
-}
-
-/// Put the KDE families on the global theme before any text is laid out.
-///
-/// Called once at startup and before `Theme::change`, so gpui-component's
-/// font probes see explicit names and never request the missing virtual or
-/// platform-default families.
+/// Ensure the global theme exists using GPUI/`gpui-component`'s own default
+/// font families and scale, independent of KDE's `kdeglobals` font settings.
 pub fn resolve_fonts(cx: &mut App) {
-    let Some((font_family, mono_font_family, size)) = kde_fonts() else {
-        return;
-    };
     if !cx.has_global::<Theme>() {
-        let mut theme = Theme::default();
-        theme.font_family = font_family;
-        theme.mono_font_family = mono_font_family;
-        theme.font_size = size;
-        cx.set_global(theme);
-        return;
+        cx.set_global(Theme::default());
     }
-    {
-        let theme = Theme::global(cx);
-        if theme.font_family == font_family
-            && theme.mono_font_family == mono_font_family
-            && theme.font_size == size
-        {
-            return;
-        }
-    }
-    Theme::update(cx, |theme| {
-        theme.font_family = font_family.clone();
-        theme.mono_font_family = mono_font_family;
-        theme.font_size = size;
-    });
 }
 
-/// Apply a live `kdeglobals` font change, keeping UI and monospace families
-/// and the type scale in step with the configured values.
-pub fn apply_kde_font(cx: &mut App, font: Option<(String, f32)>) {
-    let Some((family, size)) = font else {
-        return;
-    };
-    let family = SharedString::from(family);
-    let mono = crate::kde::fixed_font()
-        .map(SharedString::from)
-        .unwrap_or_else(|| family.clone());
-    let size = px(size);
+/// Apply an app-owned UI font size (the size of the `body_medium` role),
+/// scaling the M3 type scale proportionally across every window.
+pub fn apply_font_size(cx: &mut App, size: f32) {
+    let size = px(size.clamp(9.0, 28.0));
     let Some(state) = cx.try_global::<crate::theme::ThemeState>() else {
         return;
     };
@@ -92,19 +50,16 @@ pub fn apply_kde_font(cx: &mut App, font: Option<(String, f32)>) {
         ThemeMode::Light => &sets.light,
         ThemeMode::Dark => &sets.dark,
     };
-    let root = type_root(set);
+    let root = type_root_for_size(set, Some(size.as_f32()));
+    let family = Theme::global(cx).font_family.clone();
+    let mono = Theme::global(cx).mono_font_family.clone();
     let mut tokens = state.semantic.clone();
-    if tokens.typography.sans == family
-        && tokens.typography.mono == mono
-        && Theme::global(cx).font_size == size
-    {
+    if Theme::global(cx).font_size == size && tokens.typography.md.size == size {
         return;
     }
     apply_typography(&mut tokens, set, root, &family, &mono);
     cx.global_mut::<crate::theme::ThemeState>().semantic = tokens.clone();
     Theme::update(cx, |theme| {
-        theme.font_family = family;
-        theme.mono_font_family = mono;
         theme.font_size = size;
         theme.apply_semantic_tokens(&tokens);
     });
@@ -112,28 +67,32 @@ pub fn apply_kde_font(cx: &mut App, font: Option<(String, f32)>) {
     cx.refresh_windows();
 }
 
-/// KDE's configured font size is the size of the body-medium role. Solving
-/// for the rem root keeps the rest of the M3 type scale proportional while
-/// matching the desktop's actual text size and Qt app scaling. Layout spacing
-/// stays on the fixed 16 px root (scaled only by `QT_SCALE_FACTOR`), so a
-/// font-only change never moves the grid.
-fn type_root(set: &TokenSet) -> Pixels {
+/// Layout spacing stays on the fixed 16 px root (scaled only by
+/// `QT_SCALE_FACTOR`), while the M3 type scale tracks Stoa's own UI font size
+/// (defaulting to the 14 px `body_medium` role at 16 px root).
+fn type_root_for_size(set: &TokenSet, body_medium_px: Option<f32>) -> Pixels {
     let scale = crate::kde::qt_scale_factor();
     let base = ROOT_FONT_SIZE.as_f32() * scale;
-    let Some((_, size)) = crate::kde::font() else {
-        return px(base);
-    };
     let medium = set.typography.body_medium.size.0;
-    if medium > 0.0 {
-        px((size / medium).max(base))
+    if let Some(size) = body_medium_px
+        && medium > 0.0
+    {
+        px(size / medium)
     } else {
         px(base)
     }
 }
 
+fn type_root(set: &TokenSet) -> Pixels {
+    type_root_for_size(set, None)
+}
+
 pub fn type_root_px(cx: &App) -> Pixels {
+    let size = cx
+        .try_global::<Theme>()
+        .map(|theme| theme.font_size.as_f32());
     cx.try_global::<crate::theme::ThemeState>()
-        .map(|state| type_root(state.tokens()))
+        .map(|state| type_root_for_size(state.tokens(), size))
         .unwrap_or_else(|| px(ROOT_FONT_SIZE.as_f32() * crate::kde::qt_scale_factor()))
 }
 
@@ -155,27 +114,12 @@ fn sync_all_windows_rem_size(cx: &mut App, root: Pixels) {
 }
 
 pub fn apply(cx: &mut App, sets: &TokenSets, theme_mode: ThemeMode) -> SemanticThemeTokens {
-    let configured = kde_fonts();
-    if let Some((font_family, mono_font_family, _)) = &configured {
-        if cx.has_global::<Theme>() {
-            // Set them before `Theme::change` so a mode switch cannot trigger
-            // another lookup of a family we know is missing on this machine.
-            let theme = Theme::global_mut(cx);
-            theme.font_family = font_family.clone();
-            theme.mono_font_family = mono_font_family.clone();
-        }
-    }
     if !cx.has_global::<Theme>() || Theme::global(cx).mode != theme_mode {
         Theme::change(theme_mode, None, cx);
     }
-    let (font_family, mono_font_family) = match configured {
-        Some((font_family, mono_font_family, _)) => (font_family, mono_font_family),
-        None => {
-            // No KDE font configured: keep whatever the framework selected
-            // rather than substituting Stoa's own candidates.
-            let theme = Theme::global(cx);
-            (theme.font_family.clone(), theme.mono_font_family.clone())
-        }
+    let (font_family, mono_font_family) = {
+        let theme = Theme::global(cx);
+        (theme.font_family.clone(), theme.mono_font_family.clone())
     };
     let set = match theme_mode {
         ThemeMode::Light => &sets.light,
@@ -475,22 +419,21 @@ fn map_component_colors(colors: &mut ThemeColor, roles: ColorRoles) {
         link => primary,
         link_active => primary,
         link_hover => primary,
-        list => surface,
+        list => surface_container_lowest,
         list_active => primary_container,
         list_even => surface_container_low,
-        list_head => surface_container,
+        list_head => surface_container_high,
         list_hover => hover,
         list_highlight_foreground => on_primary_container,
         muted => surface_container_high,
         muted_foreground => on_surface_variant,
-        popover => surface_container,
+        popover => surface_container_highest,
         popover_foreground => on_surface,
         primary => primary,
         primary_active => primary,
         primary_foreground => on_primary,
         primary_hover => primary,
         progress_bar => primary,
-        scrollbar => surface_container_high,
         scrollbar_thumb_hover => primary,
         secondary => secondary_container,
         secondary_active => secondary_container,
@@ -513,21 +456,21 @@ fn map_component_colors(colors: &mut ThemeColor, roles: ColorRoles) {
         switch => surface_container_high,
         switch_thumb => primary,
         tab => surface_container_low,
-        tab_active => surface_container,
+        tab_active => surface_container_highest,
         tab_active_foreground => on_surface,
         tab_bar => surface_container_low,
-        tab_bar_segmented => surface_container,
+        tab_bar_segmented => surface_container_high,
         tab_foreground => on_surface_variant,
-        table => surface,
+        table => surface_container_lowest,
         table_active => primary_container,
         table_even => surface_container_low,
-        table_head => surface_container,
+        table_head => surface_container_high,
         table_head_foreground => on_surface_variant,
         table_foot => surface_container,
         table_foot_foreground => on_surface_variant,
         table_hover => hover,
-        title_bar => surface,
-        status_bar => surface,
+        title_bar => surface_dim,
+        status_bar => surface_dim,
         warning => tertiary_container,
         warning_active => tertiary_container,
         warning_foreground => on_tertiary_container,
@@ -538,6 +481,7 @@ fn map_component_colors(colors: &mut ThemeColor, roles: ColorRoles) {
     colors.drag_border = border;
     colors.input = border;
     colors.list_active_border = border;
+    colors.scrollbar = gpui::transparent_black();
     colors.scrollbar_thumb = border;
     colors.sidebar_border = border;
     colors.table_active_border = border;

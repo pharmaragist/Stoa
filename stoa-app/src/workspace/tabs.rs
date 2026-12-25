@@ -100,6 +100,54 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(super) fn split_pane(
+        &mut self,
+        axis: stoa_app::tabs::SplitAxis,
+        cx: &mut Context<Self>,
+    ) {
+        self.snapshot_pane_histories(cx);
+        let active = self.active_pane;
+        let other = if active == 0 { 1 } else { 0 };
+        if self.tabs.split_active_pane(axis, other) {
+            self.set_active_pane(other, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn close_active_pane(&mut self, cx: &mut Context<Self>) {
+        if let Some(next) = self.tabs.close_active_pane(self.active_pane) {
+            self.set_active_pane(next, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn focus_pane_direction(
+        &mut self,
+        direction: stoa_app::tabs::PaneDirection,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(target) = self.tabs.active_pane_neighbor(direction) {
+            if self.set_active_pane(target, cx) {
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn resize_active_pane(
+        &mut self,
+        direction: stoa_app::tabs::PaneDirection,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tabs.resize_active_pane(direction, 500) {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_zoom_pane(&mut self, cx: &mut Context<Self>) {
+        self.tabs.toggle_zoom_active_pane();
+        cx.notify();
+    }
+
     /// A single-tab workspace needs no strip: tabs only appear once a second
     /// folder is opened. Each tab is its folder name; hair-thin vertical rules
     /// separate them, with no underline rails or trailing controls.

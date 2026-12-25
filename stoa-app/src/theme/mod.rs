@@ -3,7 +3,7 @@ mod tokens;
 mod watch;
 
 pub use component::{
-    apply_kde_font, resolve_fonts, set_reduced_motion, sync_window_rem_size, type_root_px,
+    apply_font_size, resolve_fonts, set_reduced_motion, sync_window_rem_size, type_root_px,
 };
 pub use tokens::{
     Color, ColorRoles, EasingKind, Elevation, ElevationTokens, MotionTokens, Rem, ShapeTokens,
@@ -52,6 +52,19 @@ pub fn semantic_tokens(cx: &App) -> SemanticThemeTokens {
     cx.try_global::<ThemeState>()
         .map(|state| state.semantic.clone())
         .unwrap_or_else(|| cx.theme().semantic_tokens())
+}
+
+/// Authoritative full M3 Expressive color roles (all Matugen roles).
+/// Views use this whenever they need tonal container elevation, inverse roles,
+/// outline vs. outline_variant, or container accent pairs that
+/// `SemanticThemeTokens::colors` flattens away.
+pub fn color_roles(cx: &App) -> ColorRoles {
+    cx.try_global::<ThemeState>()
+        .map(|state| *state.colors())
+        .unwrap_or_else(|| match mode(cx) {
+            ThemeMode::Light => ColorRoles::light(),
+            ThemeMode::Dark => ColorRoles::dark(),
+        })
 }
 
 impl Global for ThemeState {}

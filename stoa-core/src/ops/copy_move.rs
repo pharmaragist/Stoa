@@ -3,8 +3,13 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, symlink};
+use std::os::unix::io::AsRawFd;
 use std::path::{Component, Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
+use std::thread;
+use std::time::Duration;
 
 use crate::api::{
     ApplyOptions, CancelHandle, ConflictReason, ConflictResolution, CoreError, CoreResult,
@@ -13,6 +18,377 @@ use crate::api::{
 use crate::error::classify_io;
 
 const BUFFER_SIZE: usize = 64 * 1024;
+const PARTIAL_DIR_NAME: &str = ".stoa-partial";
+const PAUSE_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+static RSYNC_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+fn find_rsync() -> Option<&'static Path> {
+    RSYNC_PATH
+        .get_or_init(|| {
+            let candidates = [
+                Path::new("/usr/bin/rsync"),
+                Path::new("/bin/rsync"),
+                Path::new("/usr/local/bin/rsync"),
+            ];
+            for candidate in candidates {
+                if candidate.is_file() {
+                    return Some(candidate.to_path_buf());
+                }
+            }
+            std::env::var_os("PATH").and_then(|paths| {
+                std::env::split_paths(&paths)
+                    .map(|dir| dir.join("rsync"))
+                    .find(|path| path.is_file())
+            })
+        })
+        .as_deref()
+}
+
+fn trailing_slash(path: &Path) -> OsString {
+    let mut bytes = path.as_os_str().as_bytes().to_vec();
+    if !bytes.ends_with(b"/") {
+        bytes.push(b'/');
+    }
+    OsString::from_vec(bytes)
+}
+
+/// Parses the byte counter from an `rsync --info=progress2` line under `LC_ALL=C`.
+/// Supports both older plain integers (`1,234,567`) and rsync 3.5+ byte-suffixed
+/// counters (`32,768B`, `20,971,520B`), falling back to the percentage token
+/// scaled by `step_total` when present.
+fn parse_rsync_progress_bytes(line: &str, step_total: u64) -> Option<u64> {
+    let mut parts = line.split_whitespace();
+    let first = parts.next()?;
+    let trimmed = first.strip_suffix('B').unwrap_or(first);
+    let mut value = 0u64;
+    let mut saw_digit = false;
+    let mut ok = true;
+    for ch in trimmed.bytes() {
+        match ch {
+            b'0'..=b'9' => match value
+                .checked_mul(10)
+                .and_then(|v| v.checked_add(u64::from(ch - b'0')))
+            {
+                Some(next) => {
+                    value = next;
+                    saw_digit = true;
+                }
+                None => {
+                    ok = false;
+                    break;
+                }
+            },
+            b',' => {}
+            _ => {
+                ok = false;
+                break;
+            }
+        }
+    }
+    if ok && saw_digit {
+        return Some(value);
+    }
+    if step_total > 0
+        && let Some(pct_token) = parts.next()
+        && let Some(pct_str) = pct_token.strip_suffix('%')
+        && let Ok(pct) = pct_str.parse::<u64>()
+    {
+        return Some(step_total.saturating_mul(pct.min(100)) / 100);
+    }
+    None
+}
+
+struct ChildGuard {
+    child: Child,
+    stopped: bool,
+    finished: bool,
+}
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self {
+            child,
+            stopped: false,
+            finished: false,
+        }
+    }
+
+    fn pid(&self) -> libc::pid_t {
+        self.child.id() as libc::pid_t
+    }
+
+    fn pause(&mut self) {
+        if !self.stopped && !self.finished {
+            // SAFETY: pid belongs to our live child process.
+            if unsafe { libc::kill(self.pid(), libc::SIGSTOP) } == 0 {
+                self.stopped = true;
+            }
+        }
+    }
+
+    fn resume(&mut self) {
+        if self.stopped && !self.finished {
+            // SAFETY: pid belongs to our live child process.
+            if unsafe { libc::kill(self.pid(), libc::SIGCONT) } == 0 {
+                self.stopped = false;
+            }
+        }
+    }
+
+    fn terminate(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.resume();
+        // SAFETY: pid belongs to our live child process.
+        unsafe {
+            libc::kill(self.pid(), libc::SIGTERM);
+        }
+        for _ in 0..20 {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                self.finished = true;
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.finished = true;
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let status = self.child.try_wait()?;
+        if status.is_some() {
+            self.finished = true;
+            self.stopped = false;
+        }
+        Ok(status)
+    }
+
+    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let status = self.child.wait()?;
+        self.finished = true;
+        self.stopped = false;
+        Ok(status)
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.terminate();
+        }
+    }
+}
+
+fn copy_with_rsync(
+    rsync: &Path,
+    from: &Path,
+    to: &Path,
+    step_base_done: u64,
+    step_total: u64,
+    overwrite: bool,
+    reporter: &mut Reporter,
+    cancel: &CancelHandle,
+    pause: &CancelHandle,
+) -> CoreResult<()> {
+    let metadata = fs::symlink_metadata(from).map_err(|error| classify_io(from, error))?;
+    if metadata.file_type().is_symlink() {
+        let mut created = Vec::new();
+        let mut backups = Vec::new();
+        let mut counter = 0u64;
+        let outcome = copy_entry(
+            from,
+            to,
+            overwrite,
+            reporter,
+            cancel,
+            pause,
+            &mut created,
+            &mut backups,
+            &mut counter,
+        );
+        if outcome.is_err() {
+            for path in created.iter().rev() {
+                let _ = remove_created(path);
+            }
+            for (backup, dest) in backups.iter().rev() {
+                let _ = fs::rename(backup, dest);
+            }
+        } else {
+            for (backup, _) in &backups {
+                let _ = remove_created(backup);
+            }
+        }
+        return outcome;
+    }
+
+    let is_dir = metadata.is_dir();
+    if is_dir {
+        fs::create_dir_all(to).map_err(|error| classify_io(to, error))?;
+    } else if let Some(parent) = to.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|error| classify_io(parent, error))?;
+    }
+
+    let mut command = Command::new(rsync);
+    command
+        .env("LC_ALL", "C")
+        .arg("-rlt")
+        .arg("--protect-args")
+        .arg("--partial")
+        .arg(format!("--partial-dir={PARTIAL_DIR_NAME}"))
+        .arg("--outbuf=N")
+        .arg("--info=progress2")
+        .arg("--no-inc-recursive")
+        .arg("--");
+    if is_dir {
+        command.arg(trailing_slash(from)).arg(trailing_slash(to));
+    } else {
+        command.arg(from).arg(to);
+    }
+
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| classify_io(rsync, error))?;
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let mut guard = ChildGuard::new(child);
+
+    let mut line_buf = Vec::with_capacity(256);
+    let mut read_buf = [0u8; 4096];
+    let mut stdout_open = stdout.is_some();
+    let mut was_paused = false;
+
+    reporter.running(to);
+
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            guard.terminate();
+            if is_dir {
+                let _ = fs::remove_dir_all(to.join(PARTIAL_DIR_NAME));
+            } else {
+                let _ = fs::remove_dir_all(parent_of(to).join(PARTIAL_DIR_NAME));
+            }
+            return Err(CoreError::Cancelled);
+        }
+
+        let want_pause = pause.load(Ordering::SeqCst);
+        if want_pause && !was_paused {
+            guard.pause();
+            was_paused = true;
+            reporter.paused(to);
+        } else if !want_pause && was_paused {
+            guard.resume();
+            was_paused = false;
+            reporter.running(to);
+        }
+
+        if was_paused {
+            thread::sleep(PAUSE_POLL_INTERVAL);
+            continue;
+        }
+
+        if stdout_open && let Some(out) = stdout.as_mut() {
+            let fd = out.as_raw_fd();
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: valid stack pollfd referencing our owned pipe fd.
+            let ready = unsafe { libc::poll(&mut pfd, 1, 50) };
+            if ready > 0 && (pfd.revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
+                match out.read(&mut read_buf) {
+                    Ok(0) => stdout_open = false,
+                    Ok(n) => {
+                        for &byte in &read_buf[..n] {
+                            if byte == b'\r' || byte == b'\n' {
+                                if !line_buf.is_empty() {
+                                    if let Ok(line) = std::str::from_utf8(&line_buf)
+                                        && let Some(bytes) =
+                                            parse_rsync_progress_bytes(line, step_total)
+                                    {
+                                        let clamped = bytes.min(step_total);
+                                        reporter.set_done(
+                                            step_base_done.saturating_add(clamped),
+                                            to,
+                                        );
+                                    }
+                                    line_buf.clear();
+                                }
+                            } else if line_buf.len() < 1024 {
+                                line_buf.push(byte);
+                            }
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => stdout_open = false,
+                }
+            }
+        } else {
+            thread::sleep(PAUSE_POLL_INTERVAL);
+        }
+
+        if let Some(status) = guard.try_wait().map_err(|error| classify_io(rsync, error))? {
+            if status.success() {
+                reporter.set_done(step_base_done.saturating_add(step_total), to);
+                // Clean empty partial dir left behind if any.
+                let partial_dir = if is_dir {
+                    to.join(PARTIAL_DIR_NAME)
+                } else {
+                    parent_of(to).join(PARTIAL_DIR_NAME)
+                };
+                let _ = fs::remove_dir(&partial_dir);
+                return Ok(());
+            }
+            let mut err_text = String::new();
+            if let Some(mut err_pipe) = stderr.take() {
+                let _ = err_pipe.read_to_string(&mut err_text);
+            }
+            let detail = err_text
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("rsync failed")
+                .trim();
+            if detail.to_ascii_lowercase().contains("permission denied") {
+                return Err(CoreError::PermissionDenied(to.to_path_buf()));
+            }
+            return Err(CoreError::Invalid(format!(
+                "rsync failed ({}): {detail}",
+                status
+            )));
+        }
+
+        if !stdout_open {
+            let status = guard.wait().map_err(|error| classify_io(rsync, error))?;
+            if status.success() {
+                reporter.set_done(step_base_done.saturating_add(step_total), to);
+                return Ok(());
+            }
+            let mut err_text = String::new();
+            if let Some(mut err_pipe) = stderr.take() {
+                let _ = err_pipe.read_to_string(&mut err_text);
+            }
+            let detail = err_text
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("rsync failed")
+                .trim();
+            return Err(CoreError::Invalid(format!(
+                "rsync failed ({}): {detail}",
+                status
+            )));
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -68,6 +444,16 @@ impl Reporter {
         self.emit(OperationState::Running);
     }
 
+    fn paused(&mut self, path: &Path) {
+        self.set_path(path);
+        self.emit(OperationState::Paused);
+    }
+
+    fn set_done(&mut self, done: u64, path: &Path) {
+        self.done = done.min(self.total);
+        self.running(path);
+    }
+
     fn add(&mut self, bytes: u64, path: &Path) {
         self.done = self.done.saturating_add(bytes).min(self.total);
         self.running(path);
@@ -88,6 +474,27 @@ fn check_cancel(cancel: &CancelHandle) -> CoreResult<()> {
     } else {
         Ok(())
     }
+}
+
+fn wait_if_paused(
+    pause: &CancelHandle,
+    cancel: &CancelHandle,
+    reporter: &mut Reporter,
+    path: &Path,
+) -> CoreResult<()> {
+    let mut emitted = false;
+    while pause.load(Ordering::SeqCst) {
+        check_cancel(cancel)?;
+        if !emitted {
+            reporter.paused(path);
+            emitted = true;
+        }
+        thread::sleep(PAUSE_POLL_INTERVAL);
+    }
+    if emitted {
+        reporter.running(path);
+    }
+    Ok(())
 }
 
 fn is_cancelled(error: &CoreError) -> bool {
@@ -393,6 +800,7 @@ fn copy_file(
     temp: &Path,
     reporter: &mut Reporter,
     cancel: &CancelHandle,
+    pause: &CancelHandle,
 ) -> CoreResult<()> {
     let mut source = File::open(from).map_err(|error| classify_io(from, error))?;
     let mut target = OpenOptions::new()
@@ -404,6 +812,7 @@ fn copy_file(
     let mut buffer = vec![0u8; BUFFER_SIZE];
     loop {
         check_cancel(cancel)?;
+        wait_if_paused(pause, cancel, reporter, to)?;
         let read = source
             .read(&mut buffer)
             .map_err(|error| classify_io(from, error))?;
@@ -557,11 +966,13 @@ fn copy_entry(
     overwrite: bool,
     reporter: &mut Reporter,
     cancel: &CancelHandle,
+    pause: &CancelHandle,
     created: &mut Vec<PathBuf>,
     backups: &mut Vec<(PathBuf, PathBuf)>,
     counter: &mut u64,
 ) -> CoreResult<()> {
     check_cancel(cancel)?;
+    wait_if_paused(pause, cancel, reporter, to)?;
     let metadata = fs::symlink_metadata(from).map_err(|error| classify_io(from, error))?;
     if metadata.file_type().is_symlink() {
         let target = fs::read_link(from).map_err(|error| classify_io(from, error))?;
@@ -583,7 +994,7 @@ fn copy_entry(
         let temp = temp_path(parent_of(to), counter)?;
         created.push(temp.clone());
         reporter.running(to);
-        copy_file(from, to, &temp, reporter, cancel)?;
+        copy_file(from, to, &temp, reporter, cancel, pause)?;
         commit_temp(&temp, to, overwrite, cancel, created, backups, counter)?;
         return Ok(());
     }
@@ -602,6 +1013,7 @@ fn copy_entry(
                 false,
                 reporter,
                 cancel,
+                pause,
                 created,
                 backups,
                 counter,
@@ -667,17 +1079,22 @@ fn rename_no_clobber(from: &Path, to: &Path) -> std::io::Result<()> {
 
 fn execute_copy(
     steps: &[Step],
+    sizes: &[u64],
     reporter: &mut Reporter,
     cancel: &CancelHandle,
+    pause: &CancelHandle,
 ) -> CoreResult<Vec<Operation>> {
     let mut created = Vec::new();
     let mut backups = Vec::new();
     let mut counter = 0u64;
     let mut inverses = Vec::with_capacity(steps.len());
     let mut any_overwrite = false;
+    let mut base_done = 0u64;
+    let rsync = find_rsync();
     let outcome = (|| -> CoreResult<()> {
-        for step in steps {
+        for (step, &step_size) in steps.iter().zip(sizes.iter()) {
             check_cancel(cancel)?;
+            wait_if_paused(pause, cancel, reporter, step_path(step))?;
             match step {
                 Step::Transfer {
                     from,
@@ -685,16 +1102,32 @@ fn execute_copy(
                     overwrite,
                 } => {
                     any_overwrite |= *overwrite;
-                    copy_entry(
-                        from,
-                        to,
-                        *overwrite,
-                        reporter,
-                        cancel,
-                        &mut created,
-                        &mut backups,
-                        &mut counter,
-                    )?;
+                    if let Some(rsync_bin) = rsync {
+                        copy_with_rsync(
+                            rsync_bin,
+                            from,
+                            to,
+                            base_done,
+                            step_size,
+                            *overwrite,
+                            reporter,
+                            cancel,
+                            pause,
+                        )?;
+                    } else {
+                        copy_entry(
+                            from,
+                            to,
+                            *overwrite,
+                            reporter,
+                            cancel,
+                            pause,
+                            &mut created,
+                            &mut backups,
+                            &mut counter,
+                        )?;
+                    }
+                    base_done = base_done.saturating_add(step_size);
                     inverses.push(Operation::Delete {
                         paths: vec![to.clone()],
                     });
@@ -742,6 +1175,7 @@ fn execute_move(
     sizes: &[u64],
     reporter: &mut Reporter,
     cancel: &CancelHandle,
+    pause: &CancelHandle,
 ) -> CoreResult<Vec<Operation>> {
     let mut applied = Vec::with_capacity(steps.len());
     let mut created_directories = Vec::new();
@@ -752,6 +1186,7 @@ fn execute_move(
     let outcome = (|| -> CoreResult<()> {
         for (step, size) in steps.iter().zip(sizes.iter()) {
             check_cancel(cancel)?;
+            wait_if_paused(pause, cancel, reporter, step_path(step))?;
             match step {
                 Step::Transfer {
                     from,
@@ -810,6 +1245,122 @@ fn execute_move(
     Ok(inverses)
 }
 
+fn existing_ancestor(path: &Path) -> Option<&Path> {
+    let mut current = Some(path);
+    while let Some(dir) = current {
+        if !dir.as_os_str().is_empty() && dir.exists() {
+            return Some(dir);
+        }
+        current = dir.parent();
+    }
+    None
+}
+
+fn available_space_for(path: &Path) -> Option<(u64, u64)> {
+    use std::ffi::CString;
+
+    let anchor = existing_ancestor(path)?;
+    let dev = fs::symlink_metadata(anchor).ok()?.dev();
+    let c_path = CString::new(anchor.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `c_path` is NUL-terminated and valid for the syscall duration;
+    // `stat` is a plain C struct initialized to zeroes before `statvfs`.
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return None;
+    }
+    let block_size = if stat.f_frsize > 0 {
+        stat.f_frsize as u64
+    } else {
+        stat.f_bsize as u64
+    };
+    let available = (stat.f_bavail as u64).saturating_mul(block_size);
+    Some((dev, available))
+}
+
+fn format_bytes_short(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// Computes bytes already occupying the destination mount for a resumed or
+/// overwriting transfer so the free-space check does not double-count them.
+fn existing_reusable_bytes(from: &Path, to: &Path, overwrite: bool, cancel: &CancelHandle) -> u64 {
+    let mut reusable = 0u64;
+    if overwrite && path_exists(to).unwrap_or(false) {
+        reusable = reusable.saturating_add(measure(to, cancel).unwrap_or(0));
+    }
+    if let Some(name) = to.file_name() {
+        let partial = parent_of(to).join(PARTIAL_DIR_NAME).join(name);
+        if path_exists(&partial).unwrap_or(false) {
+            reusable = reusable.saturating_add(measure(&partial, cancel).unwrap_or(0));
+        }
+    }
+    // For directories where `to` was not already counted above, include any
+    // existing partial directory inside `to`.
+    if !overwrite
+        && from.is_dir()
+        && let partial_dir = to.join(PARTIAL_DIR_NAME)
+        && path_exists(&partial_dir).unwrap_or(false)
+    {
+        reusable = reusable.saturating_add(measure(&partial_dir, cancel).unwrap_or(0));
+    }
+    reusable
+}
+
+fn check_free_space(steps: &[Step], sizes: &[u64], cancel: &CancelHandle) -> CoreResult<()> {
+    let mut by_device: Vec<(u64, u64, u64, PathBuf)> = Vec::new();
+    for (step, &size) in steps.iter().zip(sizes.iter()) {
+        check_cancel(cancel)?;
+        let Step::Transfer {
+            from,
+            to,
+            overwrite,
+        } = step
+        else {
+            continue;
+        };
+        if size == 0 {
+            continue;
+        }
+        let reusable = existing_reusable_bytes(from, to, *overwrite, cancel);
+        let needed = size.saturating_sub(reusable);
+        if needed == 0 {
+            continue;
+        }
+        let Some((dev, available)) = available_space_for(to) else {
+            continue;
+        };
+        if let Some(entry) = by_device.iter_mut().find(|entry| entry.0 == dev) {
+            entry.1 = entry.1.saturating_add(needed);
+            entry.2 = available;
+        } else {
+            by_device.push((dev, needed, available, parent_of(to).to_path_buf()));
+        }
+    }
+    for (_, needed, available, dest) in by_device {
+        if needed > available {
+            return Err(CoreError::Invalid(format!(
+                "Not enough free space on {}: need {}, available {}",
+                dest.display(),
+                format_bytes_short(needed),
+                format_bytes_short(available),
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn execute(
     plan: &Plan,
     progress: ProgressSink,
@@ -863,12 +1414,32 @@ fn execute(
         }
     }
     reporter.total = sizes.iter().copied().fold(0u64, u64::saturating_add);
+    if mode == Mode::Copy
+        && let Err(error) = check_free_space(&resolved, &sizes, &options.cancel)
+    {
+        if is_cancelled(&error) {
+            reporter.cancelled();
+        }
+        return Err(error);
+    }
     if let Some(step) = resolved.first() {
         reporter.running(step_path(step));
     }
     let outcome = match mode {
-        Mode::Copy => execute_copy(&resolved, &mut reporter, &options.cancel),
-        Mode::Move => execute_move(&resolved, &sizes, &mut reporter, &options.cancel),
+        Mode::Copy => execute_copy(
+            &resolved,
+            &sizes,
+            &mut reporter,
+            &options.cancel,
+            &options.pause,
+        ),
+        Mode::Move => execute_move(
+            &resolved,
+            &sizes,
+            &mut reporter,
+            &options.cancel,
+            &options.pause,
+        ),
     };
     match outcome {
         Ok(inverses) => {
@@ -938,6 +1509,7 @@ mod tests {
         ApplyOptions {
             resolution,
             cancel: handle(),
+            pause: handle(),
         }
     }
 
@@ -1591,5 +2163,60 @@ mod tests {
 
         assert!(matches!(error, CoreError::CrossDevice(path) if path == to));
         assert!(!to.exists());
+    }
+
+    #[test]
+    fn parses_rsync_35_and_legacy_progress2_lines() {
+        assert_eq!(
+            super::parse_rsync_progress_bytes(
+                "         32,768B   0%       0B/s    0:00:00",
+                1_000_000,
+            ),
+            Some(32_768)
+        );
+        assert_eq!(
+            super::parse_rsync_progress_bytes(
+                "     20,971,520B 100%    722MB/s    0:00:00 (xfr#1, to-chk=0/1)",
+                20_971_520,
+            ),
+            Some(20_971_520)
+        );
+        assert_eq!(
+            super::parse_rsync_progress_bytes(
+                "  1,234,567  42%   56.78MB/s    0:00:12 (xfr#1, to-chk=3/10)",
+                3_000_000,
+            ),
+            Some(1_234_567)
+        );
+        assert_eq!(
+            super::parse_rsync_progress_bytes(
+                "      1.23G  42%   56.78MB/s    0:00:12",
+                1_000,
+            ),
+            Some(420)
+        );
+    }
+
+    #[test]
+    fn free_space_check_accounts_for_existing_and_partial_bytes() {
+        let dir = tempdir().unwrap();
+        let from = dir.path().join("big.bin");
+        let to = dir.path().join("copy.bin");
+        let partial_dir = dir.path().join(super::PARTIAL_DIR_NAME);
+        fs::create_dir_all(&partial_dir).unwrap();
+        fs::write(&from, vec![1u8; 1024]).unwrap();
+        fs::write(partial_dir.join("copy.bin"), vec![1u8; 600]).unwrap();
+        let cancel = handle();
+
+        assert_eq!(
+            super::existing_reusable_bytes(&from, &to, false, &cancel),
+            600
+        );
+        fs::write(&to, vec![1u8; 400]).unwrap();
+        assert_eq!(
+            super::existing_reusable_bytes(&from, &to, true, &cancel),
+            1000
+        );
+        assert!(super::available_space_for(&to).is_some());
     }
 }

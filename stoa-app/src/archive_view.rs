@@ -5,18 +5,18 @@ use std::rc::Rc;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyWindowHandle, App, AppContext as _, ClickEvent, Context, Entity, FocusHandle, Focusable,
-    FontWeight, ImageSource, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
+    ImageSource, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
     Render, Resource, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
     Window, div, img,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::input::{InputEvent, InputState};
 use gpui_component::{Disableable as _, Icon, IconName, Sizable as _, Size, h_flex};
 use stoa_core::api::EntryKind;
 
 use crate::actions::Cancel as CancelDialogAction;
 use crate::archive;
-use crate::chrome::defer_with_window;
+use crate::chrome::{defer_with_window, render_panel_header, render_panel_search_field};
 use crate::dialogs::open_alert_dialog;
 
 type CloseCallback = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
@@ -309,9 +309,9 @@ impl Render for ArchiveView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = crate::theme::semantic_tokens(cx);
         let spacing = &tokens.spacing;
-        let hover = tokens.colors.muted.alpha(0.55);
-        let icon_size = tokens.typography.xl.size;
-        let chevron_size = tokens.typography.md.size;
+        let hover = tokens.colors.muted.alpha(0.5);
+        let icon_size = tokens.typography.lg.size;
+        let chevron_size = tokens.typography.sm.size;
         let subtitle: SharedString = match self.total_count {
             Some(1) => SharedString::new_static("1 item"),
             Some(n) => SharedString::from(format!("{n} items")),
@@ -325,34 +325,20 @@ impl Render for ArchiveView {
                 .w_full()
                 .flex()
                 .flex_col()
-                .gap(spacing.xs)
-                .child(
-                    div()
-                        .w_full()
-                        .pb(spacing.xs)
-                        .border_b(spacing.hairline)
-                        .border_color(tokens.colors.border)
-                        .child(
-                            Input::new(input)
-                                .appearance(false)
-                                .bordered(false)
-                                .focus_bordered(false)
-                                .with_size(Size::Medium)
-                                .px_0()
-                                .w_full(),
-                        ),
-                )
+                .gap(spacing.sm)
+                .child(render_panel_search_field(input, None, &tokens))
                 .child(
                     h_flex()
-                        .w_full()
+                        .mx(spacing.md)
+                        .px(spacing.sm)
                         .justify_end()
-                        .gap(spacing.xs)
+                        .gap(spacing.sm)
                         .child(
                             Button::new("archive-extract-cancel")
                                 .label("Cancel")
                                 .ghost()
                                 .rounded_full()
-                                .with_size(Size::Medium)
+                                .with_size(Size::Small)
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.extract_input = None;
                                     cx.notify();
@@ -363,7 +349,7 @@ impl Render for ArchiveView {
                                 .label("Extract")
                                 .primary()
                                 .rounded_full()
-                                .with_size(Size::Medium)
+                                .with_size(Size::Small)
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     let raw = input_entity.read(cx).value().to_string();
                                     if let Some(dest) =
@@ -401,88 +387,69 @@ impl Render for ArchiveView {
                 "This archive contains no files.",
             )
             .into_any_element(),
-            Some(Ok(_)) => {
-                let count = self.visible_rows.len();
-                div()
-                    .id("archive-view-list")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .children(self.visible_rows.iter().enumerate().map(|(index, row)| {
-                        let show_sep = index + 1 < count;
-                        let indent = spacing.md * (row.depth as f32);
-                        let toggle_path = row.full_path.clone();
-                        let is_dir = row.is_dir;
-                        let chevron = if row.expanded {
-                            gpui_kit_assets::IconName::ChevronDown.path()
+            Some(Ok(_)) => div()
+                .id("archive-view-list")
+                .flex_1()
+                .min_h_0()
+                .pb(spacing.xl)
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(spacing.xs)
+                .children(self.visible_rows.iter().enumerate().map(|(index, row)| {
+                    let indent = spacing.lg * (row.depth as f32);
+                    let toggle_path = row.full_path.clone();
+                    let is_dir = row.is_dir;
+                    let chevron = if row.expanded {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    };
+                    h_flex()
+                        .id(("archive-tree-row", index))
+                        .mx(spacing.md)
+                        .items_center()
+                        .gap(spacing.md)
+                        .pl(spacing.lg + indent)
+                        .pr(spacing.lg)
+                        .py(spacing.sm)
+                        .rounded(tokens.radius.full)
+                        .when(is_dir, |el| {
+                            el.cursor_pointer()
+                                .hover(move |s| s.bg(hover))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.toggle_dir(toggle_path.clone(), cx);
+                                }))
+                        })
+                        .when(!is_dir, |el| el.hover(move |s| s.bg(hover)))
+                        .child(if is_dir {
+                            Icon::new(chevron)
+                                .with_size(Size::XSmall)
+                                .flex_none()
+                                .text_color(tokens.colors.muted_foreground)
+                                .into_any_element()
                         } else {
-                            gpui_kit_assets::IconName::ChevronRight.path()
-                        };
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                h_flex()
-                                    .id(("archive-tree-row", index))
-                                    .w_full()
-                                    .items_center()
-                                    .gap(spacing.sm)
-                                    .pl(spacing.xs + indent)
-                                    .pr(spacing.xs)
-                                    .py(spacing.sm)
-                                    .rounded(tokens.radius.sm)
-                                    .when(is_dir, |el| {
-                                        el.cursor_pointer()
-                                            .hover(move |s| s.bg(hover))
-                                            .on_click(cx.listener(
-                                                move |this, _: &ClickEvent, _, cx| {
-                                                    this.toggle_dir(toggle_path.clone(), cx);
-                                                },
-                                            ))
-                                    })
-                                    .child(if is_dir {
-                                        Icon::default()
-                                            .path(chevron)
-                                            .w(chevron_size)
-                                            .h(chevron_size)
-                                            .flex_none()
-                                            .text_color(tokens.colors.muted_foreground)
-                                            .into_any_element()
-                                    } else {
-                                        div().w(chevron_size).flex_none().into_any_element()
-                                    })
-                                    .child(
-                                        img(ImageSource::Resource(row.icon.clone()))
-                                            .w(icon_size)
-                                            .h(icon_size)
-                                            .flex_none(),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(tokens.typography.lg.size)
-                                            .line_height(tokens.typography.lg.line_height)
-                                            .text_color(tokens.colors.foreground)
-                                            .child(row.name.clone()),
-                                    ),
-                            )
-                            .when(show_sep, |this| {
-                                this.child(
-                                    div()
-                                        .h(spacing.hairline)
-                                        .ml(spacing.xs + indent + chevron_size + icon_size + spacing.sm)
-                                        .mr(spacing.xs)
-                                        .bg(tokens.colors.border.opacity(0.45)),
-                                )
-                            })
-                    }))
-                    .into_any_element()
-            }
+                            div().w(chevron_size).flex_none().into_any_element()
+                        })
+                        .child(
+                            img(ImageSource::Resource(row.icon.clone()))
+                                .w(icon_size)
+                                .h(icon_size)
+                                .flex_none(),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(tokens.typography.lg.size)
+                                .line_height(tokens.typography.lg.line_height)
+                                .font_weight(tokens.typography.md.weight)
+                                .text_color(tokens.colors.foreground)
+                                .child(row.name.clone()),
+                        )
+                }))
+                .into_any_element(),
         };
 
         div()
@@ -490,10 +457,11 @@ impl Render for ArchiveView {
             .size_full()
             .min_h_0()
             .min_w_0()
-            .p(spacing.lg)
+            .pt(spacing.md)
             .flex()
             .flex_col()
             .gap(spacing.md)
+            .bg(tokens.colors.surface)
             .text_color(tokens.colors.foreground)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &CancelDialogAction, window, cx| {
@@ -510,63 +478,30 @@ impl Render for ArchiveView {
                     }
                 }
             }))
+            .child(render_panel_header(
+                "archive-view-back",
+                self.title.clone(),
+                Some(subtitle),
+                &tokens,
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.close(window, cx);
+                }),
+            ))
             .child(
                 h_flex()
-                    .w_full()
+                    .mx(spacing.md)
+                    .px(spacing.sm)
                     .items_center()
                     .gap(spacing.sm)
-                    .child(
-                        Button::new("archive-view-back")
-                            .icon(IconName::ArrowLeft)
-                            .ghost()
-                            .with_size(Size::Medium)
-                            .rounded_full()
-                            .tooltip("Back")
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.close(window, cx);
-                            })),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(tokens.typography.xl.size)
-                                    .line_height(tokens.typography.xl.line_height)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(self.title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(tokens.typography.md.size)
-                                    .line_height(tokens.typography.md.line_height)
-                                    .text_color(tokens.colors.muted_foreground)
-                                    .child(subtitle),
-                            ),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap(spacing.sm)
-                    .pb(spacing.sm)
-                    .border_b(spacing.hairline)
-                    .border_color(tokens.colors.border)
                     .child(
                         Button::new("archive-extract-here")
+                            .primary()
                             .icon(Icon::default().path(gpui_kit_assets::IconName::FolderPlus.path()))
                             .label(if self.extracting {
                                 "Extracting…"
                             } else {
                                 "Extract here"
                             })
-                            .ghost()
                             .rounded_full()
                             .with_size(Size::Medium)
                             .disabled(self.extracting)

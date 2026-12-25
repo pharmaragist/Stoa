@@ -125,6 +125,7 @@ pub fn draggable_row(
     controller: &Entity<DndController>,
     payload: &DndPayload,
     into: Option<Arc<Path>>,
+    highlight_on_drag: bool,
     preview_icon: Option<Resource>,
     tokens: &SemanticThemeTokens,
 ) -> Stateful<Div> {
@@ -159,7 +160,7 @@ pub fn draggable_row(
             })
         })
         .external_drag_payload::<DndPayload>(|payload, _, _| Some(payload.external_payload()));
-    drop_target_row(row, controller, into, tokens)
+    drop_target_row(row, controller, into, highlight_on_drag, tokens)
 }
 
 /// Adds internal and platform drop handling plus hover feedback to a row.
@@ -167,19 +168,18 @@ pub fn drop_target_row(
     row: Stateful<Div>,
     controller: &Entity<DndController>,
     into: Option<Arc<Path>>,
+    highlight_on_drag: bool,
     tokens: &SemanticThemeTokens,
 ) -> Stateful<Div> {
     let dnd_exit = controller.clone();
-    let is_directory_target = into.is_some();
     let row = drop_listeners(row, controller, into).on_file_drop_exit(move |_, _, app| {
         dnd_exit.update(app, |controller, cx| {
             controller.cancel(cx);
         });
     });
-    // Only real directory rows are drop targets that accept a drop into a
-    // folder. Highlighting every row made the whole list light up even where
-    // the drop was a no-op.
-    if is_directory_target {
+    // Only real directory rows highlight on drag-over. File rows still carry
+    // their owning pane's path so drops in split view target the right pane.
+    if highlight_on_drag {
         drag_over_styles(row, tokens)
     } else {
         row
@@ -189,12 +189,14 @@ pub fn drop_target_row(
 /// Adds drop handling, external-path capture and hover feedback to the list
 /// viewport. Attach this once to the list body, not to individual rows.
 ///
-/// The viewport accepts drops in empty space (the current folder) but never
-/// paints a drag-over highlight: highlighting the whole list body read as the
-/// entire screen lighting up. Only concrete directory rows highlight.
+/// The viewport accepts drops in empty space (targeting `into`, the owning
+/// pane's directory) but never paints a drag-over highlight: highlighting the
+/// whole list body read as the entire screen lighting up. Only concrete
+/// directory rows highlight.
 pub fn drop_target_viewport(
     viewport: Stateful<Div>,
     controller: &Entity<DndController>,
+    into: Option<Arc<Path>>,
 ) -> Stateful<Div> {
     let dnd_hover = controller.clone();
     let viewport = viewport.on_hover(move |hovered, _, app| {
@@ -225,5 +227,5 @@ pub fn drop_target_viewport(
         });
     });
 
-    drop_listeners(viewport, controller, None)
+    drop_listeners(viewport, controller, into)
 }

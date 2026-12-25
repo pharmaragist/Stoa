@@ -2,8 +2,13 @@ use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use stoa_core::api::{Entry, EntryKind};
+
+/// Upper bound on recursive entries inspected by `dir_stats` so selecting a
+/// massive tree (e.g. `~`, `/`, `target`) never stalls CPU or page cache.
+pub const MAX_DIR_STATS_ENTRIES: usize = 25_000;
 
 #[derive(Clone, Debug, Default)]
 pub struct FileInfo {
@@ -22,6 +27,8 @@ pub struct FileInfo {
     pub mounted_on: Option<String>,
     pub mounted_from: Option<String>,
     pub free_space: Option<String>,
+    pub total_bytes: Option<u64>,
+    pub available_bytes: Option<u64>,
     pub mode: Option<u32>,
     pub uid: Option<u32>,
     pub gid: Option<u32>,
@@ -39,10 +46,16 @@ pub struct FsInfo {
     pub mounted_on: Option<String>,
     pub mounted_from: Option<String>,
     pub free_space: Option<String>,
+    pub total_bytes: Option<u64>,
+    pub available_bytes: Option<u64>,
     pub block_size: Option<u64>,
 }
 
 pub fn collect(entry: &Entry) -> FileInfo {
+    collect_cancellable(entry, &AtomicBool::new(false))
+}
+
+pub fn collect_cancellable(entry: &Entry, cancel: &AtomicBool) -> FileInfo {
     let meta = std::fs::symlink_metadata(&entry.path).ok();
     let fs = fs_info(&entry.path);
     let is_dir = entry.is_dir();
@@ -50,11 +63,15 @@ pub fn collect(entry: &Entry) -> FileInfo {
     let uid = meta.as_ref().map(|m| m.uid());
     let gid = meta.as_ref().map(|m| m.gid());
     let (size_bytes, size_on_disk_bytes, item_count) = if is_dir {
-        let stats = dir_stats(&entry.path);
+        let stats = dir_stats_cancellable(&entry.path, cancel, MAX_DIR_STATS_ENTRIES);
+        let suffix = if stats.truncated { "+" } else { "" };
         (
             Some(stats.bytes),
             Some(stats.disk_bytes),
-            Some(format!("{} files, {} folders", stats.files, stats.dirs)),
+            Some(format!(
+                "{}{suffix} files, {}{suffix} folders",
+                stats.files, stats.dirs
+            )),
         )
     } else {
         (
@@ -103,6 +120,8 @@ pub fn collect(entry: &Entry) -> FileInfo {
         mounted_on: fs.mounted_on,
         mounted_from: fs.mounted_from,
         free_space: fs.free_space,
+        total_bytes: fs.total_bytes,
+        available_bytes: fs.available_bytes,
         mode,
         uid,
         gid,
@@ -134,21 +153,40 @@ pub struct DirStats {
     pub disk_bytes: u64,
     pub files: usize,
     pub dirs: usize,
+    pub truncated: bool,
 }
 
 pub fn dir_stats(root: &Path) -> DirStats {
+    dir_stats_cancellable(root, &AtomicBool::new(false), MAX_DIR_STATS_ENTRIES)
+}
+
+/// Recursively sums sizes under `root`, staying on the same filesystem device
+/// (`st_dev`), stopping early if `cancel` is set or `max_entries` is reached.
+pub fn dir_stats_cancellable(root: &Path, cancel: &AtomicBool, max_entries: usize) -> DirStats {
     let mut stats = DirStats {
         bytes: 0,
         disk_bytes: 0,
         files: 0,
         dirs: 0,
+        truncated: false,
     };
+    let root_dev = std::fs::symlink_metadata(root).ok().map(|m| m.dev());
+    let mut seen = 0usize;
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            stats.truncated = true;
+            break;
+        }
         let Ok(read) = std::fs::read_dir(&dir) else {
             continue;
         };
         for entry in read.flatten() {
+            if cancel.load(Ordering::Relaxed) || seen >= max_entries {
+                stats.truncated = true;
+                return stats;
+            }
+            seen += 1;
             let path = entry.path();
             let Ok(meta) = std::fs::symlink_metadata(&path) else {
                 continue;
@@ -159,6 +197,11 @@ pub fn dir_stats(root: &Path) -> DirStats {
                 continue;
             }
             if ft.is_dir() {
+                if let Some(dev) = root_dev
+                    && meta.dev() != dev
+                {
+                    continue;
+                }
                 stats.dirs += 1;
                 stats.disk_bytes = stats
                     .disk_bytes
@@ -188,12 +231,15 @@ pub fn fs_info(path: &Path) -> FsInfo {
             return FsInfo::default();
         }
         let bsize = if stat.f_frsize > 0 { stat.f_frsize as u64 } else { stat.f_bsize as u64 };
+        let total = (stat.f_blocks as u64).saturating_mul(bsize);
         let free = (stat.f_bavail as u64).saturating_mul(bsize);
         let mut info = FsInfo {
             file_system: None,
             mounted_on: None,
             mounted_from: None,
             free_space: Some(crate::display::format_size(free)),
+            total_bytes: (total > 0).then_some(total),
+            available_bytes: (total > 0).then_some(free),
             block_size: Some(bsize),
         };
         // Parse /proc/self/mountinfo for filesystem/mount point/source.

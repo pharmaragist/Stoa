@@ -18,16 +18,16 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// The width of the scrollbar (THUMB_ACTIVE_INSET * 2 + THUMB_ACTIVE_WIDTH)
-const WIDTH: Pixels = px(4. * 2. + 8.);
+const WIDTH: Pixels = px(3. * 2. + 12.);
 const MIN_THUMB_SIZE: Pixels = px(48.);
 
 const THUMB_WIDTH: Pixels = px(6.);
-const THUMB_RADIUS: Pixels = Pixels::ZERO;
-const THUMB_INSET: Pixels = px(4.);
+const THUMB_RADIUS: Pixels = px(2.);
+const THUMB_INSET: Pixels = px(6.);
 
-const THUMB_ACTIVE_WIDTH: Pixels = px(8.);
-const THUMB_ACTIVE_RADIUS: Pixels = Pixels::ZERO;
-const THUMB_ACTIVE_INSET: Pixels = px(4.);
+const THUMB_ACTIVE_WIDTH: Pixels = px(12.);
+const THUMB_ACTIVE_RADIUS: Pixels = px(2.);
+const THUMB_ACTIVE_INSET: Pixels = px(3.);
 
 /// How long visibility is held after the last activity, when the styled layer
 /// projects no [`ScrollbarMotion`] of its own.
@@ -1176,13 +1176,13 @@ impl Scrollbar {
         );
         let (thumb, width, inset, radius, min_length) = self.resolve_thumb(
             cx,
-            &self.styles.thumb,
-            &global.thumb,
+            &self.styles.thumb_hover,
+            &global.thumb_hover,
             Self::thumb_defaults(
-                Self::thumb_default_background(cx, 0.35),
-                THUMB_WIDTH,
-                THUMB_INSET,
-                THUMB_RADIUS,
+                Self::thumb_default_background(cx, 0.55),
+                THUMB_ACTIVE_WIDTH,
+                THUMB_ACTIVE_INSET,
+                THUMB_ACTIVE_RADIUS,
             ),
         );
         (thumb, track, border, width, inset, radius, min_length)

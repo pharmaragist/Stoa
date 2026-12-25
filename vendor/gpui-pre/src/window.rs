@@ -6282,13 +6282,19 @@ impl Window {
     }
 
     fn promote_external_drag_to_platform(&mut self, event: &PlatformInput, cx: &mut App) {
-        let PlatformInput::MouseMove(mouse_move) = event else {
-            return;
+        let should_promote = match event {
+            PlatformInput::MouseMove(mouse_move) => {
+                mouse_move.pressed_button == Some(MouseButton::Left)
+                    && !Bounds::new(Point::default(), self.viewport_size)
+                        .contains(&mouse_move.position)
+            }
+            // Wayland compositors emit `wl_pointer::leave` (mapped to
+            // `MouseExited`) instead of out-of-bounds motion when a left-button
+            // drag leaves the surface, so promote here as well.
+            PlatformInput::MouseExited(exit) => exit.pressed_button == Some(MouseButton::Left),
+            _ => false,
         };
-        if mouse_move.pressed_button != Some(MouseButton::Left) {
-            return;
-        }
-        if Bounds::new(Point::default(), self.viewport_size).contains(&mouse_move.position) {
+        if !should_promote {
             return;
         }
         if !self.platform_window.can_start_external_drag() {

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{Context, EventEmitter, ExternalDragPayload, ExternalPaths, FileDragPaths, Modifiers};
-use stoa_core::api::{Entry, EntryKind, Operation};
+use stoa_core::api::{Entry, Operation};
 
 /// One exact path in a drag, with the directory flag the listing already knew.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -24,9 +24,10 @@ impl DndItem {
         Self { path, is_dir }
     }
 
-    /// Uses the retained `EntryKind`; this never touches the filesystem.
+    /// Uses the retained entry kind (including resolved symlink target); this
+    /// never touches the filesystem.
     pub fn from_entry(entry: &Entry) -> Self {
-        Self::new(entry.path.clone(), entry.kind == EntryKind::Directory)
+        Self::new(entry.path.clone(), entry.is_dir())
     }
 }
 

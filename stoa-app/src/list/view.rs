@@ -31,7 +31,9 @@ use crate::display::{display_name, format_modified_compact, format_size, mime_es
 use crate::dnd::{DndController, DndItem, DndPayload, draggable_row, drop_target_viewport};
 use crate::dialogs::InlineRenameState;
 use crate::settings::{SettingsSnapshot, SettingsStore};
-use crate::thumbnail::{ThumbnailCache, ThumbnailInfo, ThumbnailKey, supports_mime};
+use crate::thumbnail::{
+    ThumbnailCache, ThumbnailInfo, ThumbnailKey, ThumbnailRequest, supports_mime,
+};
 
 use super::display::{
     DisplayOptions, EffectiveDisplayMode, ViewMode, grid_columns_for_width,
@@ -396,6 +398,7 @@ pub struct FileList {
     cut_paths: HashSet<PathBuf>,
     band: Option<SelectionBand>,
     error: Option<String>,
+    loaded: bool,
     generation: u64,
     menu: Option<ContextMenuBindings>,
     row_key_prefix: SharedString,
@@ -487,6 +490,7 @@ impl FileList {
             cut_paths: HashSet::new(),
             band: None,
             error: None,
+            loaded: false,
             generation: 0,
             menu: None,
             row_key_prefix: prefix.clone(),
@@ -588,6 +592,7 @@ impl FileList {
     pub fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.inline_edit = None;
         self.path = path;
+        self.loaded = false;
         if let Some(memory) = &self.sort_memory {
             memory.apply(&self.path, &mut self.options);
         }
@@ -1323,7 +1328,12 @@ impl FileList {
     }
 
     fn apply_entries(&mut self, listing: PreparedListing, cx: &mut Context<Self>) -> bool {
+        let was_loaded = self.loaded;
+        self.loaded = true;
         if self.fingerprint == listing.fingerprint && self.error.is_none() {
+            if !was_loaded {
+                cx.notify();
+            }
             return false;
         }
         self.selection.reconcile(listing.entries.as_slice());
@@ -1457,31 +1467,24 @@ impl FileList {
 
     fn leading_visual(
         &self,
-        thumbnail: Option<ThumbnailInfo>,
+        thumbnail: Option<(Resource, bool)>,
         icon_resource: Resource,
         icon_size: Pixels,
         slot: Pixels,
         symlink: bool,
         tokens: &SemanticThemeTokens,
-        cx: &App,
     ) -> Option<Div> {
         let visual = match self.display.effective_mode() {
             EffectiveDisplayMode::Icons => Self::icon(icon_resource, icon_size, slot),
             EffectiveDisplayMode::Thumbnails => {
-                let Some(info) = thumbnail else {
-                    return self
-                        .display
-                        .icon_fallback()
-                        .then(|| Self::icon(icon_resource, icon_size, slot));
-                };
-                let Some(source) = self.thumbnails.read(cx).resource(&info.key) else {
+                let Some((source, is_dir)) = thumbnail else {
                     return self
                         .display
                         .icon_fallback()
                         .then(|| Self::icon(icon_resource, icon_size, slot));
                 };
                 let radius = tokens.radius.md;
-                if info.mime.as_ref() == "inode/directory" {
+                if is_dir {
                     // Dolphin-style: keep the folder glyph and sit the preview
                     // on it as a small, borderless, rounded emblem.
                     let emblem = (icon_size * FOLDER_EMBLEM_RATIO).max(px(10.));
@@ -1562,49 +1565,86 @@ impl FileList {
         )
     }
 
-    fn request_thumbnail(&mut self, index: usize, cx: &mut Context<Self>) {
+    /// Collects a thumbnail request if this visible row has not yet been queued
+    /// or resolved, and returns its already-ready resource (if any) without
+    /// cloning `ThumbnailInfo`.
+    fn prepare_thumbnail(
+        &mut self,
+        index: usize,
+        row: &PreparedRow,
+        requests: &mut Vec<ThumbnailRequest>,
+        cx: &App,
+    ) -> Option<(Resource, bool)> {
         if !self.display.show_thumbnails() {
-            return;
+            return None;
         }
-        let Some(row) = self.prepared.get(index) else {
-            return;
-        };
-        // Once the cache knows this key there is nothing to do on later frames;
-        // skipping the entity update keeps drag frames cheap.
-        if let Some(Some(info)) = self.thumbnail_info.get(&row.key)
-            && self.thumbnails.read(cx).contains(&info.key)
-        {
-            return;
-        }
-        let Some(entry) = self.entries.get(index) else {
-            return;
-        };
-        let info = match self.thumbnail_info.get(&row.key) {
-            Some(Some(info)) => info.clone(),
-            Some(None) => return,
-            None => {
-                let supported = match entry.kind {
-                    EntryKind::Directory => true,
-                    EntryKind::File => supports_mime(&row.mime),
-                    _ => false,
-                };
-                let info = supported.then(|| ThumbnailInfo {
-                    key: ThumbnailKey::new(&entry.path),
-                    source: Arc::<Path>::from(entry.path.as_path()),
-                    mime: row.mime.clone(),
-                });
-                self.thumbnail_info.insert(row.key.clone(), info.clone());
-                let Some(info) = info else {
-                    return;
-                };
-                info
+        let cache = self.thumbnails.read(cx);
+        if let Some(cached) = self.thumbnail_info.get(&row.key) {
+            let info = cached.as_ref()?;
+            let is_dir = info.mime.as_ref() == "inode/directory";
+            if !self.display.show_folder_thumbnails() && is_dir {
+                return None;
             }
+            if let Some(resource) = cache.resource(&info.key) {
+                return Some((resource, is_dir));
+            }
+            if !cache.contains(&info.key) {
+                requests.push(ThumbnailRequest {
+                    key: info.key.clone(),
+                    source: info.source.clone(),
+                    mtime: row.mtime,
+                    mime: info.mime.clone(),
+                });
+            }
+            return None;
+        }
+        let entry = self.entries.get(index)?;
+        let supported = match entry.kind {
+            EntryKind::Directory => true,
+            EntryKind::File => supports_mime(&row.mime),
+            _ => false,
         };
-        if !self.display.show_folder_thumbnails() && info.mime.as_ref() == "inode/directory" {
+        let info = supported.then(|| ThumbnailInfo {
+            key: ThumbnailKey::new(&entry.path),
+            source: Arc::<Path>::from(entry.path.as_path()),
+            mime: row.mime.clone(),
+        });
+        let Some(info_ref) = info.as_ref() else {
+            self.thumbnail_info.insert(row.key.clone(), None);
+            return None;
+        };
+        let is_dir = info_ref.mime.as_ref() == "inode/directory";
+        let resource = if self.display.show_folder_thumbnails() || !is_dir {
+            if let Some(resource) = cache.resource(&info_ref.key) {
+                Some((resource, is_dir))
+            } else {
+                if !cache.contains(&info_ref.key) {
+                    requests.push(ThumbnailRequest {
+                        key: info_ref.key.clone(),
+                        source: info_ref.source.clone(),
+                        mtime: row.mtime,
+                        mime: info_ref.mime.clone(),
+                    });
+                }
+                None
+            }
+        } else {
+            None
+        };
+        self.thumbnail_info.insert(row.key.clone(), info);
+        resource
+    }
+
+    fn flush_thumbnail_requests(
+        &self,
+        requests: Vec<ThumbnailRequest>,
+        cx: &mut Context<Self>,
+    ) {
+        if requests.is_empty() {
             return;
         }
         self.thumbnails.update(cx, |cache, cx| {
-            cache.request(&info.key, &info.source, row.mtime, info.mime.as_ref(), cx);
+            cache.request_batch(requests, cx);
         });
     }
 
@@ -1625,12 +1665,12 @@ impl FileList {
             tokens.spacing.lg
         };
         let mut rows = Vec::with_capacity(range.end.saturating_sub(range.start));
+        let mut thumb_requests = Vec::new();
         for index in range {
             let Some(row) = self.prepared.get(index).cloned() else {
                 continue;
             };
-            self.request_thumbnail(index, cx);
-            let thumbnail = self.thumbnail_info.get(&row.key).cloned().flatten();
+            let thumbnail = self.prepare_thumbnail(index, &row, &mut thumb_requests, cx);
             let mut name_cell = div().w_full().min_w_0().flex().items_center().gap(spacing.sm);
             if let Some(visual) = self.leading_visual(
                 thumbnail,
@@ -1639,7 +1679,6 @@ impl FileList {
                 slot,
                 row.symlink,
                 tokens,
-                cx,
             ) {
                 name_cell = name_cell.child(visual);
             }
@@ -1686,6 +1725,7 @@ impl FileList {
                 None,
             ));
         }
+        self.flush_thumbnail_requests(thumb_requests, cx);
         rows
     }
 
@@ -1702,6 +1742,7 @@ impl FileList {
         let grid_gap = self.display.grid_gap(tokens);
         let columns = self.grid_columns.max(1);
         let mut bands = Vec::with_capacity(range.end.saturating_sub(range.start));
+        let mut thumb_requests = Vec::new();
         for band_index in range {
             let mut band = div()
                 .id((self.grid_band_id.clone(), band_index))
@@ -1714,8 +1755,7 @@ impl FileList {
                 let Some(row) = self.prepared.get(index).cloned() else {
                     continue;
                 };
-                self.request_thumbnail(index, cx);
-                let thumbnail = self.thumbnail_info.get(&row.key).cloned().flatten();
+                let thumbnail = self.prepare_thumbnail(index, &row, &mut thumb_requests, cx);
                 let mut tile = div()
                     .w(tile_width)
                     .flex()
@@ -1732,7 +1772,6 @@ impl FileList {
                     icon_size,
                     row.symlink,
                     tokens,
-                    cx,
                 ) {
                     tile = tile.child(visual);
                 }
@@ -1776,6 +1815,7 @@ impl FileList {
             }
             bands.push(band.into_any_element());
         }
+        self.flush_thumbnail_requests(thumb_requests, cx);
         bands
     }
 
@@ -1864,7 +1904,11 @@ impl FileList {
                 }),
             )
             .child(content);
-        let into = row.into.clone();
+        let highlight_on_drag = row.into.is_some();
+        let into = row
+            .into
+            .clone()
+            .or_else(|| Some(Arc::from(self.path.as_path())));
         let payload = if selected {
             &self.dnd_payload
         } else {
@@ -1875,6 +1919,7 @@ impl FileList {
             &self.dnd,
             payload,
             into,
+            highlight_on_drag,
             Some(row.icon_resource.clone()),
             tokens,
         );
@@ -1998,23 +2043,37 @@ impl Render for FileList {
             header = header.child(cell);
         }
 
+        let show_empty = self.entries.is_empty() && self.loaded && self.error.is_none();
         let row_tokens = tokens.clone();
-        let mut rows = v_virtual_list(
-            cx.entity(),
-            self.entries_id.clone(),
-            self.item_sizes.clone(),
-            move |this, range: Range<usize>, _window, cx| {
-                this.render_rows(range, &row_tokens, cx)
-            },
-        )
-        .with_scroll_handle(&self.scroll_handle)
-        .track_scroll(&self.scroll_handle);
-        rows.style().overflow.x = Some(Overflow::Hidden);
-        rows.style().overflow.y = Some(Overflow::Scroll);
         let mut viewport = div()
             .relative()
             .flex_1()
-            .child(rows.flex_1())
+            .min_h_0()
+            .flex()
+            .flex_col();
+        if show_empty {
+            viewport = viewport.child(crate::chrome::placeholder(
+                &tokens,
+                gpui_kit_assets::IconName::FolderOpen,
+                "This folder is empty",
+                "No files or folders here.",
+            ));
+        } else {
+            let mut rows = v_virtual_list(
+                cx.entity(),
+                self.entries_id.clone(),
+                self.item_sizes.clone(),
+                move |this, range: Range<usize>, _window, cx| {
+                    this.render_rows(range, &row_tokens, cx)
+                },
+            )
+            .with_scroll_handle(&self.scroll_handle)
+            .track_scroll(&self.scroll_handle);
+            rows.style().overflow.x = Some(Overflow::Hidden);
+            rows.style().overflow.y = Some(Overflow::Scroll);
+            viewport = viewport.child(rows.flex_1().min_h_0());
+        }
+        viewport = viewport
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
@@ -2067,12 +2126,16 @@ impl Render for FileList {
                 .inset_0(),
             );
         }
-        let rows = viewport.child(
-            Scrollbar::vertical(&self.scroll_handle)
-                .id(self.scrollbar_id.clone())
-                .viewport_from_layout()
-                .mode(ScrollbarMode::Always),
-        );
+        let rows = if show_empty {
+            viewport
+        } else {
+            viewport.child(
+                Scrollbar::vertical(&self.scroll_handle)
+                    .id(self.scrollbar_id.clone())
+                    .viewport_from_layout()
+                    .mode(ScrollbarMode::Always),
+            )
+        };
         // Empty list space belongs to the list, not to a row: right-clicking
         // there shows background actions only.
         let rows = match self.menu.clone() {
@@ -2170,6 +2233,6 @@ impl Render for FileList {
                     )),
             );
         }
-        drop_target_viewport(body, &self.dnd)
+        drop_target_viewport(body, &self.dnd, Some(Arc::from(self.path.as_path())))
     }
 }
